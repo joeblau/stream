@@ -11,14 +11,12 @@ enum StudioInteractionCommand: Equatable, Sendable {
     case guestSlot(UUID, GuestAction)
     case latestComment
     case sendPreset(UUID, DirectChatWriteTarget, String)
-    case selectProfile(project: UUID, profile: UUID)
     var capturesAuthority: Bool { if case .sendPreset = self { return true }; return false }
     var label: String {
         switch self {
         case .guestSlot(_, let action): "Guest Slot \(action.rawValue)"
         case .latestComment: "Show Latest Comment"
         case .sendPreset: "Send Chat Preset"
-        case .selectProfile: "Select Show Profile"
         }
     }
 }
@@ -33,12 +31,9 @@ enum StudioInteractionCommand: Equatable, Sendable {
     private weak var workspace: StudioWorkspace?
     private var boundToWorkspace = false
     private weak var accounts: ProviderAccountSession?
-    private let runtimeAuthority = UUID()
     private var observations: Set<AnyCancellable> = []
     private var presetObservation: AnyCancellable?
     private var directObservation: AnyCancellable?
-    private var profileSelection: UUID?
-    private var profileRequest: StudioWorkspace.Selection?
     private var presetReceipts: [String: UUID] = [:]
     var changed: (() -> Void)?
 
@@ -83,7 +78,6 @@ enum StudioInteractionCommand: Equatable, Sendable {
             return action == .addToLayout ? nil : member(in: slot).flatMap { guestAuthority($0.id) }
         case .sendPreset(let id, let target, let text):
             return Self.authority([id.uuidString, target.provider.rawValue, target.channelID, target.chatID, target.broadcastID, target.generation.uuidString, text])
-        case .selectProfile: return runtimeAuthority.uuidString
         default: return nil
         }
     }
@@ -110,7 +104,6 @@ enum StudioInteractionCommand: Equatable, Sendable {
             guard store?.guestSlots.contains(where: { $0.id == id }) == true else { return .invalidTarget("The configured guest slot was deleted.") }
             if action == .addToLayout {
                 guard let scene = preview?.stagedScene else { return .unavailable("Choose a Preview scene first.") }
-                guard preview?.directLiveEditing == false else { return .unavailable("Disable Direct Live Editing before adding a guest layout. Take publishes it.") }
                 return dispatcher.availabilityError(for: .updateScene(scene))
             }
             guard let target = guestCommand(id, action) else { return .unavailable("The configured slot has no matching ready guest for this action. Assign a waiting invite in Guests before admitting it.") }
@@ -124,11 +117,7 @@ enum StudioInteractionCommand: Equatable, Sendable {
             guard direct.writeTarget(target.provider) == target else { return .invalidTarget("The chat account, broadcast or reader changed. Refresh the binding before sending.") }
             guard direct.canSend(target.provider), text.count <= (target.provider == .youtube ? 200 : 500) else { return .unavailable(direct.sendAvailabilityError(target.provider) ?? "The preset exceeds this provider's supported message length.") }
             return nil
-        case .selectProfile(let project, let profile):
-            guard let workspace, workspace.catalog.projects.contains(where: { $0.id == project && !$0.isArchived && $0.profiles.contains(where: { $0.id == profile }) }) else { return .invalidTarget("The configured show profile is missing or archived.") }
-            guard workspace.canSwitch, !workspace.packageBusy, !workspace.permissionChoicePending,
-                  !dispatcher.macros.isRunning, profileSelection == nil else { return .unavailable("Stop active outputs and recordings, finish setup and let the current operation complete before changing show profiles.") }
-            return nil
+
         }
     }
     func execute(_ command: StudioInteractionCommand) -> StudioCommandError? {
@@ -163,20 +152,7 @@ enum StudioInteractionCommand: Equatable, Sendable {
             presetReceipts[Self.presetID(id, target.provider)] = receipt
             if let result = direct.receipts.first(where: { $0.id == receipt }), case .notSent(let reason) = result.state { return .unavailable(reason) }
             return nil
-        case .selectProfile(let project, let profile):
-            guard let workspace else { return .unavailable("The show catalog retired.") }
-            if workspace.selection == .init(project: project, profile: profile) { return nil }
-            let operation = UUID(); profileSelection = operation; profileRequest = .init(project: project, profile: profile); changed?()
-            Task { @MainActor [weak self, weak workspace] in
-                guard let self, let workspace, self.current, self.profileSelection == operation else { return }
-                self.profileSelection = nil
-                guard self.availabilityError(for: command) == nil else { self.profileRequest = nil; self.changed?(); return }
-                workspace.stage(project: project, profile: profile)
-                await workspace.applyPending()
-                self.profileRequest = nil
-                self.changed?()
-            }
-            return nil
+
         }
     }
     private static func presetID(_ id: UUID, _ provider: ManagedProvider) -> String { "chat.preset.\(id.uuidString).\(provider.rawValue).send" }
@@ -204,11 +180,6 @@ enum StudioInteractionCommand: Equatable, Sendable {
                 }
             }
         }
-        for project in (workspace?.catalog.projects ?? []).filter({ $0.id == workspace?.selection.project && !$0.isArchived }) {
-            for profile in project.profiles {
-                add("show.\(project.id.uuidString).profile.\(profile.id.uuidString).select", "Select \(project.name) · \(profile.name)", "Show Profiles", .selectProfile(project: project.id, profile: profile.id), scope: "studio")
-            }
-        }
         for (id, title) in [("audience.viewers", "Viewers by Provider"), ("audience.liveTime", "Local Live Elapsed Time"), ("audience.health", "Publishing Connection State")] {
             result.append(.init(id: id, title: title, category: "Audience", command: nil, unavailableReason: nil, kind: "feedback"))
         }
@@ -226,12 +197,6 @@ enum StudioInteractionCommand: Equatable, Sendable {
                 media: guest?.media.rawValue, muted: label.map { dispatcher?.state.mixer.channelMutes[$0] == true },
                 solo: label.map { dispatcher?.state.mixer.soloedChannels.contains($0) == true })
         }
-    }
-    func showProfilesSnapshot() -> StudioControlShowProfileState? {
-        guard let workspace else { return nil }
-        return .init(projectID: workspace.selection.project, profileID: workspace.selection.profile,
-            canSelect: current && workspace.canSwitch && !workspace.packageBusy && !workspace.permissionChoicePending && profileSelection == nil && dispatcher?.macros.isRunning != true,
-            requestedProjectID: profileRequest?.project, requestedProfileID: profileRequest?.profile)
     }
     func audienceSnapshot(now: Date = Date()) -> StudioControlAudienceState {
         // Preserve every advertised destination; complete-response byte bounds

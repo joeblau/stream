@@ -90,7 +90,7 @@ jobs:
         working-directory: apple
         run: |
           xcodegen generate
-          xcodebuild -resolvePackageDependencies -project Stream.xcodeproj -scheme StreamMac -derivedDataPath build/native-guest-ci -skipPackagePluginValidation
+          xcodebuild -resolvePackageDependencies -project Stream.xcodeproj -scheme Studio -derivedDataPath build/native-guest-ci -skipPackagePluginValidation
           GUEST_ARTIFACT="$PWD/build/native-guest-ci/SourcePackages/artifacts/haishinkit.swift/libdatachannel/libdatachannel.xcframework/macos-arm64_x86_64"
           python3 scripts/repair_desktop_transport_archives.py build/native-guest-ci
           GUEST_UNPATCHED="$PWD/build/native-guest-unpatched"

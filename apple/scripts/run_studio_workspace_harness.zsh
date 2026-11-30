@@ -16,7 +16,7 @@ spec['packages'].each_value{|p| p['path']=File.join(root,p['path']) if p['path']
 if ENV['STREAM_VENDOR_ROOT']
   spec['packages'].each_value{|p| p['path']=File.join(ENV['STREAM_VENDOR_ROOT'],File.basename(p['path'])) if p['path']}
 end
-spec['targets'].select!{|name,_| ['StreamCore','StreamMac'].include?(name)}
+spec['targets'].select!{|name,_| ['StreamCore','Studio'].include?(name)}
 # Tool fixtures exercise host code; they neither embed nor activate extensions.
 spec['targets'].each_value{|t| t['dependencies']&.reject!{|d| d['target'] && !spec['targets'].key?(d['target'])}}
 spec['schemes']={}
@@ -79,7 +79,7 @@ Dir.glob('StreamMac/**/*.swift').each do |path|
   excluded << path.delete_prefix('StreamMac/')
   generated << output
 end
-h=spec['targets'].delete('StreamMac')
+h=spec['targets'].delete('Studio').tap{|t|t['settings']['base'].delete('PRODUCT_NAME');t['settings']['base'].delete('PRODUCT_MODULE_NAME')}
 h['type']='tool'
 h['settings'] ||= {}
 h['settings']['base'] ||= {}
@@ -105,6 +105,8 @@ import StreamCore
 @MainActor struct WorkspaceApplicationRoot: View {
     @ObservedObject var workspace: StudioWorkspace
     @State private var hasCompletedFirstRun = true
+    @State private var showBackups = false
+    @State private var showStarterScenes = false
     private var sceneStore: SceneStore { workspace.runtime.sceneStore }
     private var previewProgram: PreviewProgramModel { workspace.runtime.previewProgram }
     private var streamController: StreamController { workspace.runtime.controller }

@@ -152,7 +152,7 @@ struct SoundboardPanelView: View {
                 }
             }
         }
-        .popover(item: $editingPad) { pad in
+        .studioPopover(item: $editingPad) { pad in
             PadEditorView(pad: pad,
                           onRelink: {
                               relinkPad = pad

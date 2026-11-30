@@ -482,9 +482,8 @@ private final class FailoverAudioProbe: @unchecked Sendable {
                   "Preview opt-in restarted public output or recording")
         controller.stopPreview()
         try await wait("Stopped wake preview retained pipeline") { !controller.failoverFixturePipelineRunning }
-        workspace.stage(project: catalog.selectedProjectID, profile: catalog.projects[0].profiles[1].id)
-        await workspace.applyPending()
-        try check(workspace.runtime !== runtime && workspace.pending == nil && !workspace.isSwitching,
+        await workspace.restore(.init(url: DesktopStorage.projectDirectory, document: runtime.sceneStore.document))
+        try check(workspace.runtime !== runtime && !workspace.isSwitching,
                   "Actual owned runtime retirement did not complete")
         try check(controller.failoverFixtureRetainedFrames == 0 && FailoverOwnedSources.enabled.isEmpty
             && controller.capturePool.activeSources.isEmpty && !controller.failoverFixturePipelineRunning,

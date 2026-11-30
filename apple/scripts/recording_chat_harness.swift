@@ -79,7 +79,7 @@ private final class ChatResumeAcknowledgement: @unchecked Sendable {
         let timeline = RecordingTimeline(), sessionID = UUID().uuidString
         let programURL = root.appendingPathComponent("Program.mp4")
         var prefs = RecordingChatPreferences(); prefs.enabled = true; prefs.includeAuthors = false
-        let context = RecordingContext(projectID: workspace.selection.project.uuidString, profileID: workspace.selection.profile.uuidString)
+        let context = RecordingContext(projectID: workspace.projectID.uuidString, profileID: workspace.profileID.uuidString)
         let archive = RecordingChatArchive(programURL: programURL, sessionID: sessionID, segmentIndex: 1,
             context: context, timeline: timeline, preferences: prefs)
         feed.install(archive)

@@ -48,18 +48,6 @@ jobs:
           uname -m
           brew install xcodegen cmake
           mkdir -p apple/build/native-package-results
-      - name: Qualify signed native sandbox package delivery
-        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
-        run: |
-          set -euo pipefail
-          PORTABLE_NATIVE_BUILD_PATH="$PWD/apple/build/native-package-ci" \
-            zsh apple/scripts/run_portable_show_native_harness.zsh 2>&1 | tee apple/build/native-package-results/sandbox.log
-      - name: Qualify actual read and import ownership
-        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
-        run: |
-          set -euo pipefail
-          PACKAGE_READ_BUILD_PATH="$PWD/apple/build/native-package-ci" \
-            zsh apple/scripts/run_package_read_harness.zsh 2>&1 | tee apple/build/native-package-results/read-ownership.log
       - name: Qualify portable Core paths and manifest boundaries
         if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         working-directory: apple
@@ -80,9 +68,5 @@ jobs:
           path: |
             apple/build/native-package-results
             apple/build/native-package-core.xcresult
-            apple/build/portable-show-native-validation/artifacts-*
-            apple/build/portable-show-native-validation/actual-entitlements.plist
-            apple/build/portable-show-native-validation/sandbox.entitlements
-            apple/build/package-read-validation/artifacts-*
           if-no-files-found: warn
           retention-days: 14

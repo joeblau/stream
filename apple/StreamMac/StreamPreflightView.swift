@@ -53,7 +53,7 @@ struct StreamPreflightView: View {
                 .font(.caption).foregroundStyle(.secondary)
             if controller.isRehearsing {
                 Button("End Local Rehearsal") { dispatcher.execute(.stopRehearsal) }
-                    .buttonStyle(.borderedProminent).tint(.orange)
+                    .modifier(StudioGlassButtonStyle(prominent: true)).tint(.orange)
             } else {
                 Button("Begin Local Rehearsal") { dispatcher.execute(.startRehearsal) }
                     .disabled(controller.streamState.isActive || recorder.state.isActive)

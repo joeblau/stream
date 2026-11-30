@@ -55,7 +55,7 @@ targets:
         # requirement, so CI can build and run the suite on whatever iOS
         # simulator the runner ships — not only an (unavailable) iOS 27 sim.
         IPHONEOS_DEPLOYMENT_TARGET: "18.0"
-        # The framework also builds for macOS (StreamMac). SDKROOT auto +
+        # The framework also builds for macOS (Studio). SDKROOT auto +
         # explicit SUPPORTED_PLATFORMS let one target serve both platforms;
         # the only version-gated API is NetworkPathSnapshot's iOS 26/macOS 26
         # link-quality probe, guarded by #available in source.
@@ -92,7 +92,7 @@ targets:
   # ---------------------------------------------------------------
   # iOS application (SwiftUI)
   # ---------------------------------------------------------------
-  Stream:
+  Field:
     type: application
     platform: iOS
     sources:
@@ -105,9 +105,14 @@ targets:
       - StreamBroadcast/FacecamCapture.swift
       - StreamBroadcast/FacecamCompositor.swift
       - StreamBroadcast/LatestCameraFrame.swift
+      # Icon Composer (Liquid Glass) app icon. Source of truth: Brand/Icons.
+      - path: Brand/Icons/Field.icon
+        type: file
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.joeblau.Stream
+        ASSETCATALOG_COMPILER_APPICON_NAME: Field
     info:
       path: Stream/Info.plist
       properties:
@@ -162,7 +167,7 @@ targets:
   # libraries must be loaded exactly once, into the app target only.
   # Swift 6 + strict concurrency come from the project base settings.
   # ---------------------------------------------------------------
-  StreamMac:
+  Studio:
     type: application
     platform: macOS
     sources:
@@ -183,9 +188,19 @@ targets:
       # requires explicit admission plus ephemeral service relay credentials.
       - NativeGuestReceivePrototype/NativeGuestReceiver.swift
       - NativeGuestReceivePrototype/GuestReceive.cpp
+      # Icon Composer (Liquid Glass) app icon. Source of truth: Brand/Icons.
+      - path: Brand/Icons/Studio.icon
+        type: file
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.joeblau.StreamMac
+        ASSETCATALOG_COMPILER_APPICON_NAME: Studio
+        # Users see this app as "Stream" (Stream.app, menu bar, Dock, Finder and
+        # the Privacy & Security permission lists); the target and scheme are
+        # "Studio". Harness scripts drop PRODUCT_NAME from their copied target.
+        PRODUCT_NAME: Stream
+        PRODUCT_MODULE_NAME: Studio
         # Developer ID profiles authorize the existing App Group and Keychain claims.
         PROVISIONING_PROFILE_SPECIFIER: $(STREAM_MAC_PROVISIONING_PROFILE)
         ENABLE_HARDENED_RUNTIME: YES
@@ -218,18 +233,6 @@ targets:
       properties:
         StreamVirtualOutputAppGroup: $(DEVELOPMENT_TEAM).com.joeblau.Stream.VirtualOutputs
         StreamVirtualOutputTeam: $(DEVELOPMENT_TEAM)
-        CFBundleDocumentTypes:
-          - CFBundleTypeName: Stream Show
-            CFBundleTypeRole: Editor
-            LSHandlerRank: Owner
-            LSItemContentTypes: [com.joeblau.stream.show]
-            LSTypeIsPackage: true
-        UTExportedTypeDeclarations:
-          - UTTypeIdentifier: com.joeblau.stream.show
-            UTTypeDescription: Stream Show Package
-            UTTypeConformsTo: [com.apple.package, public.directory]
-            UTTypeTagSpecification:
-              public.filename-extension: [streamshow]
     entitlements:
       path: StreamMac/StreamMac.entitlements
       properties:
@@ -263,6 +266,9 @@ targets:
         keychain-access-groups:
           - $(AppIdentifierPrefix)com.joeblau.Stream
     dependencies:
+      - target: WindowSizingService
+        embed: true
+        link: false
       - target: StreamBrowserAudioHelper
         embed: true
         link: false
@@ -320,6 +326,33 @@ targets:
         com.apple.security.application-groups:
           - group.com.joeblau.Stream
 
+  WindowSizingService:
+    productName: com.joeblau.StreamMac.WindowSizing
+    type: xpc-service
+    platform: macOS
+    sources:
+      - WindowSizingService
+      - StreamMac/WindowSizingProtocol.swift
+    info:
+      path: WindowSizingService/Info.plist
+      properties:
+        CFBundleDisplayName: Stream Window Sizing
+        XPCService:
+          ServiceType: Application
+          # Run in the user's login session (the default is a new one): the
+          # helper reads the window list and display geometry, which are
+          # per-session window-server resources.
+          JoinExistingSession: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.joeblau.StreamMac.WindowSizing
+        MACOSX_DEPLOYMENT_TARGET: "14.0"
+        GENERATE_INFOPLIST_FILE: YES
+        ENABLE_APP_SANDBOX: NO
+        ENABLE_HARDENED_RUNTIME: YES
+        SKIP_INSTALL: YES
+        TARGETED_DEVICE_FAMILY: ""
+
   StreamCameraExtension:
     type: system-extension
     platform: macOS
@@ -358,10 +391,10 @@ targets:
 # CLI/CI-buildable scheme (Xcode otherwise auto-creates a local one).
 # ---------------------------------------------------------------
 schemes:
-  Stream:
+  Field:
     build:
       targets:
-        Stream: all
+        Field: all
         StreamCoreTests: [test]
     run:
       config: Debug
@@ -373,12 +406,12 @@ schemes:
       config: Release
 
   # ---------------------------------------------------------------
-  # macOS app scheme (deterministic, CLI/CI-buildable like Stream's).
+  # macOS app scheme (deterministic, CLI/CI-buildable like Field's).
   # ---------------------------------------------------------------
-  StreamMac:
+  Studio:
     build:
       targets:
-        StreamMac: all
+        Studio: all
         StreamCoreTests: [test]
     run:
       config: Debug

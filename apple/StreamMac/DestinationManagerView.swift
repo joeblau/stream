@@ -65,13 +65,13 @@ struct DestinationManagerView: View {
                 Spacer()
                 Button("Apply Destinations") { session.apply() }
                     .disabled(!session.canApply)
-                    .buttonStyle(.borderedProminent)
+                    .modifier(StudioGlassButtonStyle(prominent: true))
             }
             Text("Connection edits apply at the next destination start. Duplicate destinations start disabled. Credentials are saved by ID in this Mac's Keychain and excluded from projects.")
                 .font(.caption).foregroundStyle(.secondary)
         }
         .padding(10)
-        .sheet(item: $guidedSetup) { template in
+        .studioSheet(item: $guidedSetup) { template in
             GuidedDestinationSetupView(template: template) { transport in
                 session.create(template, transport: transport)
             }

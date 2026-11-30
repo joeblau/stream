@@ -218,7 +218,7 @@ final class AppAudioCapture: ObservableObject {
             // Fail closed: the studio can never be an app-audio target — its
             // own audio must never enter the program mix through a source.
             guard bundleID != ScreenSourceCapture.studioBundleID else {
-                return .failed("StreamMac can't capture its own audio as an app source. Pick a different application.")
+                return .failed("Stream can't capture its own audio as an app source. Pick a different application.")
             }
             guard let application = content.applications
                 .first(where: { $0.bundleIdentifier == bundleID }) else {

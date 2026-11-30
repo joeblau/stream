@@ -13,6 +13,8 @@ struct StreamMacApp: App {
     private var permissions: PermissionsManager { workspace.runtime.permissions }
     private var recorder: RecordingController { workspace.runtime.recorder }
     private var dispatcher: StudioCommandDispatcher { workspace.runtime.dispatcher }
+    @State private var showStarterScenes = false
+    @State private var showBackups = false
     @AppStorage("onboarding.hasCompletedFirstRun") private var hasCompletedFirstRun = false
 
     // `SwiftUI.Scene` is qualified because the module also defines a `Scene`
@@ -20,15 +22,11 @@ struct StreamMacApp: App {
     var body: some SwiftUI.Scene {
         // One persistent studio window per running app: `Window` (unlike
         // `WindowGroup`) never opens a second copy — File > New Window and a
-        // relaunch while running just focus the existing one. Settings live
-        // inside this shell as an embedded pane (W04), so there is no
-        // separate `SwiftUI.Settings` scene.
+        // relaunch while running just focus the existing one. Settings open as a sheet attached to this window.
         Window("Stream Studio", id: "studio") {
             MainWindowView(firstRunCompleted: $hasCompletedFirstRun)
                 .environmentObject(workspace)
-                .environment(\.sessionRecovery, workspace.recovery)
                 .environment(\.providerAccounts, workspace.runtime.providerAccounts)
-                .onOpenURL { workspace.previewPackage($0) }
                 .environmentObject(sceneStore)
                 .environmentObject(previewProgram)
                 .environmentObject(streamController)
@@ -43,7 +41,9 @@ struct StreamMacApp: App {
                 .environmentObject(recorder)
                 .environmentObject(dispatcher)
                 .environmentObject(workspace.runtime.localControl)
-                .sheet(item: $workspace.sceneRecovery) { backup in
+                .studioSheet(isPresented: $showStarterScenes) { StarterSceneGallery().environmentObject(workspace) }
+                .studioSheet(isPresented: $showBackups) { SceneBackupHistoryView().environmentObject(workspace) }
+                .studioSheet(item: $workspace.sceneRecovery) { backup in
                     SceneRecoveryView(backup: backup)
                         .environmentObject(workspace)
                 }
@@ -57,13 +57,16 @@ struct StreamMacApp: App {
                 // The smallest supported production layout (1024×640): all
                 // panels stay usable, and any of them can collapse from there.
                 .frame(minWidth: 1024, minHeight: 640)
-                .onAppear { StudioPackageOpenReceiver.shared.bind(workspace) }
                 // Retire the entire injected subtree with its original runtime.
                 .id(ObjectIdentifier(workspace.runtime))
         }
         .defaultSize(width: 1440, height: 900)
         .windowResizability(.contentMinSize)
         .commands {
+            CommandGroup(after: .newItem) {
+                Button("Starter Scenes…") { showStarterScenes = true }
+                Button("Scene Backup History…") { showBackups = true }
+            }
             let commandRuntime = workspace.runtime
             SceneBrowserReorderingCommands(store: commandRuntime.sceneStore, dispatcher: commandRuntime.dispatcher,
                                            isCurrentRuntime: { workspace.runtime === commandRuntime })
@@ -82,9 +85,7 @@ struct StreamMacApp: App {
                 .keyboardShortcut("z", modifiers: [.command, .shift])
                 .disabled(!dispatcher.state.canRedo)
             }
-            // Takes over the app menu's Settings slot: ⌘, opens the embedded
-            // settings pane (and closes it when already open) — routed through
-            // the W05 command layer like every other studio action.
+            // The app menu and ⌘, open the same window-modal sheet.
             CommandGroup(replacing: .appSettings) {
                 Button(settingsSession.isPresented ? "Close Settings" : "Settings…") {
                     dispatcher.execute(settingsSession.isPresented
@@ -126,6 +127,20 @@ struct StreamMacApp: App {
                         }
                     }
                     .keyboardShortcut(toolShortcut(tool), modifiers: [.command, .option])
+                }
+                // Stroke color (session state on the annotation store).
+                Menu("Color") {
+                    ForEach(Array(zip(AnnotationStore.palette, ["Red", "Orange", "Yellow", "Green", "Blue", "White"])), id: \.0) { hex, name in
+                        Button {
+                            dispatcher.annotations.colorHex = hex
+                        } label: {
+                            if annotationState.colorHex == hex {
+                                Label(name, systemImage: "checkmark")
+                            } else {
+                                Text(name)
+                            }
+                        }
+                    }
                 }
                 Divider()
                 Button("Undo Annotation") {

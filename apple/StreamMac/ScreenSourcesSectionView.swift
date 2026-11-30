@@ -76,7 +76,7 @@ struct ScreenSourcesSectionView: View {
         } header: {
             Text("Screen Sources")
         }
-        .sheet(item: $pickerMode) { mode in
+        .studioSheet(item: $pickerMode) { mode in
             ScreenSourcePickerView { name, payload in
                 switch mode {
                 case .add:
@@ -103,14 +103,14 @@ struct ScreenSourcesSectionView: View {
         // C03: per-source privacy editor (cursor/audio overrides, app and
         // window exclusions). Applying re-keys the capture pool, so the
         // source's capture restarts with the resolved filter.
-        .sheet(item: $privacyTarget) { source in
+        .studioSheet(item: $privacyTarget) { source in
             if case .screen(let payload) = source.payload {
                 ScreenSourcePrivacyView(source: source, payload: payload)
             }
         }
         // C04: per-source region/zoom/tracking editor. Applying re-keys the
         // capture pool, so the source's capture restarts with the new crop.
-        .sheet(item: $regionTarget) { source in
+        .studioSheet(item: $regionTarget) { source in
             if case .screen(let payload) = source.payload {
                 ScreenSourceRegionView(source: source, payload: payload)
             }

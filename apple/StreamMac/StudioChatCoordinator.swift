@@ -204,8 +204,10 @@ enum StudioGuestPublicChatUpdate {
     }
     var audienceStagingError: String? {
         guard !closed else { return "This chat session has ended." }
+        // Staging itself is the deliberate step. With direct-live editing
+        // the staged card publishes at once; otherwise Take publishes it.
         guard previewProgram?.stagedScene != nil else { return "Choose a staged scene first." }
-        return previewProgram?.directLiveEditing == true ? "Turn off Direct Live Editing before staging an audience alert. Take publishes the card." : nil
+        return nil
     }
     var alertSlotCreationError: String? {
         if let reason = audienceStagingError { return reason }
@@ -451,6 +453,9 @@ enum StudioGuestPublicChatUpdate {
         let load = staticEmoteLoad, ticket = UUID()
         let author = includeAuthor, platform = includePlatform
         let style = message.audienceEvent.map { audienceStyle(for: $0) }
+        // The explicit Stage click authorizes this editing mode only: late
+        // artwork never crosses a switch between staged and direct-live.
+        let directLive = previewProgram?.directLiveEditing
         emoteInFlight.insert(ticket)
         let task = Task { @MainActor [weak self] in
             defer { self?.finishStaticEmoteOperation(ticket) }
@@ -467,6 +472,7 @@ enum StudioGuestPublicChatUpdate {
                 }
                 guard let self, !Task.isCancelled, !self.closed, self.staticEmotesEnabled,
                       self.emoteTasks[slot]?.id == ticket, self.audienceStagingError == nil,
+                      self.previewProgram?.directLiveEditing == directLive,
                       !alert || self.alertPromotionEnabled, self.queue.message(id) == message,
                       self.includeAuthor == author, self.includePlatform == platform,
                       !alert || message.audienceEvent.map({ self.audienceStyle(for: $0) }) == style,

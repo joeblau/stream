@@ -51,7 +51,7 @@ final class BrowserWidgetAudioSocket: @unchecked Sendable {
             let requirement = try signedRequirement(identifier: hostIdentifier, team: own.team!)
             let peer = try staticIdentity(at: host, requirement: requirement)
             guard peer.executable.path.hasPrefix(host.path + "/"),
-                  peer.executable == host.appendingPathComponent("Contents/MacOS/StreamMac").resolvingSymlinksInPath() else { throw SocketError.invalidSignature }
+                  peer.executable == host.appendingPathComponent("Contents/MacOS/Stream").resolvingSymlinksInPath() else { throw SocketError.invalidSignature }
             try requireSandboxGroup(peer)
             return Authority(expected: peer, requirement: requirement, root: try container(), production: true)
         }

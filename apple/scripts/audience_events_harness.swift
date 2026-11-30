@@ -100,13 +100,20 @@ private func requireAudience(_ value: @autoclosure () -> Bool, _ reason: String)
         let output = folder.appendingPathComponent("TakenAlert.png")
         try CIContext().writePNGRepresentation(of: CIImage(cvPixelBuffer: CMSampleBufferGetImageBuffer(visible.sampleBuffer)!),
             to: output, format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!)
+        // Direct-live editing: the explicit Stage click is the deliberate
+        // step, so the card and its Hide reach Program at once.
         preview.setDirectLiveEditing(true)
-        let direct = preview.stagedScene
-        requireAudience(!chat.stageAudienceAlert(message.id), "Direct Live Editing bypassed alert Take policy")
         chat.hideAudienceAlert()
-        requireAudience(preview.stagedScene == direct && pixels(render(preview.programScene!, renderer: renderer)) == shown,
-            "Direct-live refusal edited an alert")
+        requireAudience(pixels(render(preview.programScene!, renderer: renderer)) == blank,
+            "Direct-live Hide left alert pixels in Program")
+        chat.setAudienceStyle(.teal, for: .superChat) // the palette the taken card used
+        requireAudience(chat.stageAudienceAlert(message.id), "Direct Live Editing refused an explicit alert promotion")
+        chat.setAudienceStyle(.violet, for: .superChat)
+        requireAudience(preview.programScene == preview.stagedScene
+            && pixels(render(preview.programScene!, renderer: renderer)) != blank,
+            "Direct-live alert promotion did not publish to Program")
         preview.setDirectLiveEditing(false)
+        let direct = preview.stagedScene
         chat.alertPromotionEnabled = false
         requireAudience(preview.stagedScene == direct, "Disabling promotion unexpectedly changed output")
         chat.hideAudienceAlert()
@@ -164,6 +171,6 @@ private func requireAudience(_ value: @autoclosure () -> Bool, _ reason: String)
         requireAudience(!reloaded.stageAudienceAlert(message.id) && preview.stagedScene == retired
             && (try? Data(contentsOf: preferences)) == persisted, "A retained old chat session mutated composition or style metadata")
         try await StaticEmoteAudienceFixture.run(folder: folder)
-        print("PASS: actual public event decoder/coordinator/dispatcher/native renderer; off-by-default manual promotion, separate bounded slots and per-event palettes, arrival/setting/direct-live/removed-event refusal, exact Unicode/literal braces, native pixels only after Take, staged Hide/pages, style reload without rearming; no credentials/device/media fetch. Artifact: \(output.path)")
+        print("PASS: actual public event decoder/coordinator/dispatcher/native renderer; off-by-default manual promotion, separate bounded slots and per-event palettes, arrival/setting/removed-event refusal, direct-live publish on explicit Stage, exact Unicode/literal braces, native pixels only after Take, staged Hide/pages, style reload without rearming; no credentials/device/media fetch. Artifact: \(output.path)")
     }
 }

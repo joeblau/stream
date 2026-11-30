@@ -10,7 +10,7 @@ final class StudioAutomationEndpoint {
     private weak var dispatcher: StudioCommandDispatcher?
     private weak var permissions: PermissionsManager?
     private var directory: URL?
-    private var name = "Current Show Profile"
+    private var name = "Studio"
     private var layers: () -> [LayerNode] = { [] }
     private let defaults: UserDefaults
     private weak var studioWindow: NSWindow?
@@ -22,7 +22,7 @@ final class StudioAutomationEndpoint {
     init(defaults: UserDefaults = .standard) { self.defaults = defaults }
 
     func bind(dispatcher: StudioCommandDispatcher, permissions: PermissionsManager,
-              profileName: String = "Current Show Profile", stagedLayers: @escaping () -> [LayerNode]) {
+              profileName: String = "Studio", stagedLayers: @escaping () -> [LayerNode]) {
         if self.dispatcher !== dispatcher { studioReady = false }
         self.dispatcher = dispatcher; self.permissions = permissions
         directory = DesktopStorage.projectDirectory; name = profileName; layers = stagedLayers
@@ -47,7 +47,7 @@ final class StudioAutomationEndpoint {
         let deadline = Date().addingTimeInterval(5)
         while !isBound {
             try Task.checkCancellation()
-            guard Date() < deadline else { throw StudioAutomationFailure(code: "runtimeUnavailable", message: "Open the studio and its intended show profile, then run this action again.") }
+            guard Date() < deadline else { throw StudioAutomationFailure(code: "runtimeUnavailable", message: "Open the studio, then run this action again.") }
             try await Task.sleep(for: .milliseconds(100))
         }
     }
@@ -128,8 +128,8 @@ final class StudioAutomationEndpoint {
         return makeSnapshot(result.state)
     }
     private func activeDispatcher(profileID: String) throws -> StudioCommandDispatcher {
-        guard isBound, let dispatcher, let directory else { throw StudioAutomationFailure(code: "runtimeUnavailable", message: "The studio is changing show profiles or has not opened yet.") }
-        guard directory.lastPathComponent == profileID else { throw StudioAutomationFailure(code: "profileChanged", message: "Open the show profile saved in this shortcut. Automation does not select a different active session.") }
+        guard isBound, let dispatcher, let directory else { throw StudioAutomationFailure(code: "runtimeUnavailable", message: "The studio is restoring its workspace or has not opened yet.") }
+        guard directory.lastPathComponent == profileID else { throw StudioAutomationFailure(code: "profileChanged", message: "Choose a resource from the current studio workspace.") }
         return dispatcher
     }
     private var hasSheet: Bool {

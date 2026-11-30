@@ -29,7 +29,7 @@ private final class GrantOwner {
         precondition(current.programSceneID == scenes.last && current.id == original.sessionID)
         // Simulate a process ending without a clean shutdown callback.
         let restarted = SessionRecoveryCoordinator(directory: directory)
-        precondition(restarted.pending?.id == original.sessionID && restarted.showReview)
+        precondition(restarted.pending?.id == original.sessionID)
         var restoreCalls = 0
         restarted.restoreLocalContext = { received in
             restoreCalls += 1
@@ -67,12 +67,12 @@ private final class GrantOwner {
         let preservedPriorURL = corruptDirectory.appendingPathComponent("pending.v1.json")
         try JSONEncoder().encode(current).write(to: preservedPriorURL)
         let readablePrior = SessionRecoveryCoordinator(directory: corruptDirectory)
-        precondition(readablePrior.pending?.id == current.id && readablePrior.showReview && readablePrior.error != nil,
+        precondition(readablePrior.pending?.id == current.id && readablePrior.error != nil,
                      "A damaged latest checkpoint must not hide a valid preserved interruption")
         try corruptBytes.write(to: preservedPriorURL)
         try JSONEncoder().encode(current).write(to: corruptURL)
         let readableLatest = SessionRecoveryCoordinator(directory: corruptDirectory)
-        precondition(readableLatest.pending?.id == current.id && readableLatest.showReview && readableLatest.error != nil,
+        precondition(readableLatest.pending?.id == current.id && readableLatest.error != nil,
                      "A damaged preserved checkpoint must not hide a valid latest interruption")
         let preservedCorruptPrior = try Data(contentsOf: preservedPriorURL)
         precondition(preservedCorruptPrior == corruptBytes)

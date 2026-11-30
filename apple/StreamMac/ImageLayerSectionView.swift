@@ -55,7 +55,7 @@ struct ImageLayerSectionView: View {
         Group {
             Section("Image Layers") {
                 Button("Add Image Layer…") { pickTarget = .add }
-                Text("PNG, JPEG, HEIF, TIFF, or PDF — or drop an image file onto the preview canvas. Alpha is preserved, so transparent logos composite cleanly.")
+                Text("PNG, JPEG, HEIF, TIFF, or PDF — or drop an image file onto the screen. Alpha is preserved, so transparent logos composite cleanly.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

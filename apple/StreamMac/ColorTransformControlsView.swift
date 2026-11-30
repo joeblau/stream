@@ -34,7 +34,7 @@ struct ColorTransformControlsView: View {
                 Slider(value: $effects.chromaKey.spill, in: 0...1) { Text("Spill Suppression") }
                     .accessibilityValue(percent(effects.chromaKey.spill))
                 Toggle("Before / Bypass Key", isOn: $effects.chromaKey.isBypassed)
-                Text("Compare before and after in Preview. Layer edits reach Program on Take; source defaults affect both.")
+                Text("Toggle the bypass to compare before and after. Changes reach Program immediately.")
                     .font(.caption).foregroundStyle(.secondary)
                 DisclosureGroup("Garbage Mask", isExpanded: $showMask) {
                     // Keep a positive source-space rectangle while dragging.

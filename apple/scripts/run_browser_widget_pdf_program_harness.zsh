@@ -8,13 +8,13 @@ ruby -ryaml -rjson - "$PDF_DIR" <<'RUBY'
 root=Dir.pwd; folder=File.expand_path(ARGV[0]); spec=YAML.load_file('project.yml')
 spec['name']='BrowserWidgetPDFProgramValidation'
 spec['packages'].each_value { |package| package['path']=ENV['STREAM_VENDOR_ROOT'] ? File.join(ENV['STREAM_VENDOR_ROOT'],File.basename(package['path'])) : File.join(root,package['path']) if package['path'] }
-spec['targets'].select! { |name,_| ['StreamCore','StreamMac'].include?(name) }; spec['schemes']={}
+spec['targets'].select! { |name,_| ['StreamCore','Studio'].include?(name) }; spec['schemes']={}
 spec['targets'].each_value do |target|
   target['dependencies']&.reject! { |d| d['target'] && !spec['targets'].key?(d['target']) }
   target['sources'].map! { |s| s.is_a?(String) ? File.join(root,s) : s.merge('path'=>File.join(root,s['path'])) }
   target.delete('entitlements'); target.delete('info')
 end
-target=spec['targets'].delete('StreamMac'); target['type']='tool'
+target=spec['targets'].delete('Studio').tap{|t|t['settings']['base'].delete('PRODUCT_NAME');t['settings']['base'].delete('PRODUCT_MODULE_NAME')}; target['type']='tool'
 require File.join(root,'scripts/guest_fixture_boundaries')
 StreamGuestFixtureBoundaries.apply(spec['targets']['StreamCore'],target,root,folder)
 target['sources'] << File.join(root,'scripts/browser_widget_pdf_program_harness.swift')

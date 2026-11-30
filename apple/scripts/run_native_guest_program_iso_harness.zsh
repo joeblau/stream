@@ -17,14 +17,14 @@ spec['packages'].each_value{|p| p['path']=File.join(root,p['path']) if p['path']
 if ENV['STREAM_VENDOR_ROOT']
   spec['packages'].each_value{|p| p['path']=File.join(ENV['STREAM_VENDOR_ROOT'],File.basename(p['path'])) if p['path']}
 end
-spec['targets'].select!{|name,_| ['StreamCore','StreamMac'].include?(name)}
+spec['targets'].select!{|name,_| ['StreamCore','Studio'].include?(name)}
 spec['targets'].each_value{|t| t['dependencies']&.reject!{|d| d['target'] && !spec['targets'].key?(d['target'])}}
 spec['schemes']={}
 spec['targets'].each_value do |target|
   target['sources'].map!{|s| s.is_a?(String) ? File.join(root,s) : s.merge('path'=>File.join(root,s['path']))}
   target.delete('entitlements')
 end
-target=spec['targets'].delete('StreamMac')
+target=spec['targets'].delete('Studio').tap{|t|t['settings']['base'].delete('PRODUCT_NAME');t['settings']['base'].delete('PRODUCT_MODULE_NAME')}
 target['type']='tool'
 target.delete('info')
 require File.join(root, 'scripts/guest_fixture_boundaries')

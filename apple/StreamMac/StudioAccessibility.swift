@@ -40,7 +40,7 @@ struct StudioInterfacePreferences: View {
             Text("Interface text size: \(Int(textSize)) points").studioTextStyle(.caption)
             Toggle("Increase interface contrast", isOn: $increaseContrast)
             Toggle("Reduce interface motion", isOn: $reduceMotion)
-            Text("Interface preferences apply immediately. System accessibility preferences are also honored. Use Compact Layout from the toolbar on a smaller display.")
+            Text("Interface preferences apply immediately. System accessibility preferences are also honored. Hide the scenes or comments panel from the toolbar on a smaller display.")
                 .studioTextStyle(.caption).foregroundStyle(.studioSecondary)
         }
     }
@@ -54,6 +54,7 @@ struct StudioInterfaceModifier: ViewModifier {
     @Environment(\.colorSchemeContrast) private var systemContrast
     func body(content: Content) -> some View {
         content
+            .modifier(StudioGlassButtonStyle(prominent: false))
             .font(.system(size: min(20, max(11, textSize))))
             .environment(\.studioTextScale, min(20, max(11, textSize)) / 13)
             .environment(\.dynamicTypeSize, textSize >= 18 ? .accessibility1 : textSize >= 16 ? .xxxLarge : textSize >= 14 ? .xLarge : .large)
@@ -142,5 +143,27 @@ private struct StudioTextStyle: ViewModifier {
 extension View {
     func studioTextStyle(_ style: Font.TextStyle, weight: Font.Weight? = nil) -> some View {
         modifier(StudioTextStyle(style: style, weight: weight))
+    }
+}
+
+/// Liquid Glass on macOS 26+, the closest bordered equivalent before that.
+struct StudioGlassButtonStyle: ViewModifier {
+    let prominent: Bool
+
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.studioIncreaseContrast) private var increasedContrast
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26, *), !reduceTransparency, !increasedContrast {
+            if prominent {
+                content.buttonStyle(.glassProminent)
+            } else {
+                content.buttonStyle(.glass)
+            }
+        } else if prominent {
+            content.buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
+        } else {
+            content.buttonStyle(.bordered).buttonBorderShape(.capsule)
+        }
     }
 }

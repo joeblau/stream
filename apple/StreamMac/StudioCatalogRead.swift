@@ -8,6 +8,7 @@ enum StudioCatalogRead {
     struct Snapshot {
         let catalog: StudioProjectCatalog
         let recoveryFile: URL?
+        var savedCatalog: StudioProjectCatalog?
     }
 
     static func load(at url: URL) -> Snapshot {
@@ -15,7 +16,7 @@ enum StudioCatalogRead {
             let data = try Data(contentsOf: url)
             if let catalog = try? JSONDecoder().decode(StudioProjectCatalog.self, from: data),
                catalog.validationError == nil {
-                return Snapshot(catalog: catalog, recoveryFile: nil)
+                return Snapshot(catalog: catalog, recoveryFile: nil, savedCatalog: catalog)
             }
         } catch {
             if isMissing(error) {
@@ -36,8 +37,8 @@ enum StudioCatalogRead {
                   let catalog = try? JSONDecoder().decode(StudioProjectCatalog.self, from: bytes),
                   catalog.validationError == nil else { return nil }
             return catalog
-        }.first ?? StudioProjectCatalog()
-        return Snapshot(catalog: recovered, recoveryFile: url)
+        }.first
+        return Snapshot(catalog: recovered ?? StudioProjectCatalog(), recoveryFile: url, savedCatalog: recovered)
     }
 
     private static func isMissing(_ error: Error) -> Bool {

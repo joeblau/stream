@@ -14,12 +14,12 @@ compiled=source.replace(guard,'        // Negative control: authority guard remo
 ruby=r'''require 'yaml';require 'json';root=ARGV[0];folder=ARGV[1]
 spec=YAML.load_file(File.join(root,'project.yml'));spec['name']='CompositionClockAuthority'
 spec['packages'].each_value{|p|p['path']=File.join(ENV.fetch('STREAM_VENDOR_ROOT',File.join(root,'Vendor')),File.basename(p['path'])) if p['path']}
-spec['targets'].select!{|name,_|['StreamCore','StreamMac'].include?(name)};spec['schemes']={}
+spec['targets'].select!{|name,_|['StreamCore','Studio'].include?(name)};spec['schemes']={}
 spec['targets'].each_value do |t|
  t['dependencies']&.reject!{|d|d['target']&&!spec['targets'].key?(d['target'])}
  t['sources'].map!{|s|s.is_a?(String) ? File.join(root,s) : s.merge('path'=>File.join(root,s['path']))};t.delete('entitlements')
 end
-h=spec['targets'].delete('StreamMac');h['type']='tool'
+h=spec['targets'].delete('Studio').tap{|t|t['settings']['base'].delete('PRODUCT_NAME');t['settings']['base'].delete('PRODUCT_MODULE_NAME')};h['type']='tool'
 h['sources'][0]={'path'=>File.join(root,'StreamMac'),'excludes'=>['StreamMacApp.swift','CompositionEngine.swift']}
 h['sources']<<File.join(folder,'CompositionEngine.swift')
 h['sources']<<File.join(root,'scripts/composition_clock_authority_harness.swift')

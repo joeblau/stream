@@ -82,12 +82,12 @@ ruby = r'''require 'yaml';require 'json';root=ARGV[0];folder=ARGV[1]
 spec=YAML.load_file(File.join(root,'project.yml'));spec['name']='PublisherRepeatCache'
 spec['packages'].select!{|name,_|name=='HaishinKit'}
 spec['packages'].each_value{|p|p['path']=File.join(ENV.fetch('STREAM_VENDOR_ROOT',File.join(root,'Vendor')),File.basename(p['path'])) if p['path']}
-spec['targets'].select!{|name,_|['StreamCore','StreamMac'].include?(name)};spec['schemes']={}
+spec['targets'].select!{|name,_|['StreamCore','Studio'].include?(name)};spec['schemes']={}
 spec['targets'].each_value do |t|
  t['dependencies']&.reject!{|d| (d['target']&&!spec['targets'].key?(d['target'])) || d['package']=='Syphon'}
  t['sources'].map!{|s|s.is_a?(String) ? File.join(root,s) : s.merge('path'=>File.join(root,s['path']))};t.delete('entitlements');t.delete('info')
 end
-h=spec['targets'].delete('StreamMac');h['type']='tool'
+h=spec['targets'].delete('Studio').tap{|t|t['settings']['base'].delete('PRODUCT_NAME');t['settings']['base'].delete('PRODUCT_MODULE_NAME')};h['type']='tool'
 h['sources']=[File.join(root,'StreamBroadcast/Publisher.swift'),File.join(folder,'RTMPPublisher.swift'),File.join(folder,'SessionPublisher.swift'),File.join(root,'scripts/publisher_repeat_cache_harness.swift')]
 h['settings']['base'].delete('SWIFT_OBJC_BRIDGING_HEADER')
 h['settings']['base']['SWIFT_ACTIVE_COMPILATION_CONDITIONS']='$(inherited) STREAM_NATIVE_VALIDATION'

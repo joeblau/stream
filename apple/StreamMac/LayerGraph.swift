@@ -70,6 +70,53 @@ enum LayerAnchor: String, Codable, CaseIterable, Sendable {
     case topLeft, topRight, bottomLeft, bottomRight, center
 }
 
+/// Fixed formats use Program pixels. Aspect-only formats keep the layer width.
+enum LayerFrameFormat: String, Codable, CaseIterable, Sendable {
+    case programFrame, square, classic, tall, landscape, portrait
+    case hd720, fullHD, dci2K, qhd, uhd4K, mobile1080
+
+    func dimensions(in canvas: CGSize) -> CGSize {
+        switch self {
+        case .programFrame: canvas
+        case .classic: CGSize(width: 4, height: 3)
+        case .tall: CGSize(width: 3, height: 4)
+        case .square: CGSize(width: 1, height: 1)
+        case .landscape: CGSize(width: 16, height: 9)
+        case .portrait: CGSize(width: 9, height: 16)
+        case .hd720: CGSize(width: 1280, height: 720)
+        case .fullHD: CGSize(width: 1920, height: 1080)
+        case .dci2K: CGSize(width: 2048, height: 1080)
+        case .qhd: CGSize(width: 2560, height: 1440)
+        case .uhd4K: CGSize(width: 3840, height: 2160)
+        case .mobile1080: CGSize(width: 1080, height: 1920)
+        }
+    }
+
+    var fixesDimensions: Bool {
+        switch self {
+        case .square, .classic, .tall, .landscape, .portrait: false
+        default: true
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .programFrame: "Fill Program Frame"
+        case .classic: "Classic · 4:3"
+        case .tall: "Tall · 3:4"
+        case .square: "Square · 1:1"
+        case .landscape: "Widescreen · 16:9"
+        case .portrait: "Mobile · 9:16"
+        case .hd720: "720p · 1280 × 720"
+        case .fullHD: "1080p · 1920 × 1080"
+        case .dci2K: "DCI 2K · 2048 × 1080"
+        case .qhd: "1440p QHD · 2560 × 1440"
+        case .uhd4K: "4K UHD · 3840 × 2160"
+        case .mobile1080: "Mobile 1080p · 1080 × 1920"
+        }
+    }
+}
+
 /// Placement of one layer on the canvas. For a camera PIP layer, `size.width`
 /// is the classic PIP scale (fraction of frame width, 0.10...0.40); renderers
 /// aspect-fit the source, so `size.height` is nominal there.
@@ -78,6 +125,30 @@ struct LayerTransform: Hashable, Codable, Sendable {
     var size: GraphSize
     var anchor: LayerAnchor
     var rotationDegrees: Double
+    var frameFormat: LayerFrameFormat?
+
+    func pixelSize(in canvas: CGSize) -> CGSize {
+        let width = size.width * canvas.width
+        guard let frameFormat else { return CGSize(width: width, height: size.height * canvas.height) }
+        let dimensions = frameFormat.dimensions(in: canvas)
+        if frameFormat.fixesDimensions { return dimensions }
+        return CGSize(width: width, height: width * dimensions.height / dimensions.width)
+    }
+
+    func applyingFrameFormat(_ format: LayerFrameFormat?, in canvas: CGSize) -> Self {
+        if format == .programFrame {
+            var result = Self.fullscreen
+            result.frameFormat = format
+            return result
+        }
+        var result = self
+        let previous = pixelSize(in: canvas)
+        result.size = GraphSize(width: previous.width / canvas.width, height: previous.height / canvas.height)
+        result.frameFormat = format
+        let updated = result.pixelSize(in: canvas)
+        result.size = GraphSize(width: updated.width / canvas.width, height: updated.height / canvas.height)
+        return result
+    }
 
     init(position: GraphPoint,
          size: GraphSize,
@@ -233,6 +304,9 @@ struct ScreenSourcePayload: Hashable, Codable, Sendable {
     /// relaunches or recreates the window — so relinking matches the owning
     /// app (this) plus `windowTitle` instead. C10 owns full relinking.
     var applicationBundleID: String? = nil
+    /// Opt-in for an Application layer. Older screen sources never launch apps.
+    var opensApplication: Bool?
+    var applicationFrameFormat: LayerFrameFormat?
     /// C02: the window title persisted alongside `targetIdentifier`; the
     /// second half of the window relink key (owning app + title).
     var windowTitle: String? = nil
@@ -277,6 +351,8 @@ struct ScreenSourcePayload: Hashable, Codable, Sendable {
         target = try container.decodeIfPresent(Target.self, forKey: .target) ?? .display
         targetIdentifier = try container.decodeIfPresent(String.self, forKey: .targetIdentifier)
         applicationBundleID = try container.decodeIfPresent(String.self, forKey: .applicationBundleID)
+        opensApplication = try container.decodeIfPresent(Bool.self, forKey: .opensApplication)
+        applicationFrameFormat = try container.decodeIfPresent(LayerFrameFormat.self, forKey: .applicationFrameFormat)
         windowTitle = try container.decodeIfPresent(String.self, forKey: .windowTitle)
         privacy = try container.decodeIfPresent(CapturePrivacyOptions.self, forKey: .privacy)
             ?? CapturePrivacyOptions()
@@ -1098,7 +1174,7 @@ enum LayerPayload: Hashable, Sendable {
     var displayName: String {
         switch self {
         case .camera: return "Camera"
-        case .screen: return "Screen"
+        case .screen(let source): return source.opensApplication == true ? "Application" : "Screen"
         case .image: return "Image"
         case .text: return "Text"
         case .shape: return "Shape"
@@ -1116,7 +1192,8 @@ enum LayerPayload: Hashable, Sendable {
     var systemImage: String {
         switch self {
         case .camera: return "camera.fill"
-        case .screen: return "display"
+        // `macwindow`, not `app`: the bare rounded square reads as a checkbox.
+        case .screen(let source): return source.opensApplication == true ? "macwindow" : "display"
         case .image: return "photo"
         case .text: return "textformat"
         case .shape: return "rectangle.fill"
@@ -1298,6 +1375,13 @@ struct LayerNode: Identifiable, Hashable, Codable, Sendable {
 }
 
 extension LayerNode {
+    var cornerRadiusEffect: Double? {
+        for effect in effects {
+            if case .cornerRadius(let value) = effect { return value }
+        }
+        return nil
+    }
+
     /// A camera layer covering the whole canvas.
     static func fullscreenCamera(sourceID: SourceDefinitionID? = nil) -> LayerNode {
         LayerNode(name: "Camera",

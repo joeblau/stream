@@ -43,7 +43,7 @@ struct ShowMacroPanelView: View {
                 .font(.caption).foregroundStyle(.secondary)
         }
         .padding(10)
-        .sheet(item: $editing) { macro in
+        .studioSheet(item: $editing) { macro in
             ShowMacroEditor(initial: macro, actions: dispatcher.catalogueActions(includeMacros: false)) { edited in
                 var document = macros.document
                 if let index = document.macros.firstIndex(where: { $0.id == edited.id }) { document.macros[index] = edited }
@@ -51,7 +51,7 @@ struct ShowMacroPanelView: View {
                 dispatcher.execute(.setShowMacros(document))
             }
         }
-        .sheet(item: $preview) { macro in
+        .studioSheet(item: $preview) { macro in
             VStack(alignment: .leading, spacing: 12) {
                 Text("Preview \(macro.name)").font(.title2)
                 ScrollView {

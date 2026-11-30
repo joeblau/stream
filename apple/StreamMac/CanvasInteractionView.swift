@@ -26,11 +26,72 @@ enum CanvasGeometry {
     /// The transform's UNROTATED rect in canvas points (top-left origin).
     static func rect(for transform: LayerTransform, canvas: CGSize) -> CGRect {
         let anchor = anchorFraction(transform.anchor)
-        let width = transform.size.width * canvas.width
-        let height = transform.size.height * canvas.height
+        let size = transform.pixelSize(in: canvas)
+        let width = size.width
+        let height = size.height
         return CGRect(x: transform.position.x * canvas.width - anchor.x * width,
                       y: transform.position.y * canvas.height - anchor.y * height,
                       width: width, height: height)
+    }
+
+    /// Inset (canvas points) the renderer applies to a classic camera PIP,
+    /// pushing it inward from the canvas edge(s) its anchor points at.
+    static let classicPIPInset: CGFloat = 24
+
+    /// Matches `SceneRenderer`'s classic camera PIP path: a camera layer with
+    /// no frame format and a width under the full canvas is drawn as a PIP,
+    /// NOT at its raw transform rect.
+    static func usesClassicPIP(_ layer: LayerNode) -> Bool {
+        layer.payload.isCamera && layer.transform.frameFormat == nil && layer.transform.size.width < 1
+    }
+
+    /// The layer's UNROTATED rect as the renderer actually paints it, in
+    /// canvas points (top-left origin). Everything the user SEES or GRABS —
+    /// selection chrome, hit-testing, snapping, marquee, rotation center —
+    /// uses this. Resize math keeps using `rect(for: LayerTransform…)` because
+    /// it edits the stored transform by drag deltas.
+    ///
+    /// A classic PIP's width is the clamped 0.10…0.40 scale and its height
+    /// follows the source aspect; the source frame isn't known here, so the
+    /// chrome assumes 16:9 (Mac cameras and the SOURCE OFFLINE card).
+    static func rect(for layer: LayerNode, canvas: CGSize) -> CGRect {
+        guard usesClassicPIP(layer) else { return rect(for: layer.transform, canvas: canvas) }
+        let transform = layer.transform
+        let width = canvas.width * max(0.10, min(0.40, transform.size.width))
+        let height = width * 9 / 16
+        let anchor = anchorFraction(transform.anchor)
+        var rect = CGRect(x: transform.position.x * canvas.width - anchor.x * width,
+                          y: transform.position.y * canvas.height - anchor.y * height,
+                          width: width, height: height)
+        if anchor.x == 0 { rect.origin.x += classicPIPInset }
+        if anchor.x == 1 { rect.origin.x -= classicPIPInset }
+        if anchor.y == 0 { rect.origin.y += classicPIPInset }
+        if anchor.y == 1 { rect.origin.y -= classicPIPInset }
+        return rect
+    }
+
+    /// Switching between legacy PIP and explicit framing must keep the visible anchor.
+    static func applyingFrameFormat(_ format: LayerFrameFormat?, to layer: LayerNode, canvas: CGSize) -> LayerTransform {
+        var result = layer.transform.applyingFrameFormat(format, in: canvas)
+        guard layer.payload.isCamera, layer.transform.size.width < 1,
+              format?.fixesDimensions != true else { return result }
+        let anchor = anchorFraction(layer.transform.anchor)
+        let rect = self.rect(for: layer, canvas: canvas)
+        let x = rect.minX + anchor.x * rect.width
+        let y = rect.minY + anchor.y * rect.height
+        let inset = format == nil ? classicPIPInset : 0
+        result.position = GraphPoint(x: (x - (1 - 2 * anchor.x) * inset) / canvas.width,
+                                     y: (y - (1 - 2 * anchor.y) * inset) / canvas.height)
+        if let format {
+            let ratio = format.dimensions(in: canvas)
+            var width = rect.width
+            if rect.minY >= 0 && rect.maxY <= canvas.height {
+                let availableHeight = anchor.y == 0 ? canvas.height - y : anchor.y == 1 ? y : 2 * min(y, canvas.height - y)
+                width = min(width, availableHeight * ratio.width / ratio.height)
+            }
+            result.size = GraphSize(width: width / canvas.width, height: width * ratio.height / ratio.width / canvas.height)
+        }
+        return result
     }
 
     /// Rotates a point by `degrees` around a center, clockwise in
@@ -102,7 +163,7 @@ enum CanvasGeometry {
 
     /// Point-in-layer test honoring rotation and G03 perspective styling.
     static func contains(_ point: CGPoint, layer: LayerNode, canvas: CGSize) -> Bool {
-        let rect = rect(for: layer.transform, canvas: canvas)
+        let rect = rect(for: layer, canvas: canvas)
         let perspective = layer.style.perspective
         if !perspective.isIdentity {
             return quadContains(point, styledCorners(of: rect,
@@ -128,7 +189,7 @@ enum CanvasGeometry {
     /// G03 perspective) — the selection bounds the chrome and snapping use.
     static func boundingRect(of layers: [LayerNode], canvas: CGSize) -> CGRect {
         layers.reduce(CGRect.null) { bounds, layer in
-            let rect = rect(for: layer.transform, canvas: canvas)
+            let rect = rect(for: layer, canvas: canvas)
             return styledCorners(of: rect, degrees: layer.transform.rotationDegrees,
                                  perspective: layer.style.perspective)
                 .reduce(bounds) { $0.union(CGRect(origin: $1, size: .zero)) }
@@ -257,6 +318,7 @@ struct CanvasInteractionView: View {
 
     @FocusState private var isFocused: Bool
 
+    @State private var editingCameraCorners = false
     @State private var session: DragSession?
     @State private var marqueeRect: CGRect?
     @State private var snapGuides = CanvasSnapGuides.none
@@ -319,6 +381,17 @@ struct CanvasInteractionView: View {
                 Button("Follow Program Geometry") { linkSelectedGeometry() }
             }
         }
+        .popover(isPresented: $editingCameraCorners, attachmentAnchor: cornerEditorAnchor) {
+            if let scene = previewProgram.stagedScene, let camera = selectedCamera {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(camera.name).font(.headline)
+                    CameraCornerRadiusControl(sceneID: scene.id, camera: camera, canvasSize: canvasSize)
+                }
+                .padding()
+                .frame(width: 320)
+            }
+        }
+        .onChange(of: selectedCamera?.id) { _, _ in editingCameraCorners = false }
         .onContinuousHover(coordinateSpace: .local, perform: hoverChanged)
     }
 
@@ -367,7 +440,7 @@ struct CanvasInteractionView: View {
     /// Visible layers whose unrotated frame intersects the marquee.
     private func layers(in rect: CGRect, scene: Scene) -> Set<LayerID> {
         Set(scene.layers.filter {
-            $0.isVisible && CanvasGeometry.rect(for: $0.transform, canvas: canvasSize).intersects(rect)
+            $0.isVisible && CanvasGeometry.rect(for: $0, canvas: canvasSize).intersects(rect)
         }.map(\.id))
     }
 
@@ -580,7 +653,7 @@ struct CanvasInteractionView: View {
             let moved = session.startBounds.offsetBy(dx: delta.width, dy: delta.height)
             let others = scene.layers
                 .filter { $0.isVisible && !movingIDs.contains($0.id) }
-                .map { CanvasGeometry.rect(for: $0.transform, canvas: canvasSize) }
+                .map { CanvasGeometry.rect(for: $0, canvas: canvasSize) }
             let snap = CanvasSnapping.snap(bounds: moved, canvas: canvasSize, others: others,
                                            threshold: snapThreshold * canvasPointsPerViewPoint)
             delta.width += snap.offset.width
@@ -660,6 +733,16 @@ struct CanvasInteractionView: View {
             resized.size = CGSize(width: original.width * scale, height: original.height * scale)
         }
 
+        if let format = start.frameFormat {
+            guard !format.fixesDimensions else { return }
+            let dimensions = format.dimensions(in: canvasSize)
+            let ratio = dimensions.width / dimensions.height
+            let verticalDrag = edge == 0 || edge == 2 || (corner != nil && abs(localDelta.height * ratio) > abs(localDelta.width))
+            let width = verticalDrag ? resized.height * ratio : resized.width
+            resized.size.width = max(width, minimum, minimum * ratio)
+            resized.size.height = resized.width / ratio
+        }
+
         // Re-anchor the resized rect so the FIXED point (opposite corner or
         // opposite edge midpoint) stays where it was on the rotated canvas.
         let fixedLocal = fixedPoint(of: original, corner: corner, edge: edge)
@@ -724,7 +807,7 @@ struct CanvasInteractionView: View {
 
     private func rotationCenter(for layers: [LayerNode]) -> CGPoint {
         if layers.count == 1, let layer = layers.first {
-            let rect = CanvasGeometry.rect(for: layer.transform, canvas: canvasSize)
+            let rect = CanvasGeometry.rect(for: layer, canvas: canvasSize)
             return CGPoint(x: rect.midX, y: rect.midY)
         }
         let bounds = CanvasGeometry.boundingRect(of: layers, canvas: canvasSize)
@@ -773,7 +856,7 @@ struct CanvasInteractionView: View {
         guard !editable.isEmpty else { return nil }
 
         if editable.count == 1, let layer = editable.first {
-            let rect = CanvasGeometry.rect(for: layer.transform, canvas: canvasSize)
+            let rect = CanvasGeometry.rect(for: layer, canvas: canvasSize)
             let corners = CanvasGeometry.styledCorners(of: rect,
                                                        degrees: layer.transform.rotationDegrees,
                                                        perspective: layer.style.perspective)
@@ -783,6 +866,7 @@ struct CanvasInteractionView: View {
             let knob = CGPoint(x: topMid.x + up.x * 24 * canvasPointsPerViewPoint,
                                y: topMid.y + up.y * 24 * canvasPointsPerViewPoint)
             if CanvasGeometry.distance(point, knob) <= tolerance * 1.5 { return .rotate }
+            guard layer.transform.frameFormat?.fixesDimensions != true else { return nil }
             for (index, corner) in corners.enumerated()
             where CanvasGeometry.distance(point, corner) <= tolerance {
                 return .resize(corner: index)
@@ -819,7 +903,7 @@ struct CanvasInteractionView: View {
             let selected = scene.layers.filter { sceneStore.selectedLayerIDs.contains($0.id) && $0.isVisible }
             let editable = editableSelection(scene)
             ForEach(selected) { layer in
-                let rect = CanvasGeometry.rect(for: layer.transform, canvas: canvasSize)
+                let rect = CanvasGeometry.rect(for: layer, canvas: canvasSize)
                 let corners = CanvasGeometry.styledCorners(of: rect,
                                                            degrees: layer.transform.rotationDegrees,
                                                            perspective: layer.style.perspective)
@@ -845,7 +929,7 @@ struct CanvasInteractionView: View {
     /// unprojected rect (G03 styling never rewrites the transform).
     @ViewBuilder
     private func singleSelectionHandles(_ layer: LayerNode) -> some View {
-        let rect = CanvasGeometry.rect(for: layer.transform, canvas: canvasSize)
+        let rect = CanvasGeometry.rect(for: layer, canvas: canvasSize)
         let corners = CanvasGeometry.styledCorners(of: rect,
                                                    degrees: layer.transform.rotationDegrees,
                                                    perspective: layer.style.perspective)
@@ -855,8 +939,10 @@ struct CanvasInteractionView: View {
             CanvasGeometry.midpoint(corners[2], corners[3]),
             CanvasGeometry.midpoint(corners[3], corners[0])
         ]
-        ForEach(Array(points.enumerated()), id: \.offset) { _, point in
-            handleSquare(at: viewPoint(point))
+        if layer.transform.frameFormat?.fixesDimensions != true {
+            ForEach(Array(points.enumerated()), id: \.offset) { _, point in
+                handleSquare(at: viewPoint(point))
+            }
         }
         let topMid = CanvasGeometry.midpoint(corners[0], corners[1])
         let bottomMid = CanvasGeometry.midpoint(corners[3], corners[2])
@@ -1034,9 +1120,39 @@ struct CanvasInteractionView: View {
 
     // MARK: Context menu (alignment, distribute, snapping options)
 
+    private var selectedCamera: LayerNode? {
+        guard sceneStore.selectedLayerIDs.count == 1 else { return nil }
+        return previewProgram.stagedScene?.layers.first {
+            sceneStore.selectedLayerIDs.contains($0.id) && $0.payload.isCamera
+        }
+    }
+
+    private var cornerEditorAnchor: PopoverAttachmentAnchor {
+        guard let camera = selectedCamera, isLive else { return .rect(.bounds) }
+        let rect = CanvasGeometry.rect(for: camera, canvas: canvasSize)
+        return .rect(.rect(CGRect(origin: viewPoint(rect.origin),
+                                 size: CGSize(width: rect.width * imageRect.width / canvasSize.width,
+                                              height: rect.height * imageRect.height / canvasSize.height))))
+    }
+
     @ViewBuilder
     private var canvasContextMenu: some View {
         let selectionCount = sceneStore.selectedLayerIDs.count
+        if let scene = previewProgram.stagedScene, let camera = selectedCamera {
+            Button("Adjust Corner Radius…") { editingCameraCorners = true }
+                .disabled(!dispatcher.canExecute(.setLayerEffects(camera.id, camera.effects, in: scene.id)))
+            Divider()
+            Text("Camera Aspect Ratio")
+            LayerAspectRatioChoices(current: camera.transform.frameFormat) { format in
+                guard let staged = previewProgram.stagedScene, staged.id == scene.id,
+                      let current = staged.layers.first(where: { $0.id == camera.id && $0.payload.isCamera }),
+                      current.transform.frameFormat != format else { return }
+                let transform = CanvasGeometry.applyingFrameFormat(format, to: current, canvas: canvasSize)
+                dispatcher.execute(.setLayerTransform(current.id, transform, in: staged.id), coalescing: false)
+            }
+            .disabled(!dispatcher.canExecute(.setLayerTransform(camera.id, camera.transform, in: scene.id)))
+            Divider()
+        }
         if selectionCount >= 2 {
             Menu("Align") {
                 alignButton("Left", .left)
@@ -1056,19 +1172,16 @@ struct CanvasInteractionView: View {
             Divider()
         }
         Toggle("Snap to Guides", isOn: $snappingEnabled)
-        Menu("Snap Threshold") {
+        Divider()
+        Text("Snap Threshold")
+        Picker("Snap Threshold", selection: $snapThreshold) {
             ForEach([4.0, 8.0, 12.0, 16.0, 24.0], id: \.self) { value in
-                Button {
-                    snapThreshold = value
-                } label: {
-                    if snapThreshold == value {
-                        Label("\(Int(value)) pt", systemImage: "checkmark")
-                    } else {
-                        Text("\(Int(value)) pt")
-                    }
-                }
+                Text("\(Int(value)) pt").tag(value)
             }
         }
+        .pickerStyle(.inline)
+        .labelsHidden()
+        Divider()
         Toggle("Show Safe Margins", isOn: $showSafeMargins)
     }
 
@@ -1080,5 +1193,30 @@ struct CanvasInteractionView: View {
     private func distributeButton(_ title: String, _ distribution: LayerDistribution) -> some View {
         Button(title) { dispatcher.execute(.distributeLayers(distribution, in: nil)) }
             .disabled(!dispatcher.canExecute(.distributeLayers(distribution, in: nil)))
+    }
+}
+
+struct CameraCornerRadiusControl: View {
+    @EnvironmentObject private var dispatcher: StudioCommandDispatcher
+    @EnvironmentObject private var previewProgram: PreviewProgramModel
+    let sceneID: SceneID
+    let camera: LayerNode
+    let canvasSize: CGSize
+
+    var body: some View {
+        let radius = camera.cornerRadiusEffect ?? (camera.transform.frameFormat?.fixesDimensions != true && camera.transform.size.width < 1 ? 16 : 0)
+        let rect = CanvasGeometry.rect(for: camera, canvas: canvasSize)
+        let limit = max(1, radius, ceil(min(rect.width, rect.height) / 2))
+        HStack {
+            Slider(value: Binding(get: { radius }, set: { value in
+                guard let scene = previewProgram.stagedScene, scene.id == sceneID,
+                      let layer = scene.layers.first(where: { $0.id == camera.id }) else { return }
+                var effects = layer.effects.filter { if case .cornerRadius = $0 { return false }; return true }
+                effects.append(.cornerRadius(value))
+                dispatcher.execute(.setLayerEffects(layer.id, effects, in: sceneID))
+            }), in: 0...limit, step: 1) { Text("Corner Radius") }
+            Text("\(Int(radius)) px").monospacedDigit()
+        }
+        .disabled(!dispatcher.canExecute(.setLayerEffects(camera.id, camera.effects, in: sceneID)))
     }
 }

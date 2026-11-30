@@ -110,7 +110,7 @@ struct ScreenSourceRegionView: View {
                 Spacer()
                 Button("Apply") { apply() }
                     .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.borderedProminent)
+                    .modifier(StudioGlassButtonStyle(prominent: true))
                     .disabled(!isDirty || !canApplyRegion)
             }
             .padding()

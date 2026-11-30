@@ -290,6 +290,28 @@ final class SceneRenderer {
         }
     }
 
+    /// Uses output coordinates so pixel-based styling and crops match the monitor.
+    /// Called only on the scene browser's dedicated renderer.
+    func thumbnail(scene: Scene, canvasSize: CGSize, frames: SourceFrameLookup,
+                   scenes: [SceneID: Scene], overlays: OverlayContext,
+                   payloads: [SourceDefinitionID: LayerPayload]) -> CGImage? {
+        let canvas = CGRect(origin: .zero, size: canvasSize)
+        guard canvas.width > 0, canvas.height > 0 else { return nil }
+        currentGuestPresentationTime = CMClockGetTime(CMClockGetHostTimeClock())
+        currentPresentationSeconds = currentGuestPresentationTime.seconds
+        textTimingSeen.removeAll()
+        let base = sceneComposite(scene, overlayContext: overlays, canvas: canvas,
+                                  frames: frames, sourcePayloads: payloads, scenes: scenes,
+                                  layerOpacity: [:], exitingLayers: [])
+        let composite = applyingOverlays(base, overlayContext: overlays, scene: scene,
+                                         canvas: canvas, frames: frames, sourcePayloads: payloads,
+                                         scenes: scenes)
+        pruneTextTimingAnchors()
+        let scale = min(1, 320 / max(canvas.width, canvas.height))
+        let image = composite.cropped(to: canvas).transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        return ciContext.createCGImage(image, from: image.extent.integral)
+    }
+
     /// Composites the background, the scene's visible layers (back-to-front),
     /// and the project overlays onto a pooled canvas-sized buffer, then wraps
     /// it in a `CMSampleBuffer` timed on the engine's shared clock. `scenes`
@@ -974,10 +996,7 @@ final class SceneRenderer {
             // The crop clips through the layer's alpha — never flattens it.
             image = image.cropped(to: rect)
         }
-        let cornerRadius = layer.effects.compactMap { effect -> CGFloat? in
-            if case .cornerRadius(let value) = effect { return CGFloat(value) }
-            return nil
-        }.first
+        let cornerRadius = layer.cornerRadiusEffect.map { CGFloat($0) }
         if let cornerRadius, cornerRadius > 0 {
             image = applyRoundedCorners(image, radius: cornerRadius, rect: rect)
         }
@@ -1202,10 +1221,7 @@ final class SceneRenderer {
         image = image.transformed(by: CGAffineTransform(
             translationX: rect.minX - image.extent.minX,
             y: rect.minY - image.extent.minY))
-        let cornerRadius = layer.effects.compactMap { effect -> CGFloat? in
-            if case .cornerRadius(let value) = effect { return CGFloat(value) }
-            return nil
-        }.first
+        let cornerRadius = layer.cornerRadiusEffect.map { CGFloat($0) }
         if let cornerRadius, cornerRadius > 0 {
             image = applyRoundedCorners(image, radius: cornerRadius, rect: rect)
         }
@@ -1608,10 +1624,7 @@ final class SceneRenderer {
         let extent = framed.extent
         guard extent.width > 0, extent.height > 0 else { return nil }
 
-        let cornerRadius = layer.effects.compactMap { effect -> CGFloat? in
-            if case .cornerRadius(let value) = effect { return CGFloat(value) }
-            return nil
-        }.first
+        let cornerRadius = layer.cornerRadiusEffect.map { CGFloat($0) }
 
         let placed: CIImage
         if let pair = layerMotionPlan?.pair(for: layer.id) {
@@ -1625,21 +1638,26 @@ final class SceneRenderer {
                               y: from.minY + (to.minY - from.minY) * t,
                               width: from.width + (to.width - from.width) * t,
                               height: from.height + (to.height - from.height) * t)
-            var image = framed.transformed(by: CGAffineTransform(scaleX: rect.width / extent.width,
-                                                                 y: rect.height / extent.height))
-            image = image.transformed(by: CGAffineTransform(translationX: rect.minX - image.extent.minX,
-                                                           y: rect.minY - image.extent.minY))
+            var image: CIImage
+            if pair.from.transform.frameFormat != nil || pair.to.transform.frameFormat != nil {
+                image = centerFilled(framed, in: rect)
+            } else {
+                image = framed.transformed(by: CGAffineTransform(scaleX: rect.width / extent.width,
+                                                                y: rect.height / extent.height))
+                image = image.transformed(by: CGAffineTransform(translationX: rect.minX - image.extent.minX,
+                                                                y: rect.minY - image.extent.minY))
+            }
             let aRadius = legacyRadius(pair.from, isCamera: isCamera)
             let bRadius = legacyRadius(pair.to, isCamera: isCamera)
             image = applyRoundedCorners(image, radius: aRadius + (bRadius - aRadius) * t, rect: rect)
             image = applyingShapeStyle(layer.style, to: image, rect: rect, canvas: canvas)
             placed = rotated(image, degrees: layer.transform.rotationDegrees, around: rect)
-        } else if isCamera, layer.transform.size.width < 1 {
+        } else if isCamera, layer.transform.frameFormat == nil, layer.transform.size.width < 1 {
             placed = placePIP(source: framed, layer: layer, canvas: canvas,
                               cornerRadius: cornerRadius ?? 16)
         } else {
             placed = placeFit(source: framed, layer: layer, canvas: canvas,
-                              cornerRadius: cornerRadius)
+                              cornerRadius: isCamera ? legacyRadius(layer, isCamera: true) : cornerRadius)
         }
 
         var adjusted = sourceEffects.map { applyingPictureAdjustments($0, to: placed) } ?? placed
@@ -1650,29 +1668,27 @@ final class SceneRenderer {
     // MARK: - E01 source effects (issue #101)
 
     private func legacyRadius(_ layer: LayerNode, isCamera: Bool) -> CGFloat {
-        let radius = layer.effects.compactMap { effect -> CGFloat? in
-            if case .cornerRadius(let value) = effect { return CGFloat(value) }
-            return nil
-        }.first
-        return radius ?? (isCamera && layer.transform.size.width < 1 ? 16 : 0)
+        let radius = layer.cornerRadiusEffect.map { CGFloat($0) }
+        return radius ?? (isCamera && layer.transform.frameFormat?.fixesDimensions != true && layer.transform.size.width < 1 ? 16 : 0)
     }
 
     private func placementRect(for layer: LayerNode, extent: CGRect, canvas: CGRect,
                                isCamera: Bool) -> CGRect {
-        if isCamera, layer.transform.size.width < 1 {
+        if isCamera, layer.transform.frameFormat == nil, layer.transform.size.width < 1 {
             let width = canvas.width * max(0.10, min(0.40, layer.transform.size.width))
             var rect = rectInCanvas(for: layer.transform, canvas: canvas,
                                     width: width, height: width * extent.height / extent.width)
             let anchor = anchorFraction(layer.transform.anchor)
             if anchor.x == 0 { rect.origin.x += 24 }
             if anchor.x == 1 { rect.origin.x -= 24 }
-            if anchor.y == 0 { rect.origin.y += 24 }
-            if anchor.y == 1 { rect.origin.y -= 24 }
+            // CI space is bottom-left-origin: a top anchor insets DOWN.
+            if anchor.y == 0 { rect.origin.y -= 24 }
+            if anchor.y == 1 { rect.origin.y += 24 }
             return rect
         }
-        let box = rectInCanvas(for: layer.transform, canvas: canvas,
-                              width: layer.transform.size.width * canvas.width,
-                              height: layer.transform.size.height * canvas.height)
+        let dimensions = layer.transform.pixelSize(in: canvas.size)
+        let box = rectInCanvas(for: layer.transform, canvas: canvas, width: dimensions.width, height: dimensions.height)
+        if layer.transform.frameFormat != nil { return box }
         let fit = min(box.width / extent.width, box.height / extent.height)
         let size = CGSize(width: extent.width * fit, height: extent.height * fit)
         return CGRect(x: box.midX - size.width / 2, y: box.midY - size.height / 2,
@@ -1820,20 +1836,32 @@ final class SceneRenderer {
                           layer: LayerNode,
                           canvas: CGRect,
                           cornerRadius: CGFloat?) -> CIImage {
-        let rect = rectInCanvas(for: layer.transform, canvas: canvas,
-                                width: layer.transform.size.width * canvas.width,
-                                height: layer.transform.size.height * canvas.height)
+        let size = layer.transform.pixelSize(in: canvas.size)
+        let rect = rectInCanvas(for: layer.transform, canvas: canvas, width: size.width, height: size.height)
         let extent = source.extent
-        let fit = min(rect.width / extent.width, rect.height / extent.height)
-        var image = source.transformed(by: CGAffineTransform(scaleX: fit, y: fit))
-        image = image.transformed(by: CGAffineTransform(
-            translationX: rect.midX - image.extent.midX,
-            y: rect.midY - image.extent.midY))
+        var image: CIImage
+        if layer.transform.frameFormat != nil {
+            image = centerFilled(source, in: rect)
+        } else {
+            let fit = min(rect.width / extent.width, rect.height / extent.height)
+            image = source.transformed(by: CGAffineTransform(scaleX: fit, y: fit))
+            image = image.transformed(by: CGAffineTransform(
+                translationX: rect.midX - image.extent.midX,
+                y: rect.midY - image.extent.midY))
+        }
         if let cornerRadius, cornerRadius > 0 {
-            image = applyRoundedCorners(image, radius: cornerRadius, rect: rect)
+            let paintedRect = layer.payload.isCamera ? image.extent : rect
+            image = applyRoundedCorners(image, radius: cornerRadius, rect: paintedRect)
         }
         image = applyingShapeStyle(layer.style, to: image, rect: rect, canvas: canvas)
         return rotated(image, degrees: layer.transform.rotationDegrees, around: rect)
+    }
+
+    private func centerFilled(_ source: CIImage, in rect: CGRect) -> CIImage {
+        let scale = max(rect.width / source.extent.width, rect.height / source.extent.height)
+        let scaled = source.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        return scaled.transformed(by: CGAffineTransform(translationX: rect.midX - scaled.extent.midX,
+                                                        y: rect.midY - scaled.extent.midY)).cropped(to: rect)
     }
 
     /// The classic camera PIP: box width = `size.width` (clamped 0.10…0.40) ×
@@ -1852,12 +1880,14 @@ final class SceneRenderer {
         var rect = rectInCanvas(for: layer.transform, canvas: canvas,
                                 width: boxW, height: boxH)
         // The transform positions the box flush with its anchor corner; the
-        // inset pushes it off the canvas edge(s) it is anchored to.
+        // inset pushes it inward, away from the canvas edge(s) it is anchored
+        // to. CI space is bottom-left-origin, so a top anchor insets DOWN.
+        // Keep in sync with `CanvasGeometry.rect(for: LayerNode…)`.
         let anchor = anchorFraction(layer.transform.anchor)
         if anchor.x == 0 { rect.origin.x += inset }
         if anchor.x == 1 { rect.origin.x -= inset }
-        if anchor.y == 0 { rect.origin.y += inset }
-        if anchor.y == 1 { rect.origin.y -= inset }
+        if anchor.y == 0 { rect.origin.y -= inset }
+        if anchor.y == 1 { rect.origin.y += inset }
 
         let fill = max(boxW / extent.width, boxH / extent.height)
         var image = source.transformed(by: CGAffineTransform(scaleX: fill, y: fill))
@@ -2188,7 +2218,8 @@ final class SceneRenderer {
     private func applyRoundedCorners(_ image: CIImage,
                                      radius: CGFloat,
                                      rect: CGRect) -> CIImage {
-        guard let mask = roundedCornerMask(radius: radius, rect: rect) else { return image }
+        let effectiveRadius = min(radius, min(rect.width, rect.height) / 2)
+        guard effectiveRadius > 0, let mask = roundedCornerMask(radius: effectiveRadius, rect: rect) else { return image }
         return image.applyingFilter("CIBlendWithAlphaMask", parameters: [
             kCIInputBackgroundImageKey: CIImage.empty(),
             kCIInputMaskImageKey: mask

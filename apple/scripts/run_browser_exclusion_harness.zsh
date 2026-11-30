@@ -10,20 +10,20 @@ fi
 python3 - "$EXCLUSION_BUILD/ProductionIdentities.swift" <<'PY'
 import pathlib,re,sys
 def decl(path,name):
- m=list(re.finditer(r'(?ms)^(?:struct|enum) '+re.escape(name)+r'\b[^\n]*\{.*?^}',pathlib.Path(path).read_text()))
+ m=list(re.finditer(r'(?ms)^(?:struct|enum|final class) '+re.escape(name)+r'\b[^\n]*\{.*?^}',pathlib.Path(path).read_text()))
  if len(m)!=1:raise SystemExit('Production identity boundary changed: '+name)
  return m[0].group(0)
 graph='StreamMac/LayerGraph.swift'
-names=['GraphID','CameraSourcePayload','ScreenSourcePayload','CaptureRegion','ScreenZoomOptions','ActiveAppTrackingOptions',
+names=['LayerFrameFormat','GraphID','CameraSourcePayload','ScreenSourcePayload','CaptureRegion','ScreenZoomOptions','ActiveAppTrackingOptions',
  'CapturePrivacyOptions','EffectiveCapturePrivacy','WebSourcePayload','SyphonSourcePayload','AppAudioSourcePayload']
-text='import Foundation\nimport StreamCore\n'+'\n'.join(decl(graph,n) for n in names)
+text='import Foundation\nimport CoreGraphics\nimport os.lock\nimport StreamCore\n'+'\n'.join(decl(graph,n) for n in names)
 for pat in [r'^enum SourceDefinitionTag \{\}$',r'^typealias SourceDefinitionID = .+$']:
  m=re.findall(pat,pathlib.Path(graph).read_text(),re.M)
  if len(m)!=1:raise SystemExit('Production ID declaration changed')
  text+='\n'+m[0]+'\n'
 m=re.findall(r'(?ms)^extension ScreenSourcePayload \{\n    /// Resolves.*?^}',pathlib.Path(graph).read_text())
 if len(m)!=1:raise SystemExit('Production privacy extension changed')
-text+='\n'+m[0]+'\n'+decl('StreamMac/CaptureSourcePool.swift','CaptureSourceKey')+'\n'
+text+='\n'+m[0]+'\n'+decl('StreamMac/CaptureSourcePool.swift','OutputCanvasStore')+'\n'+decl('StreamMac/CaptureSourcePool.swift','CaptureSourceKey')+'\n'
 pathlib.Path(sys.argv[1]).write_text(text)
 PY
 # Generated same-file accessor calls the production mix operation without starting
@@ -44,7 +44,7 @@ xcrun swiftc -swift-version 6 -j2 -strict-concurrency=complete -parse-as-library
   -module-cache-path "$EXCLUSION_BUILD/module-cache" -F "$EXCLUSION_BUILD/frameworks" -framework StreamCore \
   "$EXCLUSION_BUILD/ProductionIdentities.swift" \
   StreamMac/BrowserCaptureExclusions.swift StreamMac/BrowserWidgetAudioProtocol.swift StreamMac/BrowserWidgetLocalContent.swift StreamMac/BrowserWidgetVisualProtocol.swift \
-  StreamMac/AppAudioCapture.swift StreamMac/ScreenSourceCapture.swift StreamMac/ScreenRegionDynamics.swift \
+  StreamMac/WindowSizingProtocol.swift StreamMac/WindowSizingClient.swift StreamMac/AppAudioCapture.swift StreamMac/ScreenSourceCapture.swift StreamMac/ScreenRegionDynamics.swift \
   StreamMac/GuestMediaReceipts.swift StreamMac/IsolatedRecordingTypes.swift StreamMac/IsolatedVideoTypes.swift \
   StreamMac/RecordingChatPaint.swift StreamMac/RecordingChatTypes.swift StreamMac/RecordingChatArchive.swift StreamMac/RecordingChatReader.swift \
   StreamMac/RawVideoResourceCoordinator.swift StreamMac/FrameDeliveryBroker.swift StreamMac/FrameDeliveryConverter.swift StreamMac/RecordingFrameDelivery.swift \
@@ -62,7 +62,7 @@ PYRUN
 python3 - "$EXCLUSION_BUILD" <<'PY'
 import hashlib,json,pathlib,sys
 p=pathlib.Path(sys.argv[1])
-names=['StreamMac/BrowserCaptureExclusions.swift','StreamMac/AppAudioCapture.swift','StreamMac/ScreenSourceCapture.swift',
+names=['StreamMac/WindowSizingProtocol.swift','StreamMac/WindowSizingClient.swift','StreamMac/BrowserCaptureExclusions.swift','StreamMac/AppAudioCapture.swift','StreamMac/ScreenSourceCapture.swift',
 'StreamMac/ScreenRegionDynamics.swift','StreamMac/BrowserWidgetAudioProtocol.swift','StreamMac/BrowserWidgetLocalContent.swift','StreamMac/BrowserWidgetVisualProtocol.swift',
 'StreamMac/GuestMediaReceipts.swift','StreamMac/IsolatedRecordingTypes.swift','StreamMac/IsolatedVideoTypes.swift',
 'StreamMac/RecordingChatPaint.swift','StreamMac/RecordingChatTypes.swift','StreamMac/RecordingChatArchive.swift','StreamMac/RecordingChatReader.swift',

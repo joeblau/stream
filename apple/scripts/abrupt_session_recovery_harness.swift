@@ -60,7 +60,6 @@ private struct Ready: Codable {
     let duration: Double
 }
 
-@MainActor private enum ViewReceipt { static var appeared = false }
 
 @main @MainActor struct AbruptSessionRecoveryHarness {
     static func main() {
@@ -142,13 +141,13 @@ private struct Ready: Codable {
         runtime.recoveryBinding?.shutdown()
         let active = CurrentValueSubject<Bool, Never>(true)
         runtime.recoveryBinding = SessionRecoveryRuntimeBinding(coordinator: workspace.recovery,
-            projectID: workspace.selection.project, profileID: workspace.selection.profile,
+            projectID: workspace.projectID, profileID: workspace.profileID,
             sceneStore: runtime.sceneStore, previewProgram: runtime.previewProgram,
             controller: runtime.controller, pdfDecks: runtime.dispatcher.pdfDecks,
             recordingActivity: active.eraseToAnyPublisher(), recordings: {
                 try await SessionRecordingJournalReader.read(
                     grant: SessionRecoveryDirectoryGrant(url: GuestFixtureStorage.recordingsDirectory),
-                    projectID: workspace.selection.project, profileID: workspace.selection.profile,
+                    projectID: workspace.projectID, profileID: workspace.profileID,
                     activeFiles: [output.lastPathComponent])
             })
         let clock = ContinuousClock()
@@ -208,7 +207,7 @@ private struct Ready: Codable {
                     try await Task.sleep(for: .milliseconds(10)); continue
                 }
                 print("Stage: actual persisted recording inventory ready at \(segment.duration)s with one timed marker")
-                let ready = Ready(childPID: getpid(), project: workspace.selection.project, profile: workspace.selection.profile,
+                let ready = Ready(childPID: getpid(), project: workspace.projectID, profile: workspace.profileID,
                     session: sessionID, scene: scene.id.rawValue, layer: layer.id.rawValue,
                     media: media.id.rawValue,
                     recording: output.lastPathComponent, duration: progress.durationSeconds)
@@ -273,7 +272,7 @@ private struct Ready: Codable {
         // its real restore/library hooks. No recovery checkpoint is fabricated.
         let workspace = StudioWorkspace(root: GuestFixtureStorage.machineDirectory)
         guard let pending = workspace.recovery.pending else { throw NSError(domain: "AbruptSessionRecovery", code: 5, userInfo: [NSLocalizedDescriptionKey: "Fresh shipping startup did not offer the interrupted session"]) }
-        try require(workspace.recovery.showReview && pending.projectID == ready.project && pending.profileID == ready.profile
+        try require(pending.projectID == ready.project && pending.profileID == ready.profile
             && !pending.cleanExit && pending.recordingWasActive && pending.recordingInventoryVerified,
             "Startup lost actual selected context, abrupt recording activity or verified inventory")
         try require(pending.programSceneID == ready.scene && pending.stagedSceneID == ready.scene && pending.hasStagedEdits,
@@ -284,18 +283,6 @@ private struct Ready: Codable {
             && $0.status == .recording && $0.duration > 6 && $0.markers.count == 1 },
             "Startup did not retain the actual writer segment/status/timed marker")
         try assertIdle(workspace)
-        let window = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 540, height: 640),
-            styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        window.contentView = NSHostingView(rootView: SessionRecoveryReviewView(coordinator: workspace.recovery, relink: {})
-            .padding(16).onAppear { ViewReceipt.appeared = true })
-        window.makeKeyAndOrderFront(nil)
-        defer { window.contentView = nil; window.close() }
-        for _ in 0..<300 {
-            if ViewReceipt.appeared { break }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        try require(ViewReceipt.appeared, "Actual shipping recovery review did not appear in the owned window")
         try require(workspace.runtime.previewProgram.stagedScene?.layers.first?.isVisible == true,
             "Saved staged edit was replayed before explicit Restore")
         try require(workspace.runtime.controller.capturePool.mediaStatus(for: SourceDefinitionID(ready.media)).phase == .idle,
@@ -313,7 +300,7 @@ private struct Ready: Codable {
             "Unresolved actual interrupted review was lost by subsequent local checkpoints")
         try assertIdle(workspace)
         workspace.recovery.reviewRecordings?()
-        try require(workspace.showRecordingLibrary && !workspace.recovery.showReview, "Shipping review did not open the actual recording library hook")
+        try require(workspace.showRecordingLibrary, "Shipping review did not open the actual recording library hook")
 
         let library = RecordingLibraryModel()
         await library.refresh(access: try workspace.runtime.recorder.libraryAccess(), activeURLs: [])

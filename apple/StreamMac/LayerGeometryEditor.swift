@@ -22,7 +22,8 @@ final class LayerGeometryEditor: ObservableObject {
         self.workspace = workspace; self.runtime = runtime
         self.sceneID = sceneID; layerID = layer.id; layerName = layer.name; anchor = layer.transform.anchor
         isCamera = layer.payload.isCamera
-        baseline = layer.transform; draft = LayerGeometryDraft(layer.transform)
+        baseline = layer.transform
+        draft = Self.displayDraft(for: layer.transform, canvas: runtime.dispatcher.state.activeProfile.canvasSize)
         workspace.$runtime.dropFirst().sink { [weak self, weak runtime] next in
             if next !== runtime { self?.isRetired = true }
         }.store(in: &observations)
@@ -45,6 +46,10 @@ final class LayerGeometryEditor: ObservableObject {
             if scene?.id != self.sceneID || scene?.layers.contains(where: { $0.id == self.layerID }) != true {
                 self.isRetired = true
             } else if let layer = scene?.layers.first(where: { $0.id == self.layerID }) {
+                if !self.draft.isDirty, self.baseline != layer.transform {
+                    self.baseline = layer.transform
+                    self.draft = Self.displayDraft(for: layer.transform, canvas: profile.canvasSize)
+                }
                 if self.layerName != layer.name { self.layerName = layer.name }
                 if self.anchor != layer.transform.anchor { self.anchor = layer.transform.anchor }
                 if self.isCamera != layer.payload.isCamera { self.isCamera = layer.payload.isCamera }
@@ -68,15 +73,43 @@ final class LayerGeometryEditor: ObservableObject {
             ? nil : "This layer or its scene/group is locked or unavailable."
     }
 
+    var supportsFrameFormat: Bool {
+        guard let (_, layer) = context else { return false }
+        return layer.payload.isCamera || layer.payload.isScreen
+    }
+
+    var frameFormat: LayerFrameFormat? { context?.1.transform.frameFormat }
+
+    func setFrameFormat(_ format: LayerFrameFormat?) {
+        guard supportsFrameFormat, !draft.isDirty, let (runtime, layer) = context else { return }
+        let proposed = CanvasGeometry.applyingFrameFormat(format, to: layer, canvas: runtime.dispatcher.state.activeProfile.canvasSize)
+        let result = runtime.dispatcher.execute(.setLayerTransform(layerID, proposed, in: sceneID), coalescing: false)
+        switch result.outcome {
+        case .success: reload()
+        case .rejected(let reason): error = reason.description
+        }
+    }
+
     var usesCameraPIP: Bool {
-        guard isCamera, let (_, layer) = context,
+        guard isCamera, frameFormat == nil, let (_, layer) = context,
               let width = draft.cameraPIPWidth(current: layer.transform) else { return false }
         return width < 1
     }
 
+    private static func displayDraft(for transform: LayerTransform, canvas: CGSize) -> LayerGeometryDraft {
+        var displayed = transform
+        if transform.frameFormat != nil {
+            let size = transform.pixelSize(in: canvas)
+            displayed.size = GraphSize(width: size.width / canvas.width, height: size.height / canvas.height)
+        }
+        return LayerGeometryDraft(displayed)
+    }
+
     func reload() {
-        guard let (_, layer) = context else { return }
-        baseline = layer.transform; draft = LayerGeometryDraft(layer.transform); error = nil
+        guard let (runtime, layer) = context else { return }
+        baseline = layer.transform
+        draft = Self.displayDraft(for: baseline, canvas: runtime.dispatcher.state.activeProfile.canvasSize)
+        error = nil
     }
 
     @discardableResult

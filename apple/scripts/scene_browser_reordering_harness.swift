@@ -117,8 +117,7 @@ enum SceneBrowserReorderingHarness {
         try require(store.scenes.map(\.id) == [second.id, first.id] && store.selectedID == second.id,
                     "Shipping menu action captured an old selected ID")
         let oldOrder = store.scenes
-        workspace.create(named: "New menu ownership project")
-        await workspace.applyPending()
+        await workspace.restore(.init(url: DesktopStorage.projectDirectory, document: store.document))
         try require(workspace.runtime !== old && workspace.error == nil, "Actual workspace runtime switch failed")
         let current = workspace.runtime, currentOrder = current.sceneStore.scenes
         try require(!menu.canMoveSelection(.earlier) && !menu.canMoveSelection(.later), "Retired menu advertised authority")

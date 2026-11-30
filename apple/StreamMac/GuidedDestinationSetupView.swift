@@ -37,7 +37,7 @@ struct GuidedDestinationSetupView: View {
                 Button("Cancel") { dismiss() }
                 Spacer()
                 Button("Create Disabled Draft") { create(transport); dismiss() }
-                    .disabled(!grantedIngest).buttonStyle(.borderedProminent)
+                    .disabled(!grantedIngest).modifier(StudioGlassButtonStyle(prominent: true))
             }
         }.padding(20).frame(width: 590, height: 660)
     }

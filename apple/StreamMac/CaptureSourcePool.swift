@@ -309,6 +309,13 @@ final class SourceFrameProviders: @unchecked Sendable {
         return mediaSourcesByKey[key] != nil
     }
 
+    func thumbnailMediaFrame(for key: CaptureSourceKey) -> CVPixelBuffer? {
+        os_unfair_lock_lock(&lock)
+        let playback = mediaSourcesByKey[key] as? MediaSourcePlayback
+        os_unfair_lock_unlock(&lock)
+        return playback?.thumbnailFrame()
+    }
+
     /// PULLS the current frame from the media playback for exactly this key
     /// (and tops up the source's mix-engine audio — the render tick is the
     /// playout cadence, so audio and video ride one clock). Call only from
@@ -828,6 +835,9 @@ final class CaptureSourcePool: ObservableObject {
         // Mirror the capture's own state into the per-source surface: errors
         // (permission denial, start failure, mid-capture stop) badge the
         // source; a clean user cancel leaves no error.
+        capture.$windowSizingNotice.dropFirst().sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }.store(in: &cancellables)
         capture.$isCapturing.sink { [weak self, weak capture] _ in
             Task { @MainActor [weak self, weak capture] in
                 guard let self, let capture else { return }
@@ -1191,6 +1201,23 @@ final class CaptureSourcePool: ObservableObject {
     /// disconnect/missing reason or the last capture error. Nil = healthy.
     func problem(for key: CaptureSourceKey) -> String? {
         sourceErrors[normalized(key)]
+    }
+
+    func windowSizingNotice(for key: CaptureSourceKey) -> String? {
+        screens[normalized(key)]?.windowSizingNotice
+    }
+
+    /// True when the source is a running application capture pinned to a
+    /// frame format — the layer row offers its window-sync button then.
+    func canSyncApplicationWindow(for key: CaptureSourceKey) -> Bool {
+        screens[normalized(key)]?.canSyncApplicationWindow ?? false
+    }
+
+    /// Fits the captured application's window to its layer frame once, at
+    /// the operator's request. Offers the macOS permission flow when window
+    /// resizing hasn't been allowed yet.
+    func syncApplicationWindow(for key: CaptureSourceKey) async {
+        await screens[normalized(key)]?.syncApplicationWindow(requestingPermission: true)
     }
 
     /// True while the source's physical device/display is unavailable (the

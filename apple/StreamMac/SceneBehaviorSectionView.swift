@@ -24,7 +24,7 @@ struct SceneBehaviorSectionView: View {
                         Text(behavior.displayName).tag(behavior)
                     }
                 }
-                Toggle("Restore Audio Snapshot on Take",
+                Toggle("Restore Audio Snapshot on Scene Switch",
                        isOn: audioSnapshotBinding(for: scene))
                 if let snapshot = scene.audioSnapshot {
                     Button("Re-capture Current Mix") {

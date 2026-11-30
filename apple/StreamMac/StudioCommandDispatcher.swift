@@ -1468,7 +1468,7 @@ final class StudioCommandDispatcher: ObservableObject {
         switch command {
         case .interview(let value): return value.guestID != nil
         case .interaction(.guestSlot(_, let action)): return action != .addToLayout
-        case .interaction(.sendPreset), .interaction(.selectProfile): return true
+        case .interaction(.sendPreset): return true
         default: return false
         }
     }
@@ -2728,7 +2728,13 @@ final class StudioCommandDispatcher: ObservableObject {
         case .setLayerVisibility(let layerID, let visible, let sceneID):
             editLayer(layerID, in: sceneID) { $0.isVisible = visible }
         case .setLayerTransform(let layerID, let transform, let sceneID):
-            editLayer(layerID, in: sceneID) { $0.transform = transform }
+            editLayer(layerID, in: sceneID) { layer in
+                layer.transform = transform
+                if case .screen(var source) = layer.payload, source.opensApplication == true, layer.sourceID == nil {
+                    source.applicationFrameFormat = transform.frameFormat
+                    layer.payload = .screen(source)
+                }
+            }
         case .setLayerEffects(let layerID, let effects, let sceneID):
             editLayer(layerID, in: sceneID) { $0.effects = effects }
         case .setLayerAudio(let layerID, let audio, let sceneID):
@@ -2737,9 +2743,11 @@ final class StudioCommandDispatcher: ObservableObject {
         case .addLayer(let payload, let sceneID):
             guard case .success(let scene) = resolveStagedScene(sceneID) else { return }
             var edited = scene
-            edited.layers.append(makeLayer(payload: payload, in: scene))
+            let layer = makeLayer(payload: payload, in: scene)
+            edited.layers.append(layer)
             previewProgram.applyStagedEdit(edited)
             takeStagedIfDirectLive()
+            sceneStore.selectedLayerIDs = [layer.id]
         case .removeLayer(let layerID, let sceneID):
             editStagedScene(sceneID) { scene in
                 guard let index = scene.layers.firstIndex(where: { $0.id == layerID }) else { return }

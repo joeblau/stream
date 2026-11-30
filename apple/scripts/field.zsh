@@ -15,7 +15,7 @@ if [[ -z "${STREAM_DEVICE_ID:-}" ]]; then
         --hide-headers)}")
     if (( ${#available_iphones} != 1 )); then
         print -u2 "Expected one paired, unlocked physical iPhone; found ${#available_iphones}."
-        print -u2 "Connect one device or run STREAM_DEVICE_ID=<UDID> bun stream."
+        print -u2 "Connect one device or run STREAM_DEVICE_ID=<UDID> bun field."
         exit 1
     fi
     STREAM_DEVICE_ID="${available_iphones[1]}"
@@ -23,7 +23,7 @@ fi
 readonly STREAM_DEVICE_ID
 readonly STREAM_DESTINATION="platform=iOS,id=${STREAM_DEVICE_ID}"
 readonly STREAM_DERIVED_DATA_PATH="build/device"
-readonly STREAM_APP_PATH="${STREAM_DERIVED_DATA_PATH}/Build/Products/Debug-iphoneos/Stream.app"
+readonly STREAM_APP_PATH="${STREAM_DERIVED_DATA_PATH}/Build/Products/Debug-iphoneos/Field.app"
 readonly STREAM_BUNDLE_ID="com.joeblau.Stream"
 
 if ! xcrun devicectl list devices \
@@ -35,10 +35,10 @@ if ! xcrun devicectl list devices \
     exit 1
 fi
 
-print "Building Stream for ${STREAM_DEVICE_ID}..."
+print "Building Field for ${STREAM_DEVICE_ID}..."
 xcodebuild \
     -project Stream.xcodeproj \
-    -scheme Stream \
+    -scheme Field \
     -configuration Debug \
     -destination "${STREAM_DESTINATION}" \
     -derivedDataPath "${STREAM_DERIVED_DATA_PATH}" \
@@ -50,12 +50,12 @@ if [[ ! -d "${STREAM_APP_PATH}" ]]; then
     exit 1
 fi
 
-print "Installing Stream..."
+print "Installing Field..."
 xcrun devicectl device install app \
     --device "${STREAM_DEVICE_ID}" \
     "${STREAM_APP_PATH}"
 
-print "Launching Stream..."
+print "Launching Field..."
 xcrun devicectl device process launch \
     --device "${STREAM_DEVICE_ID}" \
     --terminate-existing \
