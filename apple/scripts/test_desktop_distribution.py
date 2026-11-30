@@ -45,7 +45,7 @@ class DistributionAuditTests(unittest.TestCase):
                 "ApplyStreamStudioStagedSceneIntent", "SetStreamStudioLocalOutputIntent",
                 "SetStreamStudioLayerVisibilityIntent"], {}),
             "entities": dict.fromkeys([
-                "StudioAutomationProfileEntity", "StudioAutomationSceneEntity", "StudioAutomationLayerEntity"], {})}))
+                "StudioAutomationSceneEntity", "StudioAutomationLayerEntity"], {})}))
         bin_dir = self.root / "bin"
         bin_dir.mkdir()
         lipo = bin_dir / "lipo"

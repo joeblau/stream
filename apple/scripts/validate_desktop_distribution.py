@@ -42,7 +42,8 @@ required_actions = {
     "OpenStreamStudioIntent", "GetStreamStudioStateIntent", "SelectStreamStudioSceneIntent",
     "ApplyStreamStudioStagedSceneIntent", "SetStreamStudioLocalOutputIntent", "SetStreamStudioLayerVisibilityIntent",
 }
-required_entities = {"StudioAutomationProfileEntity", "StudioAutomationSceneEntity", "StudioAutomationLayerEntity"}
+# The intents act on the one open studio, so there is no profile entity to pick.
+required_entities = {"StudioAutomationSceneEntity", "StudioAutomationLayerEntity"}
 assert isinstance(intents.get("actions"), dict) and required_actions <= intents["actions"].keys(), "Missing studio App Intents metadata"
 assert isinstance(intents.get("entities"), dict) and required_entities <= intents["entities"].keys(), "Missing stable studio automation entity metadata"
 assert entitlements.get("com.apple.developer.system-extension.install") is True
@@ -137,7 +138,7 @@ if args.require_signed:
 architectures = subprocess.check_output(["lipo", "-archs", str(executable)], text=True).strip()
 print("Desktop bundle and sandbox declarations validated:", architectures)
 print("Guest transport validation hooks are absent from the executable payload.")
-print("All six studio App Intents and three stable-target entities are present in extracted bundle metadata.")
+print("All six studio App Intents and both stable-target entities are present in extracted bundle metadata.")
 print("Embedded CMIO camera, matching team/App Group namespace and sandbox declarations validated.")
 print("Embedded browser helper and sandbox declarations validated; production audio route remains gated.")
 if args.require_signed:
