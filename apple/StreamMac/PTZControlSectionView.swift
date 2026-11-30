@@ -34,7 +34,7 @@ struct PTZControlSectionView: View {
             // motion (the issue's stop-on-focus-loss requirement).
             dispatcher.ptz.endInteractiveControl()
         }
-        .sheet(isPresented: $isAddingTarget) {
+        .studioSheet(isPresented: $isAddingTarget) {
             PTZTargetEditorSheet { target in
                 dispatcher.execute(.ptzAddTarget(target))
             }
@@ -238,7 +238,7 @@ private struct PTZTargetControlView: View {
             }
         }
         .controlSize(.small)
-        .buttonStyle(.bordered)
+        .modifier(StudioGlassButtonStyle(prominent: false))
         .tint(preset == nil ? nil : .accentColor)
         .help(preset == nil
               ? "Store the camera's current position into slot \(number)"
@@ -258,7 +258,7 @@ private struct PTZTargetControlView: View {
     private var sceneRecallRow: some View {
         if let stagedSceneID, !presets.isEmpty {
             let link = recallLink
-            Toggle("Recall Preset on Take to Program",
+            Toggle("Recall Preset When Scene Goes Live",
                    isOn: Binding(
                     get: { link?.recallOnProgramEntry ?? false },
                     set: { armed in

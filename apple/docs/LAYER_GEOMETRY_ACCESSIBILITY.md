@@ -1,6 +1,6 @@
 # Layer geometry keyboard control work
 
-The selected staged layer now has numeric position, width, height and rotation fields in the inspector. Previously, the canvas supported keyboard translation, but general resize and rotation required pointer handles. The new native text fields have operation, unit and layer labels; Apply and Reload use native buttons. Typing changes only the draft. Apply uses the existing validated command and produces one undo operation, separate from a nearby pointer drag or another Apply.
+The selected staged layer now has numeric position, width, height and rotation fields in the layer editor. Previously, the canvas supported keyboard translation, but general resize and rotation required pointer handles. The new native text fields have operation, unit and layer labels; Apply and Reload use native buttons. Typing changes only the draft. Apply uses the existing validated command and produces one undo operation, separate from a nearby pointer drag or another Apply.
 
 The draft retains its identity and text through unrelated scene publications. It merges only edited fields into the current transform, preserves unrelated style and transform values, and rejects conflicting edits to the same field. Losing the original selection, staged scene, applied canvas profile or workspace runtime permanently retires that draft, including selection changes away and back. Current scene, group and layer locks still run through the dispatcher. Project-switch intent retires drafts before asynchronous replacement completes.
 
@@ -8,7 +8,7 @@ A retired draft exposes **Start New Geometry Draft**, with an explicit notice th
 
 Dimensions use the existing four-canvas-pixel resize minimum. Off-canvas positions and enlarged boxes remain supported. Validation rejects nonfinite arithmetic and overflow in the existing corner/midpoint and raster/cache byte calculations. The renderer's existing 64 MiB generated-cache limit is shared as a read-only constant; its policy is unchanged.
 
-Camera PIP has existing special framing: widths below 100% use a 10–40% PIP range, source-derived height and a 24-pixel inset at edge anchors. The inspector discloses that behavior, disables the ignored PIP height field and rejects newly entered widths that would be silently clamped. Proposed width determines the mode; width of at least 100% allows ordinary box height editing. Existing unedited legacy values are preserved.
+Camera PIP has existing special framing: widths below 100% use a 10–40% PIP range, source-derived height and a 24-pixel inset at edge anchors. The layer editor discloses that behavior, disables the ignored PIP height field and rejects newly entered widths that would be silently clamped. Proposed width determines the mode; width of at least 100% allows ordinary box height editing. Existing unedited legacy values are preserved.
 
 ## Executed proof
 

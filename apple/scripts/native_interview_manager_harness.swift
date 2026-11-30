@@ -967,8 +967,8 @@ private actor InteractionProviderHTTP {
         try await wait("Actual shipping MainWindow did not reopen") { InterviewWindowReceipts.appeared[ObjectIdentifier(original), default: 0] > appeared }
         try require(workspace.runtime === original && original.interviews.state.snapshot.phase == .connected, "Window reopening replayed or replaced interview owner")
         let advertised = original.dispatcher.catalogueActions()
-        try require(advertised.filter { $0.category == "Show Profiles" }.count == 50 && advertised.count < 10_000,
-                    "A valid 200-show/10,000-profile catalog broke the complete active-show controller catalog")
+        try require(!advertised.contains { $0.category == "Show Profiles" },
+                    "The controller catalog still advertised profile switching")
         // Real looping media must retire with the actual profile graph.
         let audio = root.appendingPathComponent("owned-ambient.wav")
         let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
@@ -980,24 +980,10 @@ private actor InteractionProviderHTTP {
         var ambientScene = original.previewProgram.programScene!; ambientScene.soundBindings = [bed]
         original.dispatcher.soundboard.syncProgramScene(ambientScene)
         try await wait("Actual ambient decoder/pump did not start") { original.dispatcher.soundboard.deckFixtureResources.players == 1 && original.dispatcher.soundboard.deckFixtureResources.pumping }
-        workspace.stage(project: currentShow.id, profile: currentShow.profiles[1].id)
-        let selection = workspace.pending!
-        let command = StudioCommand.interaction(.selectProfile(project: selection.project, profile: selection.profile))
-        workspace.permissionChoicePending = true
-        try require(original.dispatcher.execute(command).error != nil && workspace.runtime === original,
-                    "D07 profile control bypassed pending permission authority")
-        workspace.permissionChoicePending = false
-        let profileID = "show.\(selection.project.uuidString).profile.\(selection.profile.uuidString).select"
-        let retainedProfile = original.dispatcher.controllerTargets().first { $0.id == profileID }!
-        try require(retainedProfile.execute(nil) == nil, "D07 profile switch request was not accepted")
-        try require(workspace.runtime === original && original.dispatcher.interactions.showProfilesSnapshot()?.requestedProfileID == selection.profile,
-                    "D07 profile request falsely reported a completed new runtime")
-        try await wait("D07 accepted profile request did not apply") { workspace.runtime !== original && !workspace.isSwitching }
+        await workspace.restore(.init(url: DesktopStorage.projectDirectory, document: original.sceneStore.document))
         let replacement = workspace.runtime
         try require(original.dispatcher.soundboard.deckFixtureResources.players == 0 && !original.dispatcher.soundboard.deckFixtureResources.pumping,
                     "Actual profile retirement retained an ambient decoder or audio pump")
-        try require(retainedProfile.execute(nil) != nil && replacement.dispatcher.interactions.showProfilesSnapshot()?.profileID == selection.profile,
-                    "D07 retired profile binding replayed or new-runtime feedback was not authoritative")
         try require(replacement !== original && original.interviews.state.snapshot.phase == .closed,
                     "Actual runtime replacement did not retire the old session")
         try require(!original.chat.guestPublicAvailable && replacement.chat.guestPublicAvailable

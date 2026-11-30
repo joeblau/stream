@@ -16,7 +16,6 @@ struct RecordingLibraryView: View {
     let addMarker: (String) -> Void
     @StateObject private var model = RecordingLibraryModel()
     @State private var presented = false
-    @State private var allProfiles = false
     @State private var selected: URL?
     @State private var player: AVPlayer?
     @State private var markerTitle = ""
@@ -24,18 +23,12 @@ struct RecordingLibraryView: View {
     @State private var clipEnd = 0.0
     @State private var accessError: String?
 
-    private var scopedEntries: [RecordingLibraryEntry] {
-        model.entries.filter { entry in
-            allProfiles || recorder.context.profileID == nil ||
-                (entry.context.projectID == recorder.context.projectID && entry.context.profileID == recorder.context.profileID)
-        }
-    }
     private var groups: [RecordingSessionGroup] {
-        Dictionary(grouping: scopedEntries, by: \.sessionID)
+        Dictionary(grouping: model.entries, by: \.sessionID)
             .map { RecordingSessionGroup(id: $0.key, entries: $0.value.sorted { $0.segmentIndex < $1.segmentIndex }) }
             .sorted { ($0.entries.first?.startedAt ?? .distantPast) > ($1.entries.first?.startedAt ?? .distantPast) }
     }
-    private var selectedEntry: RecordingLibraryEntry? { scopedEntries.first { $0.url == selected } }
+    private var selectedEntry: RecordingLibraryEntry? { model.entries.first { $0.url == selected } }
 
     var body: some View {
         Button("Recording Library", systemImage: "film.stack") { presented.toggle() }
@@ -44,7 +37,7 @@ struct RecordingLibraryView: View {
             .onChange(of: openRequest?.wrappedValue ?? false, initial: true) { _, requested in
                 if requested { presented = true; openRequest?.wrappedValue = false }
             }
-            .popover(isPresented: $presented, arrowEdge: .bottom) {
+            .studioPopover(isPresented: $presented, arrowEdge: .bottom) {
                 library
                     .task { await reload() }
                     .onDisappear { player?.pause(); player = nil }
@@ -56,7 +49,6 @@ struct RecordingLibraryView: View {
             HStack {
                 Text("Recording Library").font(.headline)
                 Spacer()
-                Toggle("All profiles", isOn: $allProfiles).toggleStyle(.checkbox)
                 Button("Refresh", systemImage: "arrow.clockwise") { Task { await reload() } }
                     .disabled(model.loading)
             }
@@ -76,7 +68,7 @@ struct RecordingLibraryView: View {
                             }
                         } header: {
                             if let first = group.entries.first {
-                                Text("\(first.context.projectName ?? "Session") · \(first.startedAt.formatted(date: .abbreviated, time: .shortened))")
+                                Text("\(first.startedAt.formatted(date: .abbreviated, time: .shortened))")
                             }
                         }
                     }
@@ -84,10 +76,9 @@ struct RecordingLibraryView: View {
                 .frame(width: 315, height: 430)
                 .overlay {
                     if model.loading { ProgressView() }
-                    else if scopedEntries.isEmpty { Text("No recordings in this view.").foregroundStyle(.secondary) }
+                    else if model.entries.isEmpty { Text("No recordings in this view.").foregroundStyle(.secondary) }
                 }
                 .onChange(of: selected) { _, _ in selectRecording() }
-                .onChange(of: allProfiles) { _, _ in selected = nil; selectRecording() }
                 .onChange(of: recorder.context) { _, _ in selected = nil; selectRecording() }
                 if let entry = selectedEntry {
                     ScrollView { detail(entry) }.frame(width: 385, height: 430, alignment: .topLeading)

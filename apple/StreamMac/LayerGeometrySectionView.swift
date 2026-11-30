@@ -30,6 +30,17 @@ private struct LayerGeometryFields: View {
         // the controls must not acquire the replacement editor's authority.
         let editor = presentation.editor
         Section("Layer Geometry — \(editor.layerName)") {
+            if editor.supportsFrameFormat {
+                Picker("Frame format", selection: Binding(get: { editor.frameFormat }, set: { editor.setFrameFormat($0) })) {
+                    Text("Automatic").tag(Optional<LayerFrameFormat>.none)
+                    ForEach(LayerFrameFormat.allCases, id: \.self) { format in
+                        Text(format.label).tag(Optional(format))
+                    }
+                }
+                .disabled(editor.unavailableReason != nil || editor.draft.isDirty)
+                Text("Aspect ratios keep the current width. Resolution presets lock both dimensions in Program pixels. The source is center-cropped to fill the frame.")
+                    .studioTextStyle(.caption).foregroundStyle(.studioSecondary)
+            }
             ForEach(LayerGeometryDraft.Field.allCases, id: \.self) { field in
                 VStack(alignment: .leading, spacing: 4) {
                     Text(field.label).studioTextStyle(.caption)
@@ -38,13 +49,13 @@ private struct LayerGeometryFields: View {
                         .labelsHidden()
                         .accessibilityLabel("\(editor.layerName), \(field.label)")
                         .textFieldStyle(.roundedBorder)
-                        .disabled(editor.isRetired || (field == .height && editor.usesCameraPIP))
+                        .disabled(editor.isRetired || (field == .height && (editor.usesCameraPIP || editor.frameFormat != nil)) || (field == .width && editor.frameFormat?.fixesDimensions == true))
                 }
             }
-            Text("Position uses the \(anchorName(editor.anchor)) anchor. Percentages describe the stored box relative to the Program canvas; media retains its source framing and aspect fit. Rotation uses degrees. Type a decimal point for fractions. Only edited fields apply, and changes stay in this draft until Apply.")
+            Text("Position uses the \(anchorName(editor.anchor)) anchor. Percentages describe the stored box relative to the Program canvas; unformatted media uses its source aspect ratio. Rotation uses degrees. Type a decimal point for fractions. Only edited fields apply, and changes stay in this draft until Apply.")
                 .studioTextStyle(.caption)
                 .foregroundStyle(.studioSecondary)
-            if editor.isCamera {
+            if editor.isCamera && editor.frameFormat == nil {
                 Text("Camera PIP below 100% width uses the existing 10–40% width range, derives height from the source aspect ratio, and adds a 24-pixel inset at edge anchors. Set width to at least 100% for ordinary box geometry.")
                     .studioTextStyle(.caption).foregroundStyle(.studioSecondary)
             }

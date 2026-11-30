@@ -1,6 +1,5 @@
 import SwiftUI
 import StreamCore
-import WebKit
 import CoreImage.CIFilterBuiltins
 
 /// An external mic that arrived mid-session — a Bluetooth device that paired or a
@@ -195,102 +194,87 @@ struct ContentView: View {
     }
 
     var body: some View {
-        TabView {
-            NavigationStack {
-                ChatFeedView(chat: chat)
-                    .overlay(alignment: .top) {
-                        VStack(spacing: 8) {
-                            if capture.isLive { livePill }
-                            if let banner = externalMicBanner {
-                                externalMicBannerView(banner)
-                            }
-                        }
-                        .padding(.top, 8)
-                    }
-                    .animation(.spring(duration: 0.3, bounce: 0.2), value: capture.isLive)
-                    .animation(.spring(duration: 0.35, bounce: 0.25), value: externalMicBanner)
-                    .navigationTitle("Stream")
-                    // Kept for VoiceOver/system context only — the principal toolbar
-                    // item above replaces the visible title with the mic meter.
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .topBarLeading) {
-                            Button {
-                                Haptics.tap()
-                                showingSettings = true
-                            } label: {
-                                Image(systemName: "gearshape")
-                            }
-                            .accessibilityLabel("Settings")
-                        }
-                        // Shares the settings button's capsule; the spacer below
-                        // keeps the camera toggle in its own group.
-                        ToolbarItem(placement: .topBarLeading) {
-                            Button {
-                                Haptics.tap()
-                                showingBloxwapQR = true
-                            } label: {
-                                Image(systemName: "qrcode")
-                            }
-                            .accessibilityLabel("Bloxwap QR code")
-                            .popover(isPresented: $showingBloxwapQR) {
-                                BloxwapQRPopover()
-                                    .presentationCompactAdaptation(.popover)
-                            }
-                        }
-                        ToolbarSpacer(.fixed, placement: .topBarLeading)
-                        ToolbarItem(placement: .topBarLeading) {
-                            Button(action: toggleCameraVisibility) {
-                                Image(systemName: settings.pipEnabled
-                                      ? "video.fill"
-                                      : "video.slash.fill")
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .contentTransition(.symbolEffect(.replace))
-                            }
-                            .tint(settings.pipEnabled ? .green : .secondary)
-                            .accessibilityLabel(settings.pipEnabled
-                                                ? "Hide camera"
-                                                : "Show camera")
-                            .animation(.easeInOut(duration: 0.2),
-                                       value: settings.pipEnabled)
-                        }
-                        // Keep the volume control in the title's slot, separate
-                        // from the camera button and its toolbar background.
-                        ToolbarItem(placement: .principal) {
-                            Button(action: toggleMicMute) {
-                                MicrophoneStatusMeter(monitor: micLevel,
-                                                      isMuted: isMicMuted)
-                                    .frame(minWidth: 44, minHeight: 44)
-                            }
-                            .accessibilityLabel(isMicMuted
-                                                ? "Unmute microphone"
-                                                : "Mute microphone")
-                        }
-                        ToolbarItem(placement: .topBarTrailing) { broadcastButton }
-                    }
-                    .safeAreaInset(edge: .bottom) {
-                        if !settings.isPublishable && !capture.isLive {
-                            setupBanner
+        NavigationStack {
+            ChatFeedView(chat: chat)
+                .overlay(alignment: .top) {
+                    VStack(spacing: 8) {
+                        if capture.isLive { livePill }
+                        if let banner = externalMicBanner {
+                            externalMicBannerView(banner)
                         }
                     }
-                    .sheet(isPresented: $showingSettings, onDismiss: flushSettings) {
-                        settingsSheet
+                    .padding(.top, 8)
+                }
+                .animation(.spring(duration: 0.3, bounce: 0.2), value: capture.isLive)
+                .animation(.spring(duration: 0.35, bounce: 0.25), value: externalMicBanner)
+                .navigationTitle("Stream")
+                // Kept for VoiceOver/system context only — the principal toolbar
+                // item above replaces the visible title with the mic meter.
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button {
+                            Haptics.tap()
+                            showingSettings = true
+                        } label: {
+                            Image(systemName: "gearshape")
+                        }
+                        .accessibilityLabel("Settings")
                     }
-            }
-
-            BloxwapWebView()
-                // Page-style TabView gives each child its own safe-area proposal.
-                // Opt the web page out as well as the pager below, otherwise a
-                // narrow strip of the pager can remain visible at the top/bottom.
-                .ignoresSafeArea(.container, edges: .all)
+                    // Shares the settings button's capsule; the spacer below
+                    // keeps the camera toggle in its own group.
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button {
+                            Haptics.tap()
+                            showingBloxwapQR = true
+                        } label: {
+                            Image(systemName: "qrcode")
+                        }
+                        .accessibilityLabel("Bloxwap QR code")
+                        .popover(isPresented: $showingBloxwapQR) {
+                            BloxwapQRPopover()
+                                .presentationCompactAdaptation(.popover)
+                        }
+                    }
+                    ToolbarSpacer(.fixed, placement: .topBarLeading)
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button(action: toggleCameraVisibility) {
+                            Image(systemName: settings.pipEnabled
+                                  ? "video.fill"
+                                  : "video.slash.fill")
+                                .font(.system(size: 13, weight: .semibold))
+                                .contentTransition(.symbolEffect(.replace))
+                        }
+                        .tint(settings.pipEnabled ? .green : .secondary)
+                        .accessibilityLabel(settings.pipEnabled
+                                            ? "Hide camera"
+                                            : "Show camera")
+                        .animation(.easeInOut(duration: 0.2),
+                                   value: settings.pipEnabled)
+                    }
+                    // Keep the volume control in the title's slot, separate
+                    // from the camera button and its toolbar background.
+                    ToolbarItem(placement: .principal) {
+                        Button(action: toggleMicMute) {
+                            MicrophoneStatusMeter(monitor: micLevel,
+                                                  isMuted: isMicMuted)
+                                .frame(minWidth: 44, minHeight: 44)
+                        }
+                        .accessibilityLabel(isMicMuted
+                                            ? "Unmute microphone"
+                                            : "Mute microphone")
+                    }
+                    ToolbarItem(placement: .topBarTrailing) { broadcastButton }
+                }
+                .safeAreaInset(edge: .bottom) {
+                    if !settings.isPublishable && !capture.isLive {
+                        setupBanner
+                    }
+                }
+                .sheet(isPresented: $showingSettings, onDismiss: flushSettings) {
+                    settingsSheet
+                }
         }
-        .tabViewStyle(.page(indexDisplayMode: .never))
-        // The pager itself must own the full window. Ignoring the safe area only
-        // on the web-view page leaves UIPageViewController's page frame inset.
-        .ignoresSafeArea(.container, edges: .all)
-        // Unlike statusBarHidden, this also asks iOS to auto-hide the home
-        // indicator so the web page can use the complete physical display.
-        .persistentSystemOverlays(.hidden)
         .overlay {
             if settings.pipEnabled,
                let previewFrames = capture.facecamPreviewFrames {
@@ -572,31 +556,6 @@ private struct BloxwapQRPopover: View {
         }
         .padding(20)
     }
-}
-
-/// The second page in the root pager. The web view is created once and retains its
-/// navigation and scroll position while the user swipes back to the main screen.
-private struct BloxwapWebView: UIViewRepresentable {
-    private static let url = BloxwapQRPopover.url
-
-    func makeUIView(context: Context) -> WKWebView {
-        let configuration = WKWebViewConfiguration()
-        configuration.allowsInlineMediaPlayback = true
-
-        let webView = WKWebView(frame: .zero, configuration: configuration)
-        webView.allowsBackForwardNavigationGestures = false
-        webView.isOpaque = false
-        webView.backgroundColor = .black
-        webView.scrollView.backgroundColor = .black
-        webView.scrollView.contentInsetAdjustmentBehavior = .never
-        webView.scrollView.contentInset = .zero
-        webView.scrollView.scrollIndicatorInsets = .zero
-        webView.scrollView.automaticallyAdjustsScrollIndicatorInsets = false
-        webView.load(URLRequest(url: Self.url))
-        return webView
-    }
-
-    func updateUIView(_ webView: WKWebView, context: Context) { }
 }
 
 /// Serializes settings writes so an older debounced snapshot can never finish

@@ -108,7 +108,7 @@ def main():
              for name, *_ in specifications}
     for path in paths.values():
         if not path.is_file():
-            raise RuntimeError(f"Resolve StreamMac packages in this derived-data directory first: {path}")
+            raise RuntimeError(f"Resolve Studio packages in this derived-data directory first: {path}")
     needed = [spec for spec in specifications if args.force or not has_symbol(paths[spec[0]], args.architecture, spec[1])
               or (args.require_relay_policy and spec[0] == "libdatachannel"
                   and not has_relay_policy(paths[spec[0]], args.architecture))]

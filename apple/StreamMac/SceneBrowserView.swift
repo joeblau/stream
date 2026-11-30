@@ -17,8 +17,7 @@ import UniformTypeIdentifiers
 ///     │ + Add Scene   ⌘ Folder       │
 ///     └──────────────────────────────┘
 ///
-/// Features: cached thumbnails (live monitor frames for the staged/program
-/// scenes, stylized layer placeholders otherwise — `SceneThumbnailStore`),
+/// Features: composited scene thumbnails,
 /// folders (create, rename, collapse, drag scenes in/out), drag-to-reorder,
 /// locks (locked scenes reject rename/delete/reorder/edits with a dispatcher
 /// rejection), and search. List and thumbnail-grid modes persist via
@@ -30,6 +29,7 @@ struct SceneBrowserView: View {
     @EnvironmentObject private var dispatcher: StudioCommandDispatcher
     @EnvironmentObject private var controller: StreamController
 
+    @EnvironmentObject private var previewProgram: PreviewProgramModel
     @StateObject private var thumbnails = SceneThumbnailStore()
     @AppStorage("studio.sceneBrowser.gridMode") private var gridMode = false
     @State private var searchText = ""
@@ -37,10 +37,6 @@ struct SceneBrowserView: View {
     @State private var draftName = ""
     /// Folder header currently under a drag (drop highlight).
     @State private var targetedFolderID: SceneFolderID?
-
-    /// Slow refresh so monitor-backed thumbnails track the live picture;
-    /// graph changes refresh immediately via `onChange` below.
-    private let liveTimer = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
 
     private enum RenameTarget: Identifiable {
         case scene(Scene)
@@ -85,11 +81,23 @@ struct SceneBrowserView: View {
             Button("Rename") { commitRename() }
             Button("Cancel", role: .cancel) {}
         }
-        .onAppear { refreshThumbnails() }
-        .onChange(of: sceneStore.scenes) { _, _ in refreshThumbnails() }
-        .onReceive(liveTimer) { _ in
-            guard controller.isPreviewing else { return }
-            refreshThumbnails(forceLive: true)
+        .task(id: thumbnailRequest) {
+            let request = thumbnailRequest
+            let sources = controller.capturePool.frames
+            let guests = controller.guestVideoFrames
+            let frames = SourceFrameLookup(camera: { sources.cameraFrame(for: $0) },
+                screen: { sources.screenFrame(for: $0) },
+                media: { sources.thumbnailMediaFrame(for: $0) },
+                pdf: { sources.mediaFrame(for: $0, canvasSize: $1) },
+                guest: { payload, time in
+                    guard let slot = payload.slotID else { return nil }
+                    return guests.pixels(slot: slot, role: payload.role == .camera ? .camera : .screen,
+                                         at: time, program: false)
+                })
+            while !Task.isCancelled {
+                await thumbnails.refresh(request, frames: frames)
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            }
         }
     }
 
@@ -139,24 +147,31 @@ struct SceneBrowserView: View {
     }
 
     private var footer: some View {
-        HStack(spacing: 16) {
+        ViewThatFits(in: .horizontal) {
+            footerActions.labelStyle(.titleAndIcon).fixedSize()
+            footerActions.labelStyle(.iconOnly)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .modifier(StudioGlassButtonStyle(prominent: false))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+    }
+
+    private var footerActions: some View {
+        HStack(spacing: 6) {
             Button {
                 dispatcher.execute(.addScene)
             } label: {
                 Label("Add Scene", systemImage: "plus")
             }
+            .help("Add a scene")
             Button {
                 dispatcher.execute(.addSceneFolder(named: nil))
             } label: {
                 Label("Folder", systemImage: "folder.badge.plus")
             }
-            .help("Create a scene folder — drag scenes onto it to file them")
-            Spacer()
+            .help("Create a scene folder")
         }
-        .buttonStyle(.plain)
-        .foregroundStyle(Color.accentColor)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
     }
 
     // MARK: - List mode
@@ -420,7 +435,7 @@ struct SceneBrowserView: View {
             if let image = thumbnails.images[scene.id] {
                 Image(nsImage: image)
                     .resizable()
-                    .aspectRatio(contentMode: .fill)
+                    .aspectRatio(contentMode: .fit)
             } else {
                 Color.black.opacity(0.55)
                     .overlay {
@@ -446,22 +461,12 @@ struct SceneBrowserView: View {
         }
     }
 
-    /// W03 markers: PVW for the scene staged in preview, PGM for the scene on
-    /// program, and a yellow dot when the staged scene holds unpublished
-    /// edits — the two monitors are independent, so both can show.
+    /// Marks the scene that is on Program. Staging is gone (one screen, edits
+    /// reach Program immediately), so there is no preview marker.
     @ViewBuilder
     private func markers(for scene: Scene) -> some View {
-        if dispatcher.state.stagedSceneID == scene.id {
-            marker("PVW", color: .green)
-        }
         if dispatcher.state.programSceneID == scene.id {
             marker("PGM", color: .red)
-        }
-        if dispatcher.state.stagedSceneID == scene.id, dispatcher.state.hasPendingStagedEdits {
-            Image(systemName: "circle.fill")
-                .font(.system(size: 6))
-                .foregroundStyle(.yellow)
-                .help("Unpublished changes staged in preview")
         }
     }
 
@@ -578,23 +583,12 @@ struct SceneBrowserView: View {
         return sceneStore.unfiledScenes
     }
 
-    /// The live monitor frame backing a scene's thumbnail, when cheaply
-    /// available: the staged scene shows the PREVIEW picture, the program
-    /// scene the PROGRAM picture, everything else renders placeholders.
-    private func liveImage(for scene: Scene) -> CGImage? {
-        if dispatcher.state.stagedSceneID == scene.id {
-            return controller.previewImage
-        }
-        if dispatcher.state.programSceneID == scene.id {
-            return controller.programImage
-        }
-        return nil
-    }
-
-    private func refreshThumbnails(forceLive: Bool = false) {
-        thumbnails.refresh(scenes: sceneStore.scenes,
-                           liveImage: liveImage(for:),
-                           forceLive: forceLive)
+    private var thumbnailRequest: SceneThumbnailRequest {
+        let staged = previewProgram.stagedScene
+        return SceneThumbnailRequest(scenes: sceneStore.scenes.map { scene in
+            if let staged, staged.id == scene.id { return staged }
+            return scene
+        }, canvasSize: controller.activeProfile.canvasSize)
     }
 
     private var renameBinding: Binding<Bool> {

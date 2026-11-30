@@ -42,7 +42,8 @@ struct SecondaryCanvasPanelView: View {
                     PreviewView(image: controller.secondaryPreviewImage, label: "SECONDARY PREVIEW",
                         accent: dispatcher.state.hasPendingStagedEdits ? .yellow : .secondary,
                         isHighlighted: dispatcher.state.hasPendingStagedEdits,
-                        placeholder: controller.isPreviewing ? "Waiting for secondary layout…" : "Preview off") { rect in
+                        placeholder: controller.isPreviewing ? "Waiting for secondary layout…" : "Preview off",
+                        canvasSize: controller.secondaryStagedProfile.canvasSize) { rect in
                         ZStack {
                             CanvasInteractionView(imageRect: rect, canvasSize: controller.secondaryStagedProfile.canvasSize, canvas: .secondary)
                             if showGuides { safeZone(layout.safeZone, rect: rect).allowsHitTesting(false) }
@@ -51,7 +52,8 @@ struct SecondaryCanvasPanelView: View {
                     PreviewView(image: controller.secondaryProgramImage, label: "SECONDARY PROGRAM",
                         accent: dispatcher.state.stream.isLive ? .red : .secondary,
                         isHighlighted: dispatcher.state.stream.isLive,
-                        placeholder: controller.isPreviewing ? "Take a secondary layout to Program" : "Preview off")
+                        placeholder: controller.isPreviewing ? "Take a secondary layout to Program" : "Preview off",
+                        canvasSize: controller.activeSecondaryProfile.canvasSize)
                 }.frame(minHeight: 180)
                 DisclosureGroup("Layer visibility and geometry links") {
                     ForEach(scene.layers) { layer in

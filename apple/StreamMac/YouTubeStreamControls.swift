@@ -42,10 +42,10 @@ struct YouTubeStreamControls: View {
                 Link("Open YouTube Studio for early start or repair", destination: URL(string: "https://studio.youtube.com")!)
             }
         }
-        .sheet(isPresented: $creating) {
+        .studioSheet(isPresented: $creating) {
             YouTubeStreamEditor { draft in accounts.createYouTubeStream(draft, channelID: channelID) }
         }
-        .sheet(isPresented: Binding(get: { accounts.bindingReview != nil }, set: { if !$0 { accounts.clearBindingReview() } })) {
+        .studioSheet(isPresented: Binding(get: { accounts.bindingReview != nil }, set: { if !$0 { accounts.clearBindingReview() } })) {
             if let review = accounts.bindingReview {
                 YouTubeBindingConfirmation(review: review, canRetain: pending.canRetain([.init(review.event), .init(review.stream)])) { replacing in
                     accounts.bindYouTube(review, replacingExisting: replacing)

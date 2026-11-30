@@ -30,7 +30,7 @@ struct StatsHUDView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
-        .background(.ultraThinMaterial, in: Capsule())
+        .background { StudioGlassBackdrop(shape: Capsule()) }
         .task(id: stream.streamState) {
             guard stream.streamState.isActive else {
                 stats = nil

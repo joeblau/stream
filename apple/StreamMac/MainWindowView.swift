@@ -3,33 +3,38 @@ import SwiftUI
 import StreamCore
 import UniformTypeIdentifiers
 
-/// The persistent studio shell (W01): one window holding every production
-/// control in dedicated, collapsible panels —
+/// The persistent studio shell (W01): one window with three columns —
 ///
-///     ┌──────────┬───────────────────────────┬──────────┬────────────┬───────────┐
-///     │  Scenes  │  PREVIEW + PROGRAM (W03)  │   Chat   │ Inspector  │ Settings  │
-///     │  browser │  Take / Revert / Direct   │  column  │  column    │ (W04, ⌘,) │
-///     │  (S02)   │  Live controls            │          │            │           │
-///     │          │  Live controls            │          │            │           │
-///     │          │  ──────────────────────── │          │            │           │
-///     │          │  Diagnostics strip        │          │            │           │
-///     │          │  Transport bar            │          │            │           │
-///     └──────────┴───────────────────────────┴──────────┴────────────┴───────────┘
+///     ┌──────────┬────────────────────────────────────┬────────────┐
+///     │  Scenes  │  PROGRAM — the screen on air       │  Comments  │
+///     │  browser │  ────────────────────────────────  │            │
+///     │  (S02)   │  Layers              [Properties]  │            │
+///     │          │  ────────────────────────────────  │            │
+///     │          │  Transport bar                     │            │
+///     └──────────┴────────────────────────────────────┴────────────┘
 ///
-/// The columns are `HSplitView` panes, so they resize by dragging and
+/// Scenes sit on the left, the screens and the layer editor in the middle,
+/// and comments on the right. Everything else — sources, destinations,
+/// outputs, audio, mixer, sound, guests, macros, assets, controllers,
+/// diagnostics, help — lives in the settings page (`StudioSettingsPage`,
+/// ⌘,): a macOS-style list of groups with the selected group beside it. The
+/// window-modal sheet edits the shared
+/// `SettingsSession` draft for its draft-backed groups (applied only via the
+/// explicit Apply), and Escape/Done dismisses it and returns keyboard focus
+/// to the previously focused panel (W04).
+///
+/// The side columns are `HSplitView` panes, so they resize by dragging and
 /// collapse/restore from the toolbar toggles; pane visibility persists in
-/// `UserDefaults` (`@AppStorage`). Settings (W04, issue #67) is an embedded
-/// fifth pane — no longer a sheet — editing the shared `SettingsSession`
-/// draft: ⌘, (menu) or the toolbar toggle opens it, Escape/close dismisses it
-/// and returns keyboard focus to the previously focused panel, and edits only
-/// reach the store/pipeline via its explicit Apply. W03 (issue #66) splits the
-/// canvas into two always-labeled monitors — PREVIEW stages the selected scene
-/// and every edit, PROGRAM shows the outgoing composition — with Take (⏎),
-/// Revert, a pending-edits indication, and the explicit direct-live toggle.
-/// W02 session states surface in the diagnostics strip (StatsHUD + recording
-/// status) and the transport bar (acknowledged-connection LIVE badge,
-/// per-state Go Live button); window close while an output is active is
-/// confirmed in-window via `WindowCloseGuard`.
+/// `UserDefaults` (`@AppStorage`). The canvas is ONE screen: the program
+/// output, edited in place. The studio always runs W03 direct-live editing —
+/// every scene selection and edit is an implicit take — so there is no
+/// Preview monitor, Take, or Revert in this shell. Under the screen sits the
+/// layer list; the scene and selected-layer properties open from its
+/// Properties button. W02 session
+/// states surface in the status strip (StatsHUD + recording status) and the
+/// transport bar (acknowledged-connection LIVE badge, per-state Go Live
+/// button); window close while an output is active is confirmed in-window
+/// via `WindowCloseGuard`.
 struct MainWindowView: View {
     @EnvironmentObject private var workspace: StudioWorkspace
     @EnvironmentObject private var sceneStore: SceneStore
@@ -41,10 +46,10 @@ struct MainWindowView: View {
     /// The W05 command layer: every studio action below routes through this
     /// dispatcher instead of calling the controllers/stores directly.
     @EnvironmentObject private var dispatcher: StudioCommandDispatcher
-    /// The W03 preview/program model: the inspector edits its staged scene.
+    /// The W03 preview/program model: the layer editor edits its staged scene.
     @EnvironmentObject private var previewProgram: PreviewProgramModel
     /// G01 (issue #81): the image-layer coordinator — imports, P03 library
-    /// registration/usage, and decode publishing. Owned here so the inspector
+    /// registration/usage, and decode publishing. Owned here so the layer editor
     /// section and the canvas drop share one instance.
     @StateObject private var imageLayers = ImageLayerCoordinator()
     @StateObject private var shortcuts = StudioShortcutController()
@@ -74,40 +79,26 @@ struct MainWindowView: View {
     // Panel visibility, persisted so the layout restores across launches.
     @AppStorage("studio.showScenesPanel") private var showScenesPanel = true
     @AppStorage("studio.showChatPanel") private var showChatPanel = true
-    @AppStorage("studio.showInspectorPanel") private var showInspectorPanel = true
     @AppStorage("studio.showDiagnostics") private var showDiagnostics = true
-    @AppStorage("studio.showSettingsPanel") private var showSettingsPanel = false
-
-    @State private var inspectorTab: InspectorTab = .layers
-    @State private var showStudioHelp = false
+    /// The settings group shown when the page opens (restored across launches).
+    @AppStorage("studio.settingsPane") private var settingsPaneID = StudioSettingsPane.general.rawValue
+    /// Height of the layer editor under the monitors (dragged by its handle).
+    @AppStorage("studio.layerEditorHeight") private var layerEditorHeight = MainWindowView.defaultLayerEditorHeight
+    private static let defaultLayerEditorHeight = 280.0
+    /// The scene / selected-layer properties popover of the layer editor.
+    @State private var showLayerProperties = false
 
     /// Keyboard-focus tracking per panel, so dismissing settings returns
     /// focus to wherever it was (W04 acceptance).
     private enum StudioPanel: Hashable {
-        case scenes, canvas, chat, inspector, settings
+        case scenes, canvas, chat, settings
     }
     @FocusState private var focusedPanel: StudioPanel?
+    @State private var dragStartEditorHeight: Double?
     @State private var panelBeforeSettings: StudioPanel?
 
-    private enum InspectorTab: String, CaseIterable {
-        case layers = "Layers"
-        case sources = "Sources"
-        case mixer = "Mixer"
-        // A03 (issue #98): the sound panel (soundboard, music, scene sounds).
-        case media = "Sound"
-        case macros = "Macros"
-        // P03 (issue #80): the asset library — every referenced file, its
-        // availability, and missing-asset repair.
-        case assets = "Assets"
-        case guests = "Guests"
-        case destinations = "Destinations"
-    }
-
     var body: some View {
-        VStack(spacing: 0) {
-            if workspace.showProjects { ProjectBrowserView() }
-            studioPanels
-        }
+        studioPanels
         .background(StudioFocusAttachment(coordinator: nativeFocus))
         .background(ManagedStartSheetHost(controller: controller, willPresent: {
             panelBeforeSheet = focusedPanel; nativeFocus.remember("controller-sheet")
@@ -121,23 +112,14 @@ struct MainWindowView: View {
             focusedPanel = panelBeforeSheet; panelBeforeSheet = nil
             nativeFocus.restore("controller-sheet")
         }))
-        .toolbar {
-            ToolbarItem(placement: .navigation) {
-                Button { workspace.showProjects.toggle() } label: {
-                    Label(workspace.currentProject.name + " · " + workspace.currentProfile.name, systemImage: "folder")
-                }.help("Open shows and production profiles")
-            }
-            ToolbarItem(placement: .automatic) {
-                Button { showStudioHelp.toggle() } label: { Label("Studio Help", systemImage: "questionmark.circle") }
-                    .popover(isPresented: $showStudioHelp) { StudioHelpView() }
-            }
-        }
+
     }
 
     private var studioPanels: some View {
         HSplitView {
             if showScenesPanel {
                 SceneBrowserView()
+                    .studioGlassNavigation()
                     .studioPanelSurface()
                     .frame(minWidth: 180, idealWidth: 220, maxWidth: 320)
                     .focusable()
@@ -148,7 +130,7 @@ struct MainWindowView: View {
             }
             canvasPanel
                 .studioPanelSurface()
-                .frame(minWidth: 320)
+                .frame(minWidth: 480)
                 .layoutPriority(1)
                 .focusable()
                 .focused($focusedPanel, equals: .canvas)
@@ -157,6 +139,7 @@ struct MainWindowView: View {
                 .accessibilitySortPriority(4)
             if showChatPanel {
                 ChatSidebarView(coordinator: workspace.runtime.chat)
+                    .studioGlassNavigation()
                     .studioPanelSurface()
                     .frame(maxWidth: 420)
                     .focusable()
@@ -165,32 +148,25 @@ struct MainWindowView: View {
                     .accessibilityLabel("Chat panel")
                     .accessibilitySortPriority(3)
             }
-            if showInspectorPanel {
-                inspectorPanel
-                    .studioPanelSurface()
-                    .frame(minWidth: 240, idealWidth: 300, maxWidth: 420)
-                    .focusable()
-                    .focused($focusedPanel, equals: .inspector)
-                    .accessibilityElement(children: .contain)
-                    .accessibilityLabel("Inspector panel")
-                    .accessibilitySortPriority(2)
-            }
-            if session.isPresented {
-                settingsPane
-                    .studioPanelSurface()
-                    .frame(minWidth: 300, idealWidth: 360, maxWidth: 480)
-                    .focusable()
-                    .focused($focusedPanel, equals: .settings)
-                    .accessibilityElement(children: .contain)
-                    .accessibilityLabel("Settings panel")
-                    .accessibilitySortPriority(1)
-            }
         }
         .background(StudioShortcutWindowAttachment(shortcuts: shortcuts))
-        .sheet(isPresented: $shortcuts.palettePresented, onDismiss: paletteDidDismiss) {
+        .studioSheet(isPresented: $session.isPresented) {
+            settingsPane
+                .frame(width: 900, height: 600)
+                .accessibilityLabel("Settings")
+                .studioSheet(isPresented: $shortcuts.palettePresented, onDismiss: paletteDidDismiss) {
+                    StudioCommandPalette(shortcuts: shortcuts, actions: commandActions)
+                }
+                .studioSheet(isPresented: $shortcuts.editorPresented, onDismiss: restoreCommandFocus) {
+                    StudioShortcutEditor(shortcuts: shortcuts, actions: commandActions)
+                }
+        }
+        .studioSheet(isPresented: Binding(get: { !session.isPresented && shortcuts.palettePresented },
+                                    set: { shortcuts.palettePresented = $0 }), onDismiss: paletteDidDismiss) {
             StudioCommandPalette(shortcuts: shortcuts, actions: commandActions)
         }
-        .sheet(isPresented: $shortcuts.editorPresented, onDismiss: restoreCommandFocus) {
+        .studioSheet(isPresented: Binding(get: { !session.isPresented && shortcuts.editorPresented },
+                                    set: { shortcuts.editorPresented = $0 }), onDismiss: restoreCommandFocus) {
             StudioShortcutEditor(shortcuts: shortcuts, actions: commandActions)
         }
         .onChange(of: shortcuts.palettePresented) { _, presented in
@@ -222,6 +198,7 @@ struct MainWindowView: View {
         }
         .toolbar { panelToggles }
         .onAppear {
+            workspace.runtime.chat.restream.autoConnect()
             if !controller.ending.isBound {
                 controller.bindEnding(accounts: workspace.runtime.providerAccounts, dispatcher: dispatcher, previewProgram: previewProgram)
             }
@@ -232,14 +209,13 @@ struct MainWindowView: View {
             }
             localControl.interactionBlocked = { [weak workspace] in
                 guard let workspace else { return true }
-                return !UserDefaults.standard.bool(forKey: "onboarding.hasCompletedFirstRun") || workspace.permissionChoicePending || workspace.isSwitching || workspace.packageBusy
+                return !UserDefaults.standard.bool(forKey: "onboarding.hasCompletedFirstRun") || workspace.permissionChoicePending || workspace.isSwitching
             }
             workspace.permissionChoicePending = permissionPrompt != nil
             localControl.bind(to: dispatcher)
             shortcuts.seedScenes(sceneStore.scenes.map { "scene.\($0.id.rawValue.uuidString).select" })
             dispatcher.execute(.startPreview)
-            // Restore a settings pane left open last launch.
-            session.isPresented = showSettingsPanel
+            enforceDirectLiveEditing()
             permissions.refresh()
             // G01: attach the shared P03 asset library when the orchestrator
             // has injected it (idempotent; nil pre-wiring).
@@ -271,7 +247,7 @@ struct MainWindowView: View {
             permissions.refresh()
         }
         // W06 first-run setup guide: shown only until completed/skipped.
-        .sheet(isPresented: Binding(
+        .studioSheet(isPresented: Binding(
             get: { !firstRunCompleted },
             set: { if !$0 { firstRunCompleted = true } })) {
             OnboardingView(recorder: recorder) {
@@ -283,7 +259,7 @@ struct MainWindowView: View {
         // source lacks its OS permission explains the purpose and offers the
         // request (or the denied-state repair) instead of a silent black
         // source.
-        .sheet(item: $permissionPrompt) { kind in
+        .studioSheet(item: $permissionPrompt) { kind in
             JustInTimePermissionSheet(kind: kind) {
                 permissionPrompt = nil
             }
@@ -302,15 +278,15 @@ struct MainWindowView: View {
         .onChange(of: showChatPanel) { _, visible in
             if !visible && focusedPanel == .chat { focusedPanel = .canvas }
         }
-        .onChange(of: showInspectorPanel) { _, visible in
-            if !visible && focusedPanel == .inspector { focusedPanel = .canvas }
-        }
         .onChange(of: sceneStore.selected) { _, scene in
             promptForMissingSourcePermission(in: scene)
         }
+        .onChange(of: dispatcher.state.directLiveEditing) { _, _ in
+            enforceDirectLiveEditing()
+        }
         .onChange(of: session.isPresented) { _, presented in
-            // Persist the layout, and move keyboard focus in/out of the pane.
-            showSettingsPanel = presented
+            if presented { showLayerProperties = false }
+            // Restore the originating panel when the sheet closes.
             if presented {
                 panelBeforeSettings = focusedPanel
                 nativeFocus.remember("settings")
@@ -356,54 +332,22 @@ struct MainWindowView: View {
 
     @ToolbarContentBuilder
     private var panelToggles: some ToolbarContent {
-        ToolbarItemGroup(placement: .primaryAction) {
+        ToolbarItem(placement: .navigation) {
             Button {
-                shortcuts.palettePresented = true
-            } label: { Label("Commands", systemImage: "command") }
-            .help("Open the command palette (⇧⌘P)")
-            Button("Shortcuts", systemImage: "keyboard") { shortcuts.editorPresented = true }
-            Button("Compact Layout", systemImage: "rectangle.compress.vertical") {
-                showChatPanel = false; showInspectorPanel = false
-                session.isPresented = false; focusedPanel = .canvas
+                panelVisibility(.scenes).wrappedValue.toggle()
+            } label: {
+                Label(showScenesPanel ? "Hide Scenes" : "Show Scenes", systemImage: "sidebar.left")
             }
-            Menu("Focus", systemImage: "cursorarrow.rays") {
-                Button("Scenes") { showScenesPanel = true; focusedPanel = .scenes }
-                Button("Canvas") { focusedPanel = .canvas }
-                Button("Chat") { showChatPanel = true; focusedPanel = .chat }
-                Button("Inspector") { showInspectorPanel = true; focusedPanel = .inspector }
-            }
-            Toggle(isOn: panelVisibility(.scenes)) {
-                Label("Scenes", systemImage: "rectangle.on.rectangle")
-            }
-            .toggleStyle(.button)
-            .help("Show or hide the scenes panel")
+            .help(showScenesPanel ? "Hide the scenes panel" : "Show the scenes panel")
+        }
 
-            Toggle(isOn: $showDiagnostics) {
-                Label("Diagnostics", systemImage: "waveform.path.ecg")
+        ToolbarItem(placement: .primaryAction) {
+            Button {
+                panelVisibility(.chat).wrappedValue.toggle()
+            } label: {
+                Label(showChatPanel ? "Hide Comments" : "Show Comments", systemImage: "sidebar.right")
             }
-            .toggleStyle(.button)
-            .help("Show or hide the diagnostics strip")
-
-            Toggle(isOn: panelVisibility(.chat)) {
-                Label("Chat", systemImage: "bubble.left.and.bubble.right")
-            }
-            .toggleStyle(.button)
-            .help("Show or hide the chat panel")
-
-            Toggle(isOn: panelVisibility(.inspector)) {
-                Label("Inspector", systemImage: "sidebar.right")
-            }
-            .toggleStyle(.button)
-            .help("Show or hide the inspector panel")
-
-            Toggle(isOn: Binding(
-                get: { session.isPresented },
-                set: { dispatcher.execute($0 ? .openSettings(nil) : .closeSettings) }
-            )) {
-                Label("Settings", systemImage: "gear")
-            }
-            .toggleStyle(.button)
-            .help("Show or hide the settings panel (⌘,)")
+            .help(showChatPanel ? "Hide the comments panel" : "Show the comments panel")
         }
     }
 
@@ -412,7 +356,6 @@ struct MainWindowView: View {
             switch panel {
             case .scenes: showScenesPanel
             case .chat: showChatPanel
-            case .inspector: showInspectorPanel
             case .canvas: true
             case .settings: session.isPresented
             }
@@ -421,7 +364,6 @@ struct MainWindowView: View {
             switch panel {
             case .scenes: showScenesPanel = visible
             case .chat: showChatPanel = visible
-            case .inspector: showInspectorPanel = visible
             case .settings: session.isPresented = visible
             case .canvas: break
             }
@@ -432,22 +374,44 @@ struct MainWindowView: View {
         })
     }
 
-    // MARK: - Settings pane (W04)
-
-    private var settingsPane: some View {
-        SettingsView(session: session,
-                     chat: chat,
-                     onClose: { dispatcher.execute(.closeSettings) },
-                     onResetLayout: resetPanelLayout,
-                     localControl: localControl, adapters: workspace.runtime.adapters, controllers: workspace.runtime.controllers)
+    /// The studio has one screen, so edits must reach program as they are
+    /// made. An external controller that switches the staged mode back on is
+    /// overruled here (validation fixtures keep driving the model directly).
+    private func enforceDirectLiveEditing() {
+        #if !STREAM_NATIVE_VALIDATION
+        if !dispatcher.state.directLiveEditing { dispatcher.execute(.setDirectLiveEditing(true)) }
+        #endif
     }
 
-    /// Application section action: back to the all-panels-visible layout.
+    // MARK: - Settings page (W04)
+
+    private var settingsPaneSelection: Binding<StudioSettingsPane> {
+        Binding(get: { StudioSettingsPane(rawValue: settingsPaneID) ?? .general },
+                set: { settingsPaneID = $0.rawValue })
+    }
+
+    private var settingsPane: some View {
+        StudioSettingsPage(selection: settingsPaneSelection,
+                           session: session,
+                           shortcuts: shortcuts,
+                           chat: chat,
+                           showPreflight: $showPreflight,
+                           showStatusStrip: $showDiagnostics,
+                           onClose: { dispatcher.execute(.closeSettings) },
+                           onResetLayout: resetPanelLayout,
+                           addGuestLayout: { scene in
+                               if let error = dispatcher.execute(.insertScene(scene)).error {
+                                   shortcuts.message = error.description
+                               }
+                           })
+    }
+
+    /// General group action: back to the default studio layout.
     private func resetPanelLayout() {
         showScenesPanel = true
         showChatPanel = true
-        showInspectorPanel = true
         showDiagnostics = true
+        layerEditorHeight = Self.defaultLayerEditorHeight
     }
 
     /// W06 just-in-time gating: when the selected scene starts using a source
@@ -473,150 +437,168 @@ struct MainWindowView: View {
 
     // MARK: - Canvas panel
 
-    @State private var showSecondaryCanvasPanel = false
-
     private var canvasPanel: some View {
-        VStack(spacing: 0) {
-            // C01 (issue #76): the thumbnail camera switcher — live tiles for
-            // every camera source; clicking assigns a camera to the selected
-            // camera layer (or adds one).
-            CameraSwitcherView()
-            Divider()
-            monitorsRow
-                .padding(12)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .layoutPriority(1)
-            Divider()
-            // G11 (issue #117): pen/highlighter/pointer annotation toolbar —
-            // preview chrome only; program inclusion is an explicit toggle.
-            AnnotationToolbarView()
-            Divider()
-            transitionControls
-            DisclosureGroup("Secondary Canvas", isExpanded: $showSecondaryCanvasPanel) {
-                if showSecondaryCanvasPanel {
-                    ScrollView { SecondaryCanvasPanelView().padding(8) }.frame(maxHeight: 420)
+        GeometryReader { proxy in
+            VStack(spacing: 0) {
+                monitorsRow
+                    .padding(12)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .layoutPriority(1)
+                layerEditorResizeHandle(available: proxy.size.height)
+                layerEditor
+                    .frame(height: fittedLayerEditorHeight(available: proxy.size.height))
+                if showStatusStrip {
+                    Divider()
+                    statusStrip
                 }
-            }.padding(8)
-            if showDiagnostics {
                 Divider()
-                diagnosticsStrip
+                transportBar
+                    .background { StudioGlassBackdrop(shape: Rectangle()) }
             }
-            Divider()
-            transportBar
+            .frame(width: proxy.size.width, height: proxy.size.height)
         }
     }
+
+    // MARK: - Layer editor
+
+    /// The layer editor never takes more than half the column, so the
+    /// monitors and transport stay usable at the smallest window size.
+    private func fittedLayerEditorHeight(available: CGFloat) -> CGFloat {
+        let ceiling = max(Self.minimumLayerEditorHeight, available * 0.5)
+        return min(max(layerEditorHeight, Self.minimumLayerEditorHeight), ceiling)
+    }
+    private static let minimumLayerEditorHeight = 120.0
+
+    /// Drag to trade height between the monitors and the layer editor; the
+    /// named accessibility actions do the same in steps.
+    private func layerEditorResizeHandle(available: CGFloat) -> some View {
+        let ceiling = max(Self.minimumLayerEditorHeight, available * 0.5)
+        func resize(to height: Double) {
+            layerEditorHeight = min(max(height, Self.minimumLayerEditorHeight), ceiling)
+        }
+        return LayerEditorResizeGrip(onChanged: { upward in
+            let start = dragStartEditorHeight ?? fittedLayerEditorHeight(available: available)
+            dragStartEditorHeight = start
+            resize(to: start + upward)
+        }, onEnded: { dragStartEditorHeight = nil })
+            .frame(maxWidth: .infinity)
+            .frame(height: 7)
+            .overlay { Divider().allowsHitTesting(false) }
+            .accessibilityElement()
+            .accessibilityLabel("Layer editor height")
+            .accessibilityValue("\(Int(fittedLayerEditorHeight(available: available))) points")
+            .accessibilityAction(named: "Taller") { resize(to: fittedLayerEditorHeight(available: available) + 40) }
+            .accessibilityAction(named: "Shorter") { resize(to: fittedLayerEditorHeight(available: available) - 40) }
+    }
+
+    /// The layer editor under the screen: the S03 layer outline (z-order,
+    /// groups, visibility, locks, add/remove/rename/duplicate). The scene and
+    /// selected-layer properties open from its Properties button.
+    private var layerEditor: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("Layers")
+                    .studioTextStyle(.headline)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                let profile = dispatcher.state.activeProfile
+                Button {
+                    dispatcher.execute(.openSettings(.video))
+                } label: {
+                    Label(canvasLabel(for: profile), systemImage: "aspectratio")
+                }
+                .help("Change the final Program frame size and orientation")
+                Button {
+                    showLayerProperties.toggle()
+                } label: {
+                    Label("Properties", systemImage: "slider.horizontal.3")
+                }
+                .help("Edit the scene and the selected layer")
+                .studioPopover(isPresented: $showLayerProperties, arrowEdge: .top) {
+                    layerInspector
+                        .frame(width: 420, height: 520)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            Divider()
+            LayerPanelView()
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Layer editor")
+    }
+
+    private func canvasLabel(for profile: OutputProfile) -> String {
+        let width = profile.canvasWidth, height = profile.canvasHeight
+        let dimensions = "\(width) × \(height)"
+        if width * 9 == height * 16 { return "16:9 · \(dimensions)" }
+        if width * 16 == height * 9 { return "9:16 · \(dimensions)" }
+        if width == height { return "1:1 · \(dimensions)" }
+        return "Canvas · \(dimensions)"
+    }
+
+    // MARK: - Program monitor
 
     // MARK: - Preview / program monitors (W03)
 
-    /// Two always-labeled monitors. PREVIEW renders the staged composition
-    /// (selection + edits land here only); PROGRAM renders the outgoing
-    /// composition the publisher/recording emit. Selecting a scene stages it
-    /// without touching program; Take publishes staged → program.
-    ///
-    /// S04 (issue #72): the PREVIEW monitor carries the canvas-interaction
-    /// overlay — click/marquee selection, drag/resize/rotate handles, snap
-    /// guides, and keyboard nudging — drawn in SwiftUI over the image only,
-    /// so the chrome never reaches the composed output. PROGRAM stays
-    /// read-only (no overlay).
+    /// S04 (issue #72): the monitor carries the canvas-interaction overlay —
+    /// click/marquee selection, drag/resize/rotate handles, snap guides, and
+    /// keyboard nudging — drawn in SwiftUI over the image only, so the chrome
+    /// never reaches the composed output.
     private var monitorsRow: some View {
-        HStack(spacing: 12) {
-            PreviewView(
-                image: controller.previewImage,
-                label: "PREVIEW",
-                accent: dispatcher.state.hasPendingStagedEdits ? .yellow : Color.secondary.opacity(0.3),
-                isHighlighted: dispatcher.state.hasPendingStagedEdits,
-                placeholder: controller.isPreviewing ? "Waiting for sources…" : "Preview off"
-            ) { imageRect in
-                CanvasInteractionView(
-                    imageRect: imageRect,
-                    canvasSize: dispatcher.state.activeProfile.canvasSize)
+        liveMonitor
+            // G01 (issue #81): Finder drag/drop of an image file (PNG/JPEG/
+            // HEIF/TIFF/PDF) onto the monitor adds an image layer to the
+            // scene — the drop half of the add-asset acceptance (the file
+            // sheet is in ImageLayerSectionView). Only image/PDF UTIs
+            // activate the drop; the import pipeline validates the rest.
+            .onDrop(of: [.image, .pdf], isTargeted: nil) { providers in
+                handleImageFileDrop(providers)
             }
-            PreviewView(
-                image: controller.programImage,
-                label: "PROGRAM",
-                accent: dispatcher.state.stream.isLive ? .red : Color.secondary.opacity(0.3),
-                isHighlighted: dispatcher.state.stream.isLive,
-                placeholder: controller.isPreviewing ? "Waiting for sources…" : "Preview off")
-        }
-        // G01 (issue #81): Finder drag/drop of an image file (PNG/JPEG/HEIF/
-        // TIFF/PDF) onto the monitors adds an image layer to the staged
-        // scene — the drop half of the add-asset acceptance (the file sheet
-        // is in ImageLayerSectionView). Only image/PDF UTIs activate the
-        // drop; the import pipeline validates the rest.
-        .onDrop(of: [.image, .pdf], isTargeted: nil) { providers in
-            handleImageFileDrop(providers)
-        }
     }
 
-    /// The W03 transition controls: Take publishes the staged composition
-    /// atomically (⏎), Revert discards unpublished edits, the pending badge
-    /// marks staged work program doesn't have yet, and the Direct Live toggle
-    /// switches to the explicit edit-straight-to-program mode.
-    private var transitionControls: some View {
-        StudioControlRow(accessibilityLabel: "Scene transition controls") {
-            HStack(spacing: 12) {
-                Button {
-                    dispatcher.execute(.take)
-                } label: {
-                    Text("Take")
-                        .frame(minWidth: 64)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(dispatcher.state.hasPendingStagedEdits ? .accentColor : nil)
-                .disabled(!dispatcher.canExecute(.take))
-                .help("Publish the previewed scene to the program output (⏎)")
-
-                Button("Revert") {
-                    dispatcher.execute(.revert)
-                }
-                .disabled(!dispatcher.canExecute(.revert))
-                .help("Discard unpublished edits (preview goes back to the program scene)")
-
-                if dispatcher.state.hasPendingStagedEdits {
-                    Label("Unpublished changes", systemImage: "circle.fill")
-                        .foregroundStyle(.yellow)
-                        .studioTextStyle(.caption, weight: .semibold)
-                        .labelStyle(.titleAndIcon)
-                }
-
-                Spacer()
-
-                Toggle(isOn: directLiveBinding) {
-                    Text("Direct Live")
-                        .studioTextStyle(.callout)
-                }
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .help("When on, scene edits and selections apply straight to the program output")
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
-            .animation(reduceMotion ? nil : .default, value: dispatcher.state.hasPendingStagedEdits)
+    /// The one screen: the program output, edited in place. Annotation
+    /// strokes are preview chrome until "In Program" is on, so while a tool
+    /// is drawing off air the monitor shows that chrome and says so.
+    private var liveMonitor: some View {
+        let annotations = dispatcher.state.annotations
+        let annotatingOffAir = annotations.activeTool != nil && !annotations.stagedInProgram
+        let isLive = dispatcher.state.stream.isLive
+        return PreviewView(
+            image: annotatingOffAir ? controller.previewImage : controller.programImage,
+            label: annotatingOffAir ? "ANNOTATING · NOT ON AIR" : "PROGRAM",
+            accent: annotatingOffAir ? .yellow : (isLive ? .red : Color.secondary.opacity(0.3)),
+            isHighlighted: annotatingOffAir || isLive,
+            placeholder: controller.isPreviewing ? "Waiting for sources…" : "Preview off",
+            canvasSize: dispatcher.state.activeProfile.canvasSize
+        ) { imageRect in
+            CanvasInteractionView(
+                imageRect: imageRect,
+                canvasSize: dispatcher.state.activeProfile.canvasSize)
         }
     }
 
-    private var directLiveBinding: Binding<Bool> {
-        Binding(
-            get: { dispatcher.state.directLiveEditing },
-            set: { dispatcher.execute(.setDirectLiveEditing($0)) })
+    // MARK: - Status strip
+
+    /// True while the recorder or a rejected command has something to say.
+    private var hasStatusNotice: Bool {
+        dispatcher.lastRejection != nil || recorder.state.isActive
+            || recorder.lastRecordingURL != nil || recorder.lastPartialRecordingURL != nil
+            || recorder.warning != nil || recorder.lastError != nil
     }
 
-    // MARK: - Diagnostics strip
+    /// The strip appears for the live stats (a Diagnostics setting) and
+    /// always for recorder status and rejected commands.
+    private var showStatusStrip: Bool { showDiagnostics || hasStatusNotice }
 
     /// Live uplink health + recording status (W02 session states); this strip
     /// never opens a separate window. Rejected W05 commands surface here
     /// transiently (the dispatcher auto-clears the notice after a few
-    /// seconds) — visible but never modal.
-    private var diagnosticsStrip: some View {
-        VStack(spacing: 0) {
-            StudioDiagnosticsView()
-            compactDiagnosticsStrip
-        }
-    }
-
-    private var compactDiagnosticsStrip: some View {
+    /// seconds) — visible but never modal. Full diagnostics live in
+    /// Settings › Diagnostics.
+    private var statusStrip: some View {
         HStack(spacing: 16) {
-            StatsHUDView(stream: controller)
+            if showDiagnostics { StatsHUDView(stream: controller) }
 
             if let rejection = dispatcher.lastRejection {
                 Label("\(rejection.command): \(rejection.message)",
@@ -715,134 +697,46 @@ struct MainWindowView: View {
         return true
     }
 
-    // MARK: - Inspector panel
+    // MARK: - Scene and layer properties
 
-    private var inspectorPanel: some View {
-        VStack(spacing: 0) {
-            Picker("Inspector", selection: $inspectorTab) {
-                ForEach(InspectorTab.allCases, id: \.self) { tab in
-                    Text(tab.rawValue).tag(tab)
-                }
-            }
-            .pickerStyle(.menu)
-            .accessibilityLabel("Inspector section")
-            .padding(8)
-
-            switch inspectorTab {
-            case .layers:
-                // S03 (issue #71): the ordered layer panel — z-order, groups,
-                // visibility, locks, add/remove/rename/duplicate.
-                LayerPanelView()
-            case .sources:
-                sourcesInspector
-            case .mixer:
-                // A04 (issue #83): the embedded mixer — one strip per active
-                // audio channel plus program/monitor masters.
-                MixerPanelView()
-            case .media:
-                // A03 (issue #98): the embedded sound panel — soundboard
-                // pads, music playlists, and the staged scene's sounds.
-                SoundboardPanelView()
-                    .environmentObject(dispatcher.soundboardStore)
-                    .environmentObject(dispatcher.soundboard)
-            case .macros:
-                ShowMacroPanelView(macros: dispatcher.macros)
-            case .assets:
-                // P03 (issue #80): the asset library panel — inventory,
-                // availability badges, and missing-asset repair.
-                AssetLibraryPanelView()
-            case .guests:
-                TabView {
-                    NativeInterviewView(manager: workspace.runtime.interviews).tabItem { Text("Connection") }
-                    GuestPreparationView(sceneStore: sceneStore, profile: controller.activeProfile, addToPreview: { scene in
-                        if let error = dispatcher.execute(.insertScene(scene)).error {
-                            shortcuts.message = error.description
-                        }
-                    }, stagedScene: { previewProgram.stagedScene }).tabItem { Text("Layouts") }
-                }
-            case .destinations:
-                ScrollView {
-                    DisclosureGroup("Virtual Camera Output") {
-                        VirtualCameraOutputView(output: controller.virtualCameraOutput)
-                    }.padding(10)
-                    DisclosureGroup("External Display Output") {
-                        ExternalDisplayOutputView(output: controller.externalDisplayOutput)
-                    }.padding(10)
-                    DestinationManagerView(session: controller.destinations,
-                                           programProfile: controller.activeProfile)
-                    DisclosureGroup("Preflight and Local Rehearsal", isExpanded: $showPreflight) {
-                        StreamPreflightView()
-                    }.padding(10)
-                }
-            }
-        }
-    }
-
-    private func placeholder(_ title: String, systemImage: String, message: String) -> some View {
-        ContentUnavailableView {
-            Label(title, systemImage: systemImage)
-        } description: {
-            Text(message)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private var sourcesInspector: some View {
+    /// Edits apply to the program scene as they are made. Each section shows
+    /// itself for the selected layer it applies to.
+    private var layerInspector: some View {
         Form {
-            // C01 (issue #76): the camera-source registry — add (system
-            // default or any connected device), rename, retarget, remove,
-            // and per-source capture status.
-            CameraSourcesSectionView()
-            // C02 (issue #77): the screen-source registry — add (pinned
-            // display/window/application picker), rename, retarget, remove,
-            // and per-source capture status.
-            ScreenSourcesSectionView()
-            // C09 (issue #163): Syphon server sources — discovered servers,
-            // add/rename/relink/remove, and per-source receive status.
-            SyphonSourcesSectionView()
-            // A02 (issue #97): media file sources — add/rename/remove and
-            // per-source playback status alongside transport in the layer panel.
-            MediaSourcesSectionView()
-            // G06 (issue #113): PDF/slide-deck sources — import, page
-            // navigation (inspector + ⌥⌘ arrows), fit/fill, page state
-            // shared per source across both canvases.
-            PDFSourceSectionView()
-            // A06 (issue #118): app/system audio-only sources — add (running
-            // app or system mix), enable/disable, rename, retarget, remove,
-            // and per-source capture status. Demand is registration-based,
-            // independent of any screen scene.
-            AppAudioSourcesSectionView()
-            // W03: the inspector edits the STAGED scene (what PREVIEW shows);
-            // changes reach program only via Take.
             if let scene = previewProgram.stagedScene {
-                Picker("Layout", selection: layoutBinding(for: scene)) {
-                    ForEach(SceneLayout.allCases, id: \.self) { layout in
-                        Text(layout.displayName).tag(layout)
+                if sceneStore.selectedLayerIDs.count == 1,
+                   let camera = scene.layers.first(where: { sceneStore.selectedLayerIDs.contains($0.id) && $0.payload.isCamera }) {
+                    Section(camera.name) {
+                        CameraCornerRadiusControl(sceneID: scene.id, camera: camera,
+                                                  canvasSize: dispatcher.state.activeProfile.canvasSize)
                     }
                 }
-                if scene.layout == .screenPlusCam {
-                    Picker("Camera corner", selection: pipCornerBinding(for: scene)) {
-                        Text("Top Left").tag(PIPCorner.topLeft)
-                        Text("Top Right").tag(PIPCorner.topRight)
-                        Text("Bottom Left").tag(PIPCorner.bottomLeft)
-                        Text("Bottom Right").tag(PIPCorner.bottomRight)
+                Section("Scene") {
+                    Picker("Layout", selection: layoutBinding(for: scene)) {
+                        ForEach(SceneLayout.allCases, id: \.self) { layout in
+                            Text(layout.displayName).tag(layout)
+                        }
                     }
-                    Slider(value: pipScaleBinding(for: scene), in: 0.10...0.40) {
-                        Text("Camera size")
+                    if scene.layout == .screenPlusCam {
+                        Picker("Camera corner", selection: pipCornerBinding(for: scene)) {
+                            Text("Top Left").tag(PIPCorner.topLeft)
+                            Text("Top Right").tag(PIPCorner.topRight)
+                            Text("Bottom Left").tag(PIPCorner.bottomLeft)
+                            Text("Bottom Right").tag(PIPCorner.bottomRight)
+                        }
+                        Slider(value: pipScaleBinding(for: scene), in: 0.10...0.40) {
+                            Text("Camera size")
+                        }
                     }
-                }
-                LabeledContent("Screen", value: controller.screenCapture.isCapturing ? "Capturing" : "Off")
-                LabeledContent("Mic level") {
-                    ProgressView(value: Double(controller.audio.level))
                 }
             }
             // S08 (issue #99): the staged scene's media entry/exit policy
             // and opt-in audio snapshot — applied when it becomes program.
             SceneBehaviorSectionView()
-            // S09 (issue #100): the project default transition and the
-            // staged scene's override — rendered only on Take (program);
-            // direct-live uses the same transitions.
-            TransitionSettingsSectionView()
+            // S09 (issue #100): the staged scene's transition override —
+            // rendered only on Take (program). The project default is in
+            // Settings › Transitions.
+            TransitionSettingsSectionView(scope: .stagedScene)
             // G02 (issue #110): text/title editing for the selected text
             // layer — content, the full style surface, timed/fly-in
             // visibility, templates, and reusable title-style presets.
@@ -871,9 +765,6 @@ struct MainWindowView: View {
             // E05 (issue #109): capability-gated hardware camera controls
             // (focus/exposure/white-balance modes) and macOS reactions.
             CameraControlsSectionView()
-            // E06 (issue #165): VISCA-over-IP PTZ targets, presets, and
-            // opt-in recall-on-Take links.
-            PTZControlSectionView()
         }
         .formStyle(.grouped)
     }
@@ -914,7 +805,10 @@ struct MainWindowView: View {
     /// the published `StudioState` — this bar is the reference subscriber.
     private var transportBar: some View {
         StudioControlRow(accessibilityLabel: "Recording and streaming controls") {
-            HStack(spacing: 16) {
+            // Record, Preview and Go Live carry titles; the secondary
+            // recording controls are icons so the bar fits the narrowest
+            // canvas without scrolling.
+            HStack(spacing: 12) {
                 Button {
                     dispatcher.execute(recorder.canStop
                                        ? .stopRecording : .startRecording)
@@ -931,11 +825,15 @@ struct MainWindowView: View {
                 } label: {
                     Label(recorder.state == .paused ? "Resume" : "Pause", systemImage: recorder.state == .paused ? "play.fill" : "pause.fill")
                 }
+                .labelStyle(.iconOnly)
+                .help(recorder.state == .paused ? "Resume recording" : "Pause recording")
                 .disabled(recorder.state != .recording && recorder.state != .paused)
 
                 Button("New File", systemImage: "doc.badge.plus") {
                     dispatcher.execute(.startNewRecordingFile)
                 }
+                .labelStyle(.iconOnly)
+                .help("Continue recording in a new file")
                 .disabled(!dispatcher.canExecute(.startNewRecordingFile))
 
                 RecordingOptionsView(recorder: recorder)
@@ -957,15 +855,6 @@ struct MainWindowView: View {
                 Spacer()
 
                 streamStatusBadge
-                SessionRecoveryReviewButton(relink: {
-                    inspectorTab = .assets; showInspectorPanel = true
-                })
-
-                Button {
-                    inspectorTab = .destinations
-                    showInspectorPanel = true
-                    showPreflight = true
-                } label: { Label("Preflight", systemImage: "checklist") }
                 if controller.isRehearsing {
                     Label("LOCAL REHEARSAL", systemImage: "record.circle").foregroundStyle(.orange)
                 }
@@ -1047,9 +936,44 @@ struct MainWindowView: View {
         }
         .studioTextStyle(.headline)
         .frame(minWidth: 120)
-        .buttonStyle(.borderedProminent)
+        .modifier(StudioGlassButtonStyle(prominent: true))
         .controlSize(.large)
         .disabled(controller.isRehearsing)
+    }
+}
+
+// MARK: - Layer editor resize grip
+
+/// The draggable edge between the monitors and the layer editor. An AppKit
+/// view tracks the mouse itself, so the drag keeps following the pointer
+/// outside the 7-point strip and the resize cursor comes from cursor rects.
+private struct LayerEditorResizeGrip: NSViewRepresentable {
+    /// Points dragged upward from where the drag began.
+    var onChanged: (CGFloat) -> Void
+    var onEnded: () -> Void
+
+    func makeNSView(context: Context) -> GripView { GripView() }
+    func updateNSView(_ view: GripView, context: Context) {
+        view.onChanged = onChanged
+        view.onEnded = onEnded
+    }
+
+    final class GripView: NSView {
+        var onChanged: (CGFloat) -> Void = { _ in }
+        var onEnded: () -> Void = {}
+        private var startY: CGFloat?
+
+        override func resetCursorRects() { addCursorRect(bounds, cursor: .resizeUpDown) }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func mouseDown(with event: NSEvent) { startY = event.locationInWindow.y }
+        override func mouseDragged(with event: NSEvent) {
+            guard let startY else { return }
+            onChanged(event.locationInWindow.y - startY)
+        }
+        override func mouseUp(with event: NSEvent) {
+            startY = nil
+            onEnded()
+        }
     }
 }
 
@@ -1061,7 +985,7 @@ struct MainWindowView: View {
     let didDismiss: () -> Void
     var body: some View {
         Color.clear.frame(width: 0, height: 0)
-            .sheet(isPresented: Binding(
+            .studioSheet(isPresented: Binding(
                 get: { controller.managedStartHasEntries },
                 set: { if !$0 { controller.managedStart?.cancelAll() } }), onDismiss: {
                     controller.managedStart?.cancelAll(); didDismiss()
@@ -1074,13 +998,17 @@ struct MainWindowView: View {
     }
 }
 
-/// The transition pickers in the Sources inspector: the PROJECT default
-/// transition and the STAGED scene's override ("Inherit Default" = none).
+/// The transition pickers: the PROJECT default transition (Settings ›
+/// Transitions) and the STAGED scene's override in the layer editor
+/// ("Inherit Default" = none).
 /// Every edit routes through the dispatcher — the override is staged scene
 /// content (Takes/reverts/undoes like any edit), the default is
 /// project-level and applies immediately. Transitions render only on Take
 /// (program); the preview monitor always cuts to the staged scene.
-private struct TransitionSettingsSectionView: View {
+struct TransitionSettingsSectionView: View {
+    /// Which of the two transition configurations this section edits.
+    enum Scope { case projectDefault, stagedScene }
+    let scope: Scope
     @EnvironmentObject private var dispatcher: StudioCommandDispatcher
     @EnvironmentObject private var sceneStore: SceneStore
     @EnvironmentObject private var previewProgram: PreviewProgramModel
@@ -1088,10 +1016,15 @@ private struct TransitionSettingsSectionView: View {
     /// The scene-override picker's inherit sentinel (an optional
     /// `SceneTransitionStyle` tag: nil = inherit the project default).
     var body: some View {
-        Section("Default Transition") {
-            transitionEditor(defaultTransitionBinding, includeStyle: true)
-        }
-        if let scene = previewProgram.stagedScene {
+        if scope == .projectDefault {
+            Section {
+                transitionEditor(defaultTransitionBinding, includeStyle: true)
+            } header: {
+                Text("Default Transition")
+            } footer: {
+                Text("Used when switching scenes by every scene without its own transition. Override it per scene in the layer editor.")
+            }
+        } else if let scene = previewProgram.stagedScene {
             Section("Scene Transition") {
                 Picker("Type", selection: overrideStyleBinding(for: scene)) {
                     Text("Default (\(sceneStore.defaultTransition.style.displayName))")

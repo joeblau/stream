@@ -251,7 +251,16 @@ struct OverlayPanelView: View {
             .buttonStyle(.borderless)
             .help(overlay.isVisible ? "Hide in every scene" : "Show in every scene")
         }
+        .contentShape(Rectangle())
         .contextMenu { overlayContextMenu(overlay, hiddenHere: hiddenHere) }
+        .draggable("overlay:" + overlay.id.rawValue.uuidString)
+        .dropDestination(for: String.self) { items, _ in
+            guard let item = items.first, item.hasPrefix("overlay:"),
+                  let uuid = UUID(uuidString: String(item.dropFirst("overlay:".count))),
+                  let target = sceneStore.overlays.firstIndex(where: { $0.id == overlay.id }),
+                  LayerID(uuid) != overlay.id else { return false }
+            return dispatcher.execute(.moveOverlay(LayerID(uuid), toIndex: target)).error == nil
+        }
     }
 
     @ViewBuilder

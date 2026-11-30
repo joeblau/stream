@@ -4,21 +4,24 @@ import CoreGraphics
 import SwiftUI
 import StreamCore
 
-/// The embedded settings area (W04, issue #67). Lives in the studio shell as
-/// a collapsible pane (⌘,) and edits the shared `SettingsSession` DRAFT —
-/// nothing persists or reaches the pipeline until Apply, and Revert discards,
-/// so displayed values, saved values, and the values `StreamController` is
-/// actually using can never diverge silently.
+/// The draft-backed groups of the studio settings page (W04, issue #67).
+/// `StudioSettingsPage` owns the macOS-style shell (group list on the left,
+/// the selected group on the right); this view renders ONE group's form and
+/// edits the shared `SettingsSession` DRAFT — nothing persists or reaches the
+/// pipeline until Apply, and Revert discards, so displayed values, saved
+/// values, and the values `StreamController` is actually using can never
+/// diverge silently.
 ///
 /// Every group declares its live effect explicitly ("Applies immediately" /
 /// "Applies on next session"): mic volume reaches a live publisher in place,
-/// canvas/fps follow the W07 staged-profile rules, and connection/bitrate/
-/// codec/input edits are read at the next session start — staged while
-/// `session.isOutputActive`. Malformed values (bad URL scheme, out-of-range
-/// port, whitespace-only key) show inline errors and block Apply.
+/// canvas/fps follow the W07 staged-profile rules, and bitrate/codec/input
+/// edits are read at the next session start — staged while
+/// `session.isOutputActive`. Malformed values show inline errors and block
+/// Apply.
 struct SettingsView: View {
     @ObservedObject var session: SettingsSession
     @EnvironmentObject private var controller: StreamController
+    @EnvironmentObject private var workspace: StudioWorkspace
     @EnvironmentObject private var permissions: PermissionsManager
     /// Apply/Revert route through the W05 command layer like every studio action.
     @EnvironmentObject private var dispatcher: StudioCommandDispatcher
@@ -26,24 +29,39 @@ struct SettingsView: View {
     /// Shared Restream chat controller (owned by the shell) so credentials
     /// entered here light up the chat sidebar.
     let chat: RestreamChat
-    /// Closes the settings pane; unapplied edits stay in the draft.
-    var onClose: () -> Void
-    /// Application section: restores the default panel layout.
+    /// The one settings group this form shows.
+    let group: SettingsGroup
+    /// General group: restores the default panel layout.
     var onResetLayout: () -> Void
     let localControl: StudioLocalControlServer?
     let adapters: StudioAdapterManager?
     let controllers: StudioControllerManager?
 
+    /// The groups backed by this form. Each is one entry in the settings
+    /// page's group list.
+    enum SettingsGroup: Hashable {
+        case general, video, capturePrivacy, audio, chat, controllers
+
+        /// Groups whose edits wait in the draft for Apply; the others take
+        /// effect as they are changed.
+        var usesDraft: Bool {
+            switch self {
+            case .video, .capturePrivacy, .audio: true
+            case .general, .chat, .controllers: false
+            }
+        }
+    }
+
     init(session: SettingsSession,
          chat: RestreamChat,
-         onClose: @escaping () -> Void = {},
+         group: SettingsGroup,
          onResetLayout: @escaping () -> Void = {},
          localControl: StudioLocalControlServer? = nil,
          adapters: StudioAdapterManager? = nil,
          controllers: StudioControllerManager? = nil) {
         self.session = session
         self.chat = chat
-        self.onClose = onClose
+        self.group = group
         self.onResetLayout = onResetLayout
         self.localControl = localControl
         self.adapters = adapters
@@ -81,28 +99,24 @@ struct SettingsView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            header
-            Divider()
-            ScrollViewReader { proxy in
-                Form {
-                    connectionSection.id(SettingsSession.Section.connection)
-                    videoSection.id(SettingsSession.Section.video)
-                    capturePrivacySection.id(SettingsSession.Section.capturePrivacy)
-                    audioSection.id(SettingsSession.Section.audio)
-                    chatSection.id(SettingsSession.Section.chat)
-                    applicationSection.id(SettingsSession.Section.application)
-                }
-                .formStyle(.grouped)
-                .onChange(of: session.requestedSection) { _, section in
-                    // W06 deep-link (e.g. the first-run flow's destination
-                    // step): scroll to the requested section, then consume it.
-                    guard let section else { return }
-                    withAnimation { proxy.scrollTo(section, anchor: .top) }
-                    session.requestedSection = nil
+            Form {
+                switch group {
+                case .general: applicationSection
+                case .video: videoSection
+                case .capturePrivacy: capturePrivacySection
+                case .audio: audioSection
+                case .chat:
+                    chatSection
+                    ChatPresentationSettings(coordinator: workspace.runtime.chat)
+                case .controllers: controllersSection
                 }
             }
-            Divider()
-            actionBar
+            .formStyle(.grouped)
+            // Unapplied edits from any group stay visible until resolved.
+            if group.usesDraft || session.isDirty {
+                Divider()
+                actionBar
+            }
         }
         .onAppear {
             controller.audio.refreshDevices()
@@ -113,24 +127,6 @@ struct SettingsView: View {
             // The user may have flipped a permission in System Settings.
             permissions.refresh()
         }
-        .onExitCommand { onClose() }
-    }
-
-    private var header: some View {
-        HStack {
-            Text("Settings")
-                .studioTextStyle(.callout, weight: .semibold)
-            Spacer()
-            Button(action: onClose) {
-                Image(systemName: "xmark.circle.fill")
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(.studioSecondary)
-            .accessibilityLabel("Close settings")
-            .help("Close settings — edits are not applied until you choose Apply")
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
     }
 
     /// Persists + applies only when the draft is valid (W04: validate before
@@ -152,7 +148,7 @@ struct SettingsView: View {
                 .help("Discard every unapplied edit")
             Button("Apply") { dispatcher.execute(.applySettings) }
                 .disabled(!session.canApply)
-                .buttonStyle(.borderedProminent)
+                .modifier(StudioGlassButtonStyle(prominent: true))
                 .keyboardShortcut(.defaultAction)
                 .help(session.blockingErrors.isEmpty
                       ? "Validate, save and apply the edited settings"
@@ -195,14 +191,6 @@ struct SettingsView: View {
                             "arrow.triangle.2.circlepath")
         }
         return Label(text, systemImage: icon)
-    }
-
-    // MARK: - Connection
-
-    private var connectionSection: some View {
-        Section("Destinations") {
-            DestinationManagerView(session: controller.destinations, programProfile: session.draft.outputProfile)
-        }
     }
 
     // MARK: - Video
@@ -757,21 +745,35 @@ struct SettingsView: View {
             permissionRow(.camera)
             permissionRow(.microphone)
             permissionRow(.screenCapture)
-
+        } header: {
+            Text("Permissions")
+        } footer: {
+            Text("Capture permissions are macOS-level; the app re-reads them when it becomes active. A denied source shows its repair action here and when the source is next used.")
+        }
+        Section {
             StudioInterfacePreferences()
+            Button("Restore Default Panel Layout", action: onResetLayout)
+        } header: {
+            Text("Interface")
+        } footer: {
+            effectBadge(.immediate)
+        }
+    }
+
+    // MARK: - Controllers
+
+    /// Hardware controllers, the authenticated local control interface, and
+    /// optional adapters.
+    @ViewBuilder
+    private var controllersSection: some View {
+        Section {
             if let controllers { StudioControllerPanel(manager: controllers) }
             if let localControl {
                 StudioLocalControlSettings(server: localControl)
                 if let adapters { StudioAdapterPanel(manager: adapters, server: localControl) }
             }
-            Button("Restore Default Panel Layout", action: onResetLayout)
-        } header: {
-            Text("Application")
         } footer: {
-            VStack(alignment: .leading, spacing: 4) {
-                effectBadge(.immediate)
-                Text("Capture permissions are macOS-level; the app re-reads them when it becomes active. A denied source shows its repair action here and when the source is next used.")
-            }
+            effectBadge(.immediate)
         }
     }
 

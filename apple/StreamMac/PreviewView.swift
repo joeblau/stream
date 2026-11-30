@@ -21,33 +21,33 @@ struct PreviewView<Overlay: View>: View {
     /// Placeholder text while no frames are flowing.
     var placeholder = "Preview off"
     /// Preview-only chrome drawn over the image; gets the fitted image rect.
+    var canvasSize: CGSize
     var overlay: (CGRect) -> Overlay
 
     var body: some View {
         GeometryReader { geometry in
+            let scale = min(geometry.size.width / canvasSize.width, geometry.size.height / canvasSize.height)
+            let size = CGSize(width: canvasSize.width * scale, height: canvasSize.height * scale)
             ZStack {
                 Color.black
                 if let image {
-                    Image(decorative: image, scale: 1.0)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
+                    Image(decorative: image, scale: 1).resizable()
                 } else {
                     VStack(spacing: 8) {
-                        Image(systemName: "video.slash")
-                            .font(.system(size: 36))
-                            .foregroundStyle(.secondary)
+                        Image(systemName: "video.slash").font(.system(size: 36))
                         Text(placeholder)
-                            .foregroundStyle(.secondary)
                     }
+                    .foregroundStyle(.secondary)
                 }
-                overlay(fittedImageRect(in: geometry.size))
+                overlay(image == nil ? .zero : CGRect(origin: .zero, size: size))
             }
-            .frame(width: geometry.size.width, height: geometry.size.height)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .strokeBorder(accent, lineWidth: isHighlighted ? 2 : 1)
-            )
+            .frame(width: size.width, height: size.height)
+            .clipped()
+            .overlay {
+                Rectangle().strokeBorder(isHighlighted ? accent : Color.secondary.opacity(0.7),
+                                         lineWidth: isHighlighted ? 2 : 1)
+                    .allowsHitTesting(false)
+            }
             .overlay(alignment: .topLeading) {
                 Text(label)
                     .font(.caption.weight(.bold))
@@ -56,23 +56,11 @@ struct PreviewView<Overlay: View>: View {
                     .padding(.vertical, 3)
                     .background(.black.opacity(0.65), in: Capsule())
                     .foregroundStyle(isHighlighted ? accent : .primary)
-                    .padding(10)
+                    .padding(8)
+                    .allowsHitTesting(false)
             }
+            .position(x: geometry.size.width / 2, y: geometry.size.height / 2)
         }
-    }
-
-    /// The rect the aspect-fit image occupies inside the monitor — the
-    /// coordinate anchor for canvas overlays. Zero while no image is flowing.
-    private func fittedImageRect(in size: CGSize) -> CGRect {
-        guard let image, image.width > 0, image.height > 0,
-              size.width > 0, size.height > 0 else { return .zero }
-        let scale = min(size.width / CGFloat(image.width),
-                        size.height / CGFloat(image.height))
-        let width = CGFloat(image.width) * scale
-        let height = CGFloat(image.height) * scale
-        return CGRect(x: (size.width - width) / 2,
-                      y: (size.height - height) / 2,
-                      width: width, height: height)
     }
 }
 
@@ -83,9 +71,9 @@ extension PreviewView where Overlay == EmptyView {
          label: String,
          accent: Color = Color.secondary.opacity(0.3),
          isHighlighted: Bool = false,
-         placeholder: String = "Preview off") {
+         placeholder: String = "Preview off", canvasSize: CGSize) {
         self.init(image: image, label: label, accent: accent,
                   isHighlighted: isHighlighted, placeholder: placeholder,
-                  overlay: { _ in EmptyView() })
+                  canvasSize: canvasSize, overlay: { _ in EmptyView() })
     }
 }

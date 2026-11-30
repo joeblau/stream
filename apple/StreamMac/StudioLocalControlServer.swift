@@ -97,7 +97,7 @@ import Network
                             }),
                          recordingCountdown: dispatcher.controllerRecordingCountdown(), loops: dispatcher.controllerLoopSnapshot(),
                          effectsBypassed: dispatcher.controllerEffectsBypassedSnapshot(), pdfPages: dispatcher.controllerPDFPagesSnapshot(), transport: dispatcher.controllerTransportSnapshot(), visuals: dispatcher.controllerVisualSnapshot(), guestSlots: dispatcher.interactions.guestSlotsSnapshot(),
-                         audience: dispatcher.interactions.audienceSnapshot(), showProfiles: dispatcher.interactions.showProfilesSnapshot())
+                         audience: dispatcher.interactions.audienceSnapshot())
         }
         execute = { [weak self, weak dispatcher] id, value, delta, page, text, authority in
             guard let self, let dispatcher else { return .init(commandID: id, succeeded: false, error: .init(code: "unavailable", message: "The studio is unavailable.")) }

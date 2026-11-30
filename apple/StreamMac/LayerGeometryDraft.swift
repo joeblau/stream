@@ -66,7 +66,16 @@ struct LayerGeometryDraft: Equatable {
             }
             field.set(value, in: &result)
         }
-        if isCamera, result.size.width < 1 {
+        if let format = result.frameFormat {
+            if values[.height] != initial[.height] || (format.fixesDimensions && values[.width] != initial[.width]) {
+                return .failure(.invalid("The selected frame format controls this dimension."))
+            }
+            let size = result.pixelSize(in: canvas)
+            guard size.width >= 4, size.height >= 4 else {
+                return .failure(.invalid("Both frame dimensions must be at least four canvas pixels."))
+            }
+            result.size = GraphSize(width: size.width / canvas.width, height: size.height / canvas.height)
+        } else if isCamera, result.size.width < 1 {
             if values[.width] != initial[.width], !(0.10...0.40).contains(result.size.width) {
                 return .failure(.invalid("Camera PIP width must be 10–40%. Use at least 100% to edit an ordinary camera box; the existing renderer clamps smaller camera boxes to PIP width."))
             }

@@ -1,29 +1,6 @@
 import AppIntents
 import Foundation
 
-struct StudioAutomationProfileEntity: AppEntity {
-    static let typeDisplayRepresentation: TypeDisplayRepresentation = "Show Profile"
-    static let defaultQuery = StudioAutomationProfileQuery()
-    var id: String
-    var name: String
-    var displayRepresentation: DisplayRepresentation { .init(title: "\(name)") }
-}
-struct StudioAutomationProfileQuery: EntityStringQuery {
-    func entities(for identifiers: [String]) async throws -> [StudioAutomationProfileEntity] {
-        let choices = await suggestedEntities()
-        return choices.filter { identifiers.contains($0.id) }
-    }
-    func entities(matching string: String) async throws -> [StudioAutomationProfileEntity] {
-        let choices = await suggestedEntities()
-        return choices.filter { string.isEmpty || $0.name.localizedCaseInsensitiveContains(string) }
-    }
-    func suggestedEntities() async -> [StudioAutomationProfileEntity] {
-        await MainActor.run {
-            guard let profile = StudioAutomationEndpoint.shared.currentProfile else { return [] }
-            return [.init(id: profile.id, name: profile.name)]
-        }
-    }
-}
 struct StudioAutomationSceneEntity: AppEntity {
     static let typeDisplayRepresentation: TypeDisplayRepresentation = "Studio Scene"
     static let defaultQuery = StudioAutomationSceneQuery()
@@ -91,19 +68,17 @@ struct OpenStreamStudioIntent: AppIntent {
 }
 struct GetStreamStudioStateIntent: AppIntent {
     static let title: LocalizedStringResource = "Get Stream Studio State"
-    static let description = IntentDescription("Return a versioned JSON snapshot and permission context for the explicitly selected, open show profile. Contains no credentials.")
+    static let description = IntentDescription("Return a versioned JSON snapshot and permission context for the studio. Contains no credentials.")
     static let openAppWhenRun: Bool = true
-    @Parameter(title: "Show Profile") var profile: StudioAutomationProfileEntity
-    static var parameterSummary: some ParameterSummary { Summary("Get studio state for \(\.$profile)") }
     @MainActor func perform() async throws -> some IntentResult & ReturnsValue<String> {
         try await StudioAutomationEndpoint.shared.awaitRuntime()
         try await StudioAutomationEndpoint.shared.awaitFocusedStudio()
-        return .result(value: try automationJSON(StudioAutomationEndpoint.shared.snapshot(profileID: profile.id)))
+        return .result(value: try automationJSON(StudioAutomationEndpoint.shared.snapshot(profileID: try activeStudioID())))
     }
 }
 struct SelectStreamStudioSceneIntent: AppIntent {
     static let title: LocalizedStringResource = "Select Stream Studio Scene"
-    static let description = IntentDescription("Select a stable scene in its saved show profile. Obeys the studio's current preview/program mode and requires any capture permissions to be granted in the studio.")
+    static let description = IntentDescription("Select a stable scene in the studio. Obeys the studio's current preview/program mode and requires any capture permissions to be granted in the studio.")
     static let openAppWhenRun: Bool = true
     @Parameter(title: "Scene") var scene: StudioAutomationSceneEntity
     static var parameterSummary: some ParameterSummary { Summary("Select \(\.$scene) in the studio") }
@@ -127,14 +102,17 @@ struct ApplyStreamStudioStagedSceneIntent: AppIntent {
 }
 struct SetStreamStudioLocalOutputIntent: AppIntent {
     static let title: LocalizedStringResource = "Set Stream Studio Local Output"
-    static let description = IntentDescription("Explicitly start or stop local preview or recording in the saved, open show profile. Starting capture requires existing permission grants; this action does not start a public stream.")
+    static let description = IntentDescription("Explicitly start or stop local preview or recording in the studio. Starting capture requires existing permission grants; this action does not start a public stream.")
     static let openAppWhenRun: Bool = true
     @Parameter(title: "Action") var action: StudioAutomationLocalOutput
-    @Parameter(title: "Show Profile") var profile: StudioAutomationProfileEntity
-    static var parameterSummary: some ParameterSummary { Summary("\(\.$action) in \(\.$profile)") }
+    static var parameterSummary: some ParameterSummary { Summary("\(\.$action)") }
     @MainActor func perform() async throws -> some IntentResult & ReturnsValue<String> {
         let operation = StudioAutomationOperation(rawValue: action.rawValue)!
-        return .result(value: try await runAutomation(.init(profileID: profile.id, operation: operation)))
+        let endpoint = StudioAutomationEndpoint.shared
+        try await endpoint.awaitRuntime()
+        try await endpoint.awaitFocusedStudio()
+        let snapshot = try endpoint.execute(.init(profileID: try activeStudioID(), operation: operation))
+        return .result(value: try automationJSON(snapshot))
     }
 }
 struct SetStreamStudioLayerVisibilityIntent: AppIntent {
@@ -157,7 +135,7 @@ struct StreamStudioAppShortcuts: AppShortcutsProvider {
 }
 private func automationResource(_ id: String, expectsLayer: Bool) throws -> StudioAutomationResource {
     guard let resource = StudioAutomationResource(id: id), (resource.layerID != nil) == expectsLayer else {
-        throw StudioAutomationFailure(code: "invalidTarget", message: "Choose an explicit resource from the open show profile.")
+        throw StudioAutomationFailure(code: "invalidTarget", message: "Choose an explicit resource from the studio.")
     }
     return resource
 }
@@ -169,4 +147,11 @@ private func automationResource(_ id: String, expectsLayer: Bool) throws -> Stud
 private func automationJSON(_ snapshot: StudioAutomationSnapshot) throws -> String {
     let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
     return String(decoding: try encoder.encode(snapshot), as: UTF8.self)
+}
+
+@MainActor private func activeStudioID() throws -> String {
+    guard let id = StudioAutomationEndpoint.shared.currentProfile?.id else {
+        throw StudioAutomationFailure(code: "runtimeUnavailable", message: "Open Studio to run this action.")
+    }
+    return id
 }

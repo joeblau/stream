@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   macos:
-    name: StreamMac build and tests (${{ matrix.runner }})
+    name: Studio build and tests (${{ matrix.runner }})
     strategy:
       fail-fast: false
       matrix:
@@ -48,12 +48,12 @@ jobs:
         run: xcodegen generate
       - name: Resolve and verify native transport implementations
         run: |
-          xcodebuild -resolvePackageDependencies -project Stream.xcodeproj -scheme StreamMac \
+          xcodebuild -resolvePackageDependencies -project Stream.xcodeproj -scheme Studio \
             -derivedDataPath build/desktop -skipPackagePluginValidation
           python3 scripts/repair_desktop_transport_archives.py build/desktop --require-relay-policy
       - name: Build desktop studio
         run: |
-          xcodebuild build -project Stream.xcodeproj -scheme StreamMac \
+          xcodebuild build -project Stream.xcodeproj -scheme Studio \
             -destination 'platform=macOS' -derivedDataPath build/desktop \
             CODE_SIGNING_ALLOWED=NO -skipPackagePluginValidation
       - name: Test shared desktop logic
@@ -157,7 +157,7 @@ jobs:
       - name: Qualify abrupt recording process recovery
         run: ABRUPT_RECOVERY_BUILD_PATH="$PWD/build/desktop" zsh scripts/run_abrupt_session_recovery_harness.zsh
       - name: Validate sandbox declaration
-        run: python3 scripts/validate_desktop_distribution.py build/desktop/Build/Products/Debug/StreamMac.app
+        run: python3 scripts/validate_desktop_distribution.py build/desktop/Build/Products/Debug/Stream.app
       - name: Test diagnostic export and distribution audit boundaries
         run: |
           zsh scripts/run_studio_diagnostics_harness.zsh
@@ -209,7 +209,7 @@ jobs:
       - name: Generate Xcode project
         run: xcodegen generate
 
-      # The full Stream app requires the iOS 27 SDK. This job validates
+      # The full Field app requires the iOS 27 SDK. This job validates
       # StreamCore using the provisioned iPhone 17 simulator; install its
       # runtime on the self-hosted runner. Full app validation remains separate.
       - name: Test StreamCore

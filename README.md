@@ -16,9 +16,12 @@ xcodegen generate
 open Stream.xcodeproj
 ```
 
-From the repository root, `bun stream` still builds, installs, and launches the
-iOS app on a paired iPhone. See [Apple app documentation](apple/README.md) for
-requirements and configuration.
+Stream ships as two apps, both named **Stream** for users. From the repository
+root, `bun studio` builds the desktop app (Xcode scheme `Studio`), installs it at
+`/Applications/Stream.app`, and launches the installed copy,
+and `bun field` builds, installs, and launches the iPhone field camera (Xcode
+scheme `Field`) on a paired iPhone. See
+[Apple app documentation](apple/README.md) for requirements and configuration.
 
 ## Web app
 

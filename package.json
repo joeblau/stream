@@ -2,7 +2,9 @@
   "name": "blau-stream-monorepo",
   "private": true,
   "scripts": {
-    "stream": "zsh apple/scripts/stream.zsh",
+    "studio": "zsh apple/scripts/studio.zsh",
+    "Studio": "zsh apple/scripts/studio.zsh",
+    "field": "zsh apple/scripts/field.zsh",
     "web:dev": "npm --prefix workers/web run dev",
     "web:build": "npm --prefix workers/web run build:worker",
     "web:preview": "npm --prefix workers/web run preview",

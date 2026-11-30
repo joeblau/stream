@@ -112,7 +112,7 @@ struct ScreenSourcePrivacyView: View {
                 Spacer()
                 Button("Apply") { apply() }
                     .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.borderedProminent)
+                    .modifier(StudioGlassButtonStyle(prominent: true))
                     .disabled(draft == payload.privacy)
             }
             .padding()

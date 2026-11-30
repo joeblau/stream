@@ -48,7 +48,6 @@ actor SessionRecoveryDiskStore {
 @MainActor final class SessionRecoveryCoordinator: ObservableObject {
     @Published private(set) var pending: SessionRecoverySnapshot?
     @Published private(set) var error: String?
-    @Published var showReview = false
     let remoteReview = RecoveryEventReviewCoordinator()
     let sessionID = UUID()
     var restoreLocalContext: (@MainActor (SessionRecoverySnapshot) async -> Void)?
@@ -72,7 +71,6 @@ actor SessionRecoveryDiskStore {
         // checkpoint must not hide the preserved, unresolved prior session.
         pending = prior ?? latest.flatMap { $0.needsReview ? $0 : nil }
         preserveNeeded = prior == nil && pending != nil
-        showReview = pending != nil
         if unreadable { self.error = "Some recovery metadata could not be read. Its original bytes are preserved; review available recovery context, project backups and recordings manually." }
         remoteReview.load(pending, context: nil)
     }
@@ -123,7 +121,7 @@ actor SessionRecoveryDiskStore {
     func dismiss() async {
         await flush()
         do {
-            try await store.dismissPending(id: pending?.id ?? UUID()); pending = nil; showReview = false; preserveNeeded = false
+            try await store.dismissPending(id: pending?.id ?? UUID()); pending = nil; preserveNeeded = false
             remoteReview.load(nil, context: nil)
         }
         catch { self.error = "The recovery review could not be dismissed." }

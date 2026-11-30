@@ -148,7 +148,7 @@ struct WorkspaceAccessibilityProbe: View {
         guard let window = nodes.first(where: { $0.role == "AXWindow" }) else {
             try require(false, "Public AX snapshot has no owned window"); return
         }
-        for label in ["Take", "Record", "Preview", "Public Go Live"] {
+        for label in ["Record", "Preview", "Public Go Live"] {
             guard let node = nodes.first(where: { $0.role == "AXButton" && $0.label == label }) else {
                 try require(false, "Missing primary control \(label)"); continue
             }
@@ -203,26 +203,110 @@ struct WorkspaceAccessibilityProbe: View {
     static func run(workspace: StudioWorkspace, window: NSWindow) async throws {
         window.title = "Owned Studio Accessibility"
         setenv("STREAM_ACCESSIBILITY_WINDOW_TITLE", window.title, 1)
-        try await Task.sleep(for: .milliseconds(100))
+        try await Task.sleep(for: .milliseconds(200))
         print("ACCESSIBILITY PATH: \(CommandLine.arguments.contains("--accessibility-local") ? "direct actual public NSAccessibility selectors/actions on the owned mounted UI (not external IPC)" : "external public AX IPC")")
         let baseline = try await snapshot("baseline-1440x900")
         if CommandLine.arguments.contains("--accessibility-local"), !baseline.contains(where: { $0.label == "Scenes panel" }) {
             throw NSError(domain: "StudioAccessibility", code: 77, userInfo: [NSLocalizedDescriptionKey: "Mounted SwiftUI virtual semantic tree is not available through native public selectors in this session; native chrome alone is not semantic label/action qualification"])
         }
-        for label in ["Scenes panel", "Preview and program panel", "Chat panel", "Inspector panel"] {
+        for label in ["Scenes panel", "Preview and program panel", "Chat panel"] {
             try require(baseline.contains { $0.role == "AXGroup" && $0.label == label }, "Missing named \(label)")
         }
-        let panels = baseline.filter { $0.role == "AXGroup" && ["Scenes panel", "Preview and program panel", "Chat panel", "Inspector panel"].contains($0.label) }.map(\.label)
-        try require(panels == ["Scenes panel", "Preview and program panel", "Chat panel", "Inspector panel"], "Public AX panel traversal order changed: \(panels)")
-        let colors = baseline.filter { $0.role == "AXButton" && $0.label.hasPrefix("Annotation color: ") }
-        try require(Set(colors.map(\.label)) == Set(["Red", "Orange", "Yellow", "Green", "Blue", "White"].map { "Annotation color: " + $0 }),
-            "Annotation palette must expose six distinct native color names")
-        try require(colors.filter { $0.value == "Selected" }.map(\.label) == ["Annotation color: Red"], "Initial annotation color selection is not exposed")
-        _ = try await client(["press", "Annotation color: Blue"])
-        let selected = try await snapshot("annotation-blue")
-        try require(selected.first { $0.label == "Annotation color: Blue" }?.value == "Selected"
-            && workspace.runtime.dispatcher.annotations.colorHex == "#0A84FF", "Native color action did not select and announce blue")
-        print("PASS: actual native accessibility exposes all four named panels and six named colors with actual selected values/actions")
+        let panels = baseline.filter { $0.role == "AXGroup" && ["Scenes panel", "Preview and program panel", "Chat panel"].contains($0.label) }.map(\.label)
+        try require(panels == ["Scenes panel", "Preview and program panel", "Chat panel"], "Public AX panel traversal order changed: \(panels)")
+        // One screen: only the program monitor above the layer list — no
+        // Preview monitor, Take row, annotation row or always-open properties.
+        try require(baseline.contains { $0.role == "AXStaticText" && $0.value == "PROGRAM" }
+            && !baseline.contains { $0.role == "AXStaticText" && $0.value == "PREVIEW" }
+            && !baseline.contains { $0.role == "AXButton" && ["Take", "Revert"].contains($0.label) }
+            && !baseline.contains { $0.label.hasPrefix("Annotation color: ") }
+            && baseline.contains { $0.label == "Layer outline" }
+            && baseline.contains { $0.role == "AXButton" && $0.label == "Public Go Live" },
+            "The canvas is not the one program screen above the layer list")
+        _ = try await client(["press", "Properties"])
+        try await Task.sleep(for: .milliseconds(400))
+        try require(window.childWindows?.isEmpty == false, "Properties did not open the scene and layer properties popover")
+        for child in window.childWindows ?? [] { child.close() }
+        try await Task.sleep(for: .milliseconds(300))
+        print("PASS: actual native accessibility exposes all three named panels; the canvas is one PROGRAM screen above the layer list, and Properties opens its popover")
+
+        // The settings page: the toolbar toggle covers the three columns in
+        // this same window, the group list drives the detail, and Done
+        // returns to the studio.
+        _ = try await client(["press", "Settings"])
+        try await Task.sleep(for: .milliseconds(250))
+        let settingsPage = try await snapshot("settings-page-open")
+        try require(workspace.runtime.settings.isPresented
+            && settingsPage.contains { $0.role == "AXGroup" && $0.label == "Settings panel" }
+            && settingsPage.contains { $0.label == "Settings groups" },
+            "Toolbar Settings toggle did not present the settings page and its group list")
+        try require(!settingsPage.contains { ["Scenes panel", "Preview and program panel", "Chat panel"].contains($0.label) },
+            "Covered studio columns stayed in the accessibility tree behind the settings page")
+        for group in StudioSettingsPane.allCases {
+            try require(settingsPage.contains { $0.role == "AXButton" && $0.label == group.title + " settings" }, "Settings group list is missing \(group.title)")
+        }
+        _ = try await client(["press", "Transitions settings"])
+        try await Task.sleep(for: .milliseconds(300))
+        try require(WorkspaceFixtureDefaults.value.string(forKey: "studio.settingsPane") == "transitions",
+            "Pressing the Transitions row did not select that settings group")
+        let transitionsGroup = try await snapshot("settings-page-transitions")
+        // Keep an image of the mounted page beside the AX snapshots.
+        if let path = ProcessInfo.processInfo.environment["STREAM_ACCESSIBILITY_ARTIFACTS"],
+           let view = window.contentView?.superview ?? window.contentView,
+           let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            try bitmap.representation(using: .png, properties: [:])?
+                .write(to: URL(fileURLWithPath: path).appendingPathComponent("settings-page-transitions.png"))
+        }
+        try require(transitionsGroup.contains { $0.value == "Default Transition" || $0.label == "Default Transition" },
+            "Pressing the Transitions group did not show its settings beside the list")
+        WorkspaceFixtureDefaults.value.set("general", forKey: "studio.settingsPane")
+        _ = try await client(["press", "Close settings"])
+        try await Task.sleep(for: .milliseconds(250))
+        let settingsClosed = try await snapshot("settings-page-closed")
+        try require(!workspace.runtime.settings.isPresented
+            && !settingsClosed.contains { $0.label == "Settings panel" }
+            && settingsClosed.contains { $0.label == "Scenes panel" } && settingsClosed.contains { $0.label == "Chat panel" },
+            "Done did not return from the settings page to the three studio columns")
+        print("PASS: actual toolbar Settings toggle covers the columns with the group list; all 18 groups are listed and a pressed group shows its settings beside it; Done restores scenes, canvas and comments")
+
+        // Drag the layer editor's top edge with process-local mouse events.
+        guard let axWindow = settingsClosed.first(where: { $0.role == "AXWindow" }),
+              let editor = settingsClosed.first(where: { $0.label == "Layer editor" }) else {
+            try require(false, "Layer editor is not exposed under the monitors"); return
+        }
+        func mouse(_ type: NSEvent.EventType, _ point: CGPoint) {
+            window.sendEvent(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                eventNumber: 0, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1)!)
+        }
+        guard let grip = settingsClosed.first(where: { $0.label == "Layer editor height" }) else {
+            try require(false, "Layer editor resize handle is not exposed"); return
+        }
+        let handle = CGPoint(x: grip.x - axWindow.x + grip.width / 2,
+                             y: axWindow.height - (grip.y - axWindow.y) - grip.height / 2)
+        _ = try await client(["action", "Layer editor height", "Taller"])
+        try await Task.sleep(for: .milliseconds(200))
+        let stepped = try await snapshot("layer-editor-stepped")
+        let steppedHeight = stepped.first { $0.label == "Layer editor" }?.height ?? 0
+        try require(abs(steppedHeight - (editor.height + 40)) < 4,
+            "Named Taller action changed the layer editor height \(editor.height)→\(steppedHeight)")
+        _ = try await client(["action", "Layer editor height", "Shorter"])
+        try await Task.sleep(for: .milliseconds(200))
+        mouse(.leftMouseDown, handle)
+        for step in 1...6 {
+            try await Task.sleep(for: .milliseconds(30))
+            mouse(.leftMouseDragged, CGPoint(x: handle.x, y: handle.y + CGFloat(step) * 10))
+        }
+        mouse(.leftMouseUp, CGPoint(x: handle.x, y: handle.y + 60))
+        try await Task.sleep(for: .milliseconds(250))
+        let resized = try await snapshot("layer-editor-resized")
+        let resizedHeight = resized.first { $0.label == "Layer editor" }?.height ?? 0
+        try require(abs(resizedHeight - (editor.height + 60)) < 4,
+            "Dragging the layer editor edge up 60 points changed its height \(editor.height)→\(resizedHeight)")
+        WorkspaceFixtureDefaults.value.removeObject(forKey: "studio.layerEditorHeight")
+        try await Task.sleep(for: .milliseconds(150))
+        print("PASS: actual drag on the layer editor edge resizes it \(editor.height)→\(resizedHeight) points; its named Taller/Shorter actions step it (\(steppedHeight))")
 
         // Exercise the actual outline's named custom actions, including its
         // staging model and shared layer selection, rather than a mock catalog.
@@ -257,20 +341,20 @@ struct WorkspaceAccessibilityProbe: View {
         try requireLiveResponder(window, "Tab traversal")
         _ = try await client(["focus", "Search messages and authors"])
         let compactOwner = (window.firstResponder as? NSTextView)?.delegate as? NSView
-        try require(compactOwner?.window === window, "Chat search did not acquire its native control before Compact Layout")
-        _ = try await client(["press", "Compact Layout"])
+        try require(compactOwner?.window === window, "Chat search did not acquire its native control before hiding Comments")
+        _ = try await client(["press", "Comments"])
         try await Task.sleep(for: .milliseconds(100))
         try require(((window.firstResponder as? NSTextView)?.delegate as? NSView) !== compactOwner,
-            "Compact Layout retained the removed chat search as native focus")
-        try requireLiveResponder(window, "Compact Layout fallback")
-        print("PASS: actual layer outline Hide/Show/Select custom actions edit staged model/shared selection; actual Tab traverses scene search and Compact Layout moves focus off removed chat search")
+            "Hiding Comments retained the removed chat search as native focus")
+        try requireLiveResponder(window, "Hidden Comments fallback")
+        print("PASS: actual layer outline Hide/Show/Select custom actions edit staged model/shared selection; actual Tab traverses scene search and hiding Comments moves focus off removed chat search")
         window.setContentSize(NSSize(width: 1024, height: 640))
         try await Task.sleep(for: .milliseconds(200))
         let compact = try await snapshot("compact-1024x640")
-        try require(!compact.contains { ["Chat panel", "Inspector panel", "Settings panel"].contains($0.label) }, "Compact Layout retained a hidden panel")
-        try require(compact.contains { $0.label == "Scenes panel" } && compact.contains { $0.label == "Preview and program panel" }, "Compact Layout lost scenes or canvas")
+        try require(!compact.contains { ["Chat panel", "Settings panel"].contains($0.label) }, "Hiding Comments retained a hidden panel")
+        try require(compact.contains { $0.label == "Scenes panel" } && compact.contains { $0.label == "Preview and program panel" }, "Hiding Comments lost scenes or canvas")
         try primaryControlsFit(compact)
-        print("PASS: actual Compact Layout action at 1024×640 keeps Take, Record, Preview and Public Go Live inside the native window")
+        print("PASS: actual Comments toggle at 1024×640 keeps Record, Preview and Public Go Live inside the native window")
 
         WorkspaceFixtureDefaults.value.set(20.0, forKey: "studio.interface.textSize")
         WorkspaceFixtureDefaults.value.set(true, forKey: "studio.interface.increaseContrast")
@@ -558,37 +642,21 @@ extension StudioAccessibilityHarness {
         _ = try await snapshot("chat-focus-after-incoming-messages")
         _ = try await client(["focus", "Search scenes"])
         let survivingOwner = (mainWindow.firstResponder as? NSTextView)?.delegate as? NSView
-        _ = try await client(["press", "Inspector"])
+        _ = try await client(["press", "Comments"])
         try await Task.sleep(for: .milliseconds(150))
         try require(((mainWindow.firstResponder as? NSTextView)?.delegate as? NSView) === survivingOwner && survivingOwner?.window === mainWindow,
             "An unrelated panel toggle replaced the surviving scene-search focus")
+        _ = try await client(["press", "Comments"])
+        try await Task.sleep(for: .milliseconds(150))
         _ = try await client(["focus", "Search messages and authors"])
         let removedOwner = (mainWindow.firstResponder as? NSTextView)?.delegate as? NSView
-        _ = try await client(["press", "Chat"])
+        _ = try await client(["press", "Comments"])
         try await Task.sleep(for: .milliseconds(150))
         try require(((mainWindow.firstResponder as? NSTextView)?.delegate as? NSView) !== removedOwner,
             "Closing Chat retained focus on a removed search control")
         try requireLiveResponder(mainWindow, "Closed Chat fallback")
         _ = try await client(["focus", "Search scenes"])
-        let pickerOwner = (mainWindow.firstResponder as? NSTextView)?.delegate as? NSView
-        var cancelled = false
-        let timer = Timer(timeInterval: 0.2, repeats: true) { timer in
-            let didCancel = MainActor.assumeIsolated {
-                if let panel = NSApp.modalWindow as? NSOpenPanel {
-                    cancelled = true; panel.cancel(nil); return true
-                }
-                return false
-            }
-            if didCancel { timer.invalidate() }
-        }
-        RunLoop.main.add(timer, forMode: .modalPanel)
-        workspace.choosePackage()
-        timer.invalidate()
-        try await Task.sleep(for: .milliseconds(150))
-        try require(cancelled && workspace.importPreview == nil, "Actual native package chooser was not cancelled independently")
-        try require(((mainWindow.firstResponder as? NSTextView)?.delegate as? NSView) === pickerOwner,
-            "Native package chooser cancellation lost the original field editor owner")
-        print("PASS: actual public AX mixer fader increment/mute actions, real PCM meter polling focus, incoming chat updates focus, native package chooser cancel/restore; no capture permissions or provider writes")
+        print("PASS: actual public AX mixer fader increment/mute actions, real PCM meter polling focus, incoming chat updates focus; no capture permissions or provider writes")
     }
 }
 
@@ -676,18 +744,16 @@ extension StudioAccessibilityHarness {
         }
         _ = try focusField("Search messages and authors", in: window)
         let chatOwner = (window.firstResponder as? NSTextView)?.delegate as? NSView
-        if let compact = toolbarButton("Compact Layout") {
+        if let compact = toolbarButton("Comments") {
             compact.performClick(nil)
             try await Task.sleep(for: .milliseconds(180))
-            try require(!WorkspaceFixtureDefaults.value.bool(forKey: "studio.showChatPanel")
-                && !WorkspaceFixtureDefaults.value.bool(forKey: "studio.showInspectorPanel"), "Actual native Compact Layout button failed to hide panels")
-            try require(((window.firstResponder as? NSTextView)?.delegate as? NSView) !== chatOwner, "Compact layout retained removed chat focus")
-            try requireLiveResponder(window, "Actual Compact Layout")
-            print("PASS: actual native Compact Layout action hides panels and restores live native focus")
+            try require(!WorkspaceFixtureDefaults.value.bool(forKey: "studio.showChatPanel"), "Actual native Comments toggle failed to hide the panel")
+            try require(((window.firstResponder as? NSTextView)?.delegate as? NSView) !== chatOwner, "Hidden Comments retained removed chat focus")
+            try requireLiveResponder(window, "Actual Comments toggle")
+            print("PASS: actual native Comments toggle hides the panel and restores live native focus")
         } else {
-            print("UNQUALIFIED: Compact Layout is a SwiftUI virtual button without a native NSButton descendant on this host. Rendering checks below set isolated fixture layout preferences; they do not qualify its action/focus fallback.")
+            print("UNQUALIFIED: the Comments toggle is a SwiftUI virtual button without a native NSButton descendant on this host. Rendering checks below set isolated fixture layout preferences; they do not qualify its action/focus fallback.")
             WorkspaceFixtureDefaults.value.set(false, forKey: "studio.showChatPanel")
-            WorkspaceFixtureDefaults.value.set(false, forKey: "studio.showInspectorPanel")
         }
         window.setContentSize(CGSize(width: 1024, height: 640))
         WorkspaceFixtureDefaults.value.set(20.0, forKey: "studio.interface.textSize")

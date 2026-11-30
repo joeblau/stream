@@ -16,7 +16,7 @@ spec['packages'].each_value{|p| p['path']=File.join(root,p['path']) if p['path']
 if ENV['STREAM_VENDOR_ROOT']
   spec['packages'].each_value{|p| p['path']=File.join(ENV['STREAM_VENDOR_ROOT'],File.basename(p['path'])) if p['path']}
 end
-spec['targets'].select!{|name,_| ['StreamCore','StreamMac'].include?(name)}
+spec['targets'].select!{|name,_| ['StreamCore','Studio'].include?(name)}
 spec['targets'].each_value do |target|
   target['dependencies']&.reject!{|d| d['target'] && !spec['targets'].key?(d['target'])}
   target['sources'].map!{|s| s.is_a?(String) ? File.join(root,s) : s.merge('path'=>File.join(root,s['path']))}
@@ -44,7 +44,7 @@ abort 'Preview preference boundary changed' unless preview.include?('UserDefault
 preview.gsub!('UserDefaults.standard','ShortcutFixtureDefaults.value')
 fixture_write(File.join(folder,'fixtures/PreviewProgramModel.swift'),preview)
 spec['targets']['StreamCore']['sources']=[{'path'=>File.join(root,'StreamCore'),'excludes'=>['KeychainStore.swift']},File.join(folder,'fixtures/KeychainStore.swift')]
-target=spec['targets'].delete('StreamMac')
+target=spec['targets'].delete('Studio').tap{|t|t['settings']['base'].delete('PRODUCT_NAME');t['settings']['base'].delete('PRODUCT_MODULE_NAME')}
 target['type']='tool'
 target['settings'] ||= {}
 target['settings']['base'] ||= {}

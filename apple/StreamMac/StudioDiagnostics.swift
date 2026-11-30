@@ -318,7 +318,7 @@ private struct StudioDiagnosticsContent: View {
             }
             Spacer()
             Button("Health Details") { showDetail.toggle() }
-                .popover(isPresented: $showDetail) { details }
+                .studioPopover(isPresented: $showDetail) { details }
             Button("Export Diagnostics…") { export() }
                 .help("Save bounded performance and session metadata with anonymous source/output IDs; credentials, media and source titles are excluded.")
             if let exportError { Text(exportError).foregroundStyle(.orange) }

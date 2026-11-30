@@ -35,7 +35,7 @@ private struct StudioControlPairingSettings: View {
             }
             if let error = store.lastError { Text(error).font(.caption).foregroundStyle(.orange) }
         }
-        .sheet(item: $store.pairing) { pairing in
+        .studioSheet(item: $store.pairing) { pairing in
             VStack(alignment: .leading, spacing: 12) {
                 Text("Pair \(pairing.client.name)").font(.title2)
                 Text("Copy these credentials into this trusted local controller. The token is shown only during this pairing.")

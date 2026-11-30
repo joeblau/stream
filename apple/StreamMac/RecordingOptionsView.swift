@@ -13,7 +13,7 @@ struct RecordingOptionsView: View {
         Button("Recording Options", systemImage: "slider.horizontal.3") { presented.toggle() }
             .labelStyle(.iconOnly)
             .help("Recording options and folder")
-            .popover(isPresented: $presented, arrowEdge: .bottom) {
+            .studioPopover(isPresented: $presented, arrowEdge: .bottom) {
                 ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     Text("Recording").font(.headline)

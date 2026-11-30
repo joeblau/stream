@@ -143,12 +143,50 @@ enum LayerGeometryHarness {
         currentProfileEdit.draft.values[.height] = "2"
         try require(currentProfileEdit.apply() && current().transform.size.height == 0.02,
                     "Recovered profile draft did not use the current 360-pixel canvas")
+        let display = LayerNode.fullscreenScreen()
+        var displayScene = preview.stagedScene!
+        displayScene.layers.append(display)
+        dispatcher.execute(.updateScene(displayScene))
+        store.selectedLayerIDs = [display.id]
+        let canvas = dispatcher.state.activeProfile.canvasSize
+        for format in [LayerFrameFormat.fullHD, .mobile1080] {
+            let currentDisplay = preview.stagedScene!.layers.first { $0.id == display.id }!
+            let transform = currentDisplay.transform.applyingFrameFormat(format, in: canvas)
+            dispatcher.execute(.setLayerTransform(display.id, transform, in: scene.id), coalescing: false)
+            let updatedDisplay = preview.stagedScene!.layers.first { $0.id == display.id }!
+            try require(updatedDisplay.transform.pixelSize(in: canvas) == format.dimensions(in: canvas) &&
+                        updatedDisplay.payload == display.payload && store.selectedLayerIDs == [display.id],
+                        "Changing a selected screen’s resolution lost its dimensions, source or selection")
+        }
+        dispatcher.execute(.undo)
+        try require(preview.stagedScene?.layers.first { $0.id == display.id }?.transform.frameFormat == .fullHD,
+                    "Undo did not restore the screen layer’s previous resolution")
+        // Application layers own an inline capture target. Changing Properties
+        // must change the capture key and survive a scene save and undo.
+        var application = ScreenSourcePayload(target: .application, targetIdentifier: "fixture.application")
+        application.opensApplication = true
+        var appScene = preview.stagedScene!
+        let appLayer = LayerNode(name: "Fixture application", payload: .screen(application), transform: .fullscreen)
+        appScene.layers.append(appLayer)
+        dispatcher.execute(.updateScene(appScene))
+        store.selectedLayerIDs = [appLayer.id]
+        let appEditor = LayerGeometryEditor(workspace: workspace, runtime: runtime, sceneID: scene.id, layer: appLayer)
+        appEditor.setFrameFormat(.mobile1080)
+        let saved = try JSONDecoder().decode(Scene.self, from: JSONEncoder().encode(preview.stagedScene!))
+        let restored = saved.layers.first { $0.id == appLayer.id }!
+        application.applicationFrameFormat = .mobile1080
+        try require(restored.transform.frameFormat == .mobile1080 &&
+                    CaptureSourceKey.demanded(layers: [restored], sources: []) == [.screen(application)],
+                    "Application capture lost its launch target or diverged from the layer resolution")
+        dispatcher.execute(.undo)
+        try require(preview.stagedScene?.layers.first(where: { $0.id == appLayer.id }) == appLayer,
+                    "Undo did not restore application capture geometry")
+        store.selectedLayerIDs = [layer.id]
         let staleRuntimePresentation = LayerGeometryPresentation(workspace: workspace, runtime: runtime,
                                                                  sceneID: scene.id, layer: current())
         let staleRuntime = staleRuntimePresentation.editor; staleRuntime.draft.values[.rotation] = "60"
         let oldScene = preview.stagedScene
-        workspace.create(named: "Geometry ownership replacement")
-        await workspace.applyPending()
+        await workspace.restore(.init(url: DesktopStorage.projectDirectory, document: store.document))
         let replacementScene = workspace.runtime.previewProgram.stagedScene
         try require(workspace.runtime !== runtime && staleRuntime.isRetired && !staleRuntime.apply()
                     && !staleRuntimePresentation.startNewDraft(replacing: staleRuntime)
@@ -225,12 +263,13 @@ enum LayerGeometryHarness {
         }
         let buffer = CMSampleBufferGetImageBuffer(try ProgramRecordingFixtures.video(at: 0.5))!
         let pixels = GeometryPixels(buffer)
-        let frames = SourceFrameLookup(camera: { _ in .init(buffer: pixels.buffer, position: .back) }, screen: { _ in nil })
+        let frames = SourceFrameLookup(camera: { _ in .init(buffer: pixels.buffer, position: .back) }, screen: { _ in pixels.buffer })
         let renderer = SceneRenderer()
-        func bounds(_ transform: LayerTransform) throws -> CGSize {
-            let layer = LayerNode(name: "Owned synthetic camera", payload: .camera(.init()), transform: transform)
+        func bounds(_ transform: LayerTransform, payload: LayerPayload = .camera(.init()), outputSize: CGSize = CGSize(width: 320, height: 180), radius: Double? = nil) throws -> CGSize {
+            var layer = LayerNode(name: "Synthetic source", payload: payload, transform: transform)
+            if let radius { layer.effects = [.cornerRadius(radius)] }
             let scene = Scene(name: "Owned synthetic camera geometry", layers: [layer])
-            guard let frame = renderer.render(scene: scene, overlayContext: .empty, canvasSize: canvas, frames: frames,
+            guard let frame = renderer.render(scene: scene, overlayContext: .empty, canvasSize: outputSize, frames: frames,
                 sourcePayloads: [:], scenes: [scene.id: scene], presentationTime: .zero,
                 frameDuration: CMTime(value: 1, timescale: 30), sequence: 1), let output = frame.pixelBuffer else {
                 throw NSError(domain: "GeometryRender", code: 1)
@@ -238,10 +277,18 @@ enum LayerGeometryHarness {
             CVPixelBufferLockBaseAddress(output, .readOnly); defer { CVPixelBufferUnlockBaseAddress(output, .readOnly) }
             let bytes = CVPixelBufferGetBaseAddress(output)!.assumingMemoryBound(to: UInt8.self)
             let stride = CVPixelBufferGetBytesPerRow(output)
-            var minX = 320, maxX = -1, minY = 180, maxY = -1
-            for y in 0..<180 { for x in 0..<320 where bytes[y * stride + x * 4 + 2] > 128 {
+            var minX = Int(outputSize.width), maxX = -1, minY = Int(outputSize.height), maxY = -1
+            for y in 0..<Int(outputSize.height) { for x in 0..<Int(outputSize.width) where bytes[y * stride + x * 4 + 2] > 128 {
                 minX = min(minX, x); maxX = max(maxX, x); minY = min(minY, y); maxY = max(maxY, y)
             } }
+            if let radius {
+                for x in [minX, maxX] { for y in [minY, maxY] {
+                    try require(x >= 0 && y >= 0 && (bytes[y * stride + x * 4 + 2] > 128) == (radius == 0),
+                                "Camera corner pixels did not match the selected radius")
+                } }
+                try require(bytes[((minY + maxY) / 2) * stride + ((minX + maxX) / 2) * 4 + 2] > 128,
+                            "Rounding removed the center of the camera")
+            }
             return CGSize(width: maxX - minX + 1, height: maxY - minY + 1)
         }
         let pipBounds = try bounds(pip), boxBounds = try bounds(box)
@@ -249,6 +296,39 @@ enum LayerGeometryHarness {
                     "Actual camera PIP did not use width/source-aspect semantics: \(pipBounds)")
         try require(abs(boxBounds.width - 160) <= 2 && abs(boxBounds.height - 90) <= 2,
                     "Actual camera box did not retain source aspect fit: \(boxBounds)")
+        for transform in [pip, box, LayerTransform.fullscreen] {
+            _ = try bounds(transform, radius: 0)
+            _ = try bounds(transform, radius: 20)
+        }
+        var formatted = pip
+        for format in LayerFrameFormat.allCases.filter({ !$0.fixesDimensions }) {
+            formatted.frameFormat = format
+            let expected = formatted.pixelSize(in: canvas)
+            for payload in [LayerPayload.camera(.init()), .screen(.init())] {
+                let actual = try bounds(formatted, payload: payload)
+                try require(abs(actual.width - expected.width) <= 2 && abs(actual.height - expected.height) <= 2,
+                            "Formatted source did not fill its frame: \(format), \(actual)")
+            }
+        }
+        var insetCamera = LayerNode.cameraPIP(corner: .bottomRight, scale: 0.4)
+        let original = CanvasGeometry.rect(for: insetCamera, canvas: canvas)
+        for format in [LayerFrameFormat.classic, .square, .landscape, .portrait, .tall] {
+            insetCamera.transform = CanvasGeometry.applyingFrameFormat(format, to: insetCamera, canvas: canvas)
+            let rect = CanvasGeometry.rect(for: insetCamera, canvas: canvas)
+            let ratio = format.dimensions(in: canvas)
+            try require(abs(rect.maxX - original.maxX) < 0.001 && abs(rect.maxY - original.maxY) < 0.001 &&
+                        rect.minY >= -0.001 && abs(rect.width / rect.height - ratio.width / ratio.height) < 0.001,
+                        "Changing camera PIP aspect moved its anchor, clipped the frame or lost its ratio")
+        }
+        let fill = pip.applyingFrameFormat(.programFrame, in: canvas)
+        for size in [canvas, CGSize(width: 180, height: 320)] {
+            let painted = try bounds(fill, payload: .screen(.init()), outputSize: size)
+            try require(painted == size, "Screen did not paint the full Program frame: \(painted) of \(size)")
+        }
+        formatted.frameFormat = .dci2K
+        let decoded = try JSONDecoder().decode(LayerTransform.self, from: JSONEncoder().encode(formatted))
+        try require(decoded == formatted && decoded.pixelSize(in: canvas) == CGSize(width: 2048, height: 1080),
+                    "Fixed layer dimensions changed during persistence")
         print("PASS: actual synthetic SceneRenderer camera PIP \(pipBounds) and ordinary box \(boxBounds), matching disclosed source framing; no device capture")
     }
 }

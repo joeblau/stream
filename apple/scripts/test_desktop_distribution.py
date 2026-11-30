@@ -21,8 +21,8 @@ class DistributionAuditTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory(prefix="stream-distribution-")
         self.addCleanup(self.temporary.cleanup)
         self.root = pathlib.Path(self.temporary.name)
-        self.app = self.root / "StreamMac.app"
-        self.bundle(self.app, "com.joeblau.StreamMac", "StreamMac", {
+        self.app = self.root / "Stream.app"
+        self.bundle(self.app, "com.joeblau.StreamMac", "Stream", {
             "NSCameraUsageDescription": "Camera", "NSMicrophoneUsageDescription": "Audio",
             "StreamVirtualOutputTeam": TEAM, "StreamVirtualOutputAppGroup": GROUP})
         self.bundle(self.app / "Contents/Library/SystemExtensions/com.joeblau.StreamMac.CameraExtension.systemextension",
@@ -45,7 +45,7 @@ class DistributionAuditTests(unittest.TestCase):
                 "ApplyStreamStudioStagedSceneIntent", "SetStreamStudioLocalOutputIntent",
                 "SetStreamStudioLayerVisibilityIntent"], {}),
             "entities": dict.fromkeys([
-                "StudioAutomationProfileEntity", "StudioAutomationSceneEntity", "StudioAutomationLayerEntity"], {})}))
+                "StudioAutomationSceneEntity", "StudioAutomationLayerEntity"], {})}))
         bin_dir = self.root / "bin"
         bin_dir.mkdir()
         lipo = bin_dir / "lipo"
@@ -196,7 +196,7 @@ sys.stdout.buffer.write(pathlib.Path(sys.argv[4]).read_bytes())
         self.assertIn("require the release workflow", result.stdout)
 
     def test_rejects_transport_hooks_in_executable_and_debug_dylib(self):
-        (self.app / "Contents/MacOS/StreamMac.debug.dylib").touch()
+        (self.app / "Contents/MacOS/Stream.debug.dylib").touch()
         for fault in ["injection", "dylib"]:
             with self.subTest(fault=fault):
                 result = self.audit(fault, signed=False)

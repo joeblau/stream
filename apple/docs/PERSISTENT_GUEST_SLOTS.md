@@ -19,7 +19,7 @@ generations and Program/Monitor permission are never persisted or replayed.
 Solo, host/guest side-by-side, four-position grid, host/guest PIP and
 screen-plus-guests create ordinary editable scene layers. Each guest name/title
 is a typed slot binding on an ordinary text payload, separate from its font,
-style and transform. The text inspector can change the slot or name/title field,
+style and transform. The layer editor's text section can change the slot or name/title field,
 or remove the binding to edit literal text. Guest roster names update metadata;
 the operator edits titles. Nested scenes containing these captions remain
 dynamic, and unavailable or backstage media paints its configured card instead

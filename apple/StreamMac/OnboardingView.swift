@@ -112,7 +112,7 @@ struct OnboardingView: View {
                     .foregroundStyle(.green)
             } else {
                 Button("Create Sample Scene", action: createSampleScene)
-                    .buttonStyle(.borderedProminent)
+                    .modifier(StudioGlassButtonStyle(prominent: true))
             }
             if permissions.status(for: .screenCapture) == .granted {
                 Text("macOS may show the content picker so you can choose which display or window to capture.")
@@ -174,7 +174,7 @@ struct OnboardingView: View {
                     onFinish()
                     dispatcher.execute(.openSettings(.connection))
                 }
-                .buttonStyle(.borderedProminent)
+                .modifier(StudioGlassButtonStyle(prominent: true))
                 Button("Skip for Now", action: onFinish)
             }
             Text("You can reopen this anytime from Settings (⌘,).")
@@ -196,16 +196,16 @@ struct OnboardingView: View {
             switch step {
             case .welcome, .camera, .microphone, .screenCapture:
                 Button("Continue") { advance() }
-                    .buttonStyle(.borderedProminent)
+                    .modifier(StudioGlassButtonStyle(prominent: true))
                     .keyboardShortcut(.defaultAction)
             case .sampleScene:
                 Button("Continue") { advance() }
-                    .buttonStyle(.borderedProminent)
+                    .modifier(StudioGlassButtonStyle(prominent: true))
                     .keyboardShortcut(.defaultAction)
                     .disabled(sampleSceneName == nil)
             case .testRecording:
                 Button(recorder.lastRecordingURL == nil ? "Skip Recording" : "Continue") { advance() }
-                    .buttonStyle(.borderedProminent)
+                    .modifier(StudioGlassButtonStyle(prominent: true))
                     .keyboardShortcut(.defaultAction)
                     .disabled(recorder.state.isRecording || recorder.state == .stopping)
             case .destination:
@@ -280,12 +280,12 @@ struct PermissionStatusCard: View {
                     Button("Allow \(kind.title)…") {
                         Task { await permissions.request(kind) }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .modifier(StudioGlassButtonStyle(prominent: true))
                 case .denied:
                     Button("Open System Settings…") {
                         permissions.openSystemSettings(for: kind)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .modifier(StudioGlassButtonStyle(prominent: true))
                 case .granted:
                     Label("You're all set.", systemImage: "checkmark.circle.fill")
                         .foregroundStyle(.green)
@@ -324,36 +324,159 @@ struct JustInTimePermissionSheet: View {
     let onClose: () -> Void
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text("\(kind.title) Needed")
-                    .font(.headline)
-                Spacer()
-                Button(action: onClose) {
-                    Image(systemName: "xmark.circle.fill")
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
+        let status = permissions.status(for: kind)
+        VStack(alignment: .leading, spacing: 20) {
+            PermissionSheetIcon(kind: kind, status: status)
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text(title(for: status))
+                    .font(.title3.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
+                Text(message(for: status))
+                    .font(.body)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 12)
-            Divider()
-            PermissionStatusCard(kind: kind)
-                .padding(20)
-            Divider()
-            HStack {
-                Spacer()
-                Button(permissions.status(for: kind) == .granted ? "Done" : "Not Now",
-                       action: onClose)
+
+            buttons(for: status)
+        }
+        .padding(24)
+        .frame(width: 400)
+        // Granting from the sheet closes it: the source it gated is usable now.
+        .onChange(of: status) { _, status in
+            if status == .granted { onClose() }
+        }
+    }
+
+    // MARK: Copy
+
+    private func title(for status: PermissionsManager.Status) -> String {
+        switch status {
+        case .needsRequest: "Allow \(kind.title)"
+        case .denied: "Turn On \(kind.title)"
+        case .granted: "\(kind.title) Is On"
+        case .unavailable: "Can\u{2019}t Check \(kind.title)"
+        }
+    }
+
+    private func message(for status: PermissionsManager.Status) -> String {
+        switch status {
+        case .needsRequest, .granted:
+            return kind.purpose
+        case .denied:
+            return "Stream doesn\u{2019}t have permission to use \(settingsPane). Turn it on in System Settings \u{203A} Privacy & Security \u{203A} \(settingsPane). Stream picks up the change when you come back."
+        case .unavailable:
+            return permissions.repairAction(for: kind)?.message ?? kind.purpose
+        }
+    }
+
+    /// The Privacy & Security pane name the user has to find.
+    private var settingsPane: String {
+        switch kind {
+        case .camera: "Camera"
+        case .microphone: "Microphone"
+        case .screenCapture: "Screen & System Audio Recording"
+        }
+    }
+
+    // MARK: Buttons
+
+    /// macOS 26-style alert buttons: equal-width capsules spanning the sheet,
+    /// cancel on the leading side, the one primary action trailing.
+    @ViewBuilder
+    private func buttons(for status: PermissionsManager.Status) -> some View {
+        HStack(spacing: 12) {
+            if status == .granted {
+                sheetButton("Done", prominent: true, action: onClose)
+                    .keyboardShortcut(.defaultAction)
+            } else {
+                sheetButton("Not Now", prominent: false, action: onClose)
+                    .keyboardShortcut(.cancelAction)
+                primaryButton(for: status)
                     .keyboardShortcut(.defaultAction)
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 12)
         }
-        .frame(width: 460)
-        // Granting from the sheet closes it: the source it gated is usable now.
-        .onChange(of: permissions.status(for: kind)) { _, status in
-            if status == .granted { onClose() }
+        .controlSize(.large)
+    }
+
+    @ViewBuilder
+    private func primaryButton(for status: PermissionsManager.Status) -> some View {
+        switch status {
+        case .needsRequest:
+            sheetButton("Continue", prominent: true) {
+                Task { await permissions.request(kind) }
+            }
+        case .denied:
+            sheetButton("Open System Settings", prominent: true) {
+                permissions.openSystemSettings(for: kind)
+            }
+        case .unavailable:
+            sheetButton("Check Again", prominent: true) {
+                Task { await permissions.probeScreenAccess() }
+            }
+        case .granted:
+            EmptyView()
+        }
+    }
+
+    private func sheetButton(_ title: String, prominent: Bool,
+                             action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity)
+        }
+        .modifier(StudioGlassButtonStyle(prominent: prominent))
+    }
+}
+
+/// The permission's symbol on a tinted glass tile, with a small status badge
+/// in the corner so the state reads at a glance without a separate pill.
+private struct PermissionSheetIcon: View {
+    let kind: PermissionsManager.Kind
+    let status: PermissionsManager.Status
+
+    private let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+
+    var body: some View {
+        Image(systemName: kind.symbolName)
+            .font(.system(size: 26, weight: .medium))
+            .symbolRenderingMode(.hierarchical)
+            .foregroundStyle(Color.accentColor)
+            .frame(width: 60, height: 60)
+            .modifier(TileBackground(shape: shape))
+            .overlay(alignment: .bottomTrailing) {
+                if let badge {
+                    Image(systemName: badge.symbol)
+                        .font(.system(size: 18, weight: .semibold))
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(.white, badge.color)
+                        .background(Circle().fill(.background).padding(2))
+                        .offset(x: 5, y: 5)
+                }
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(kind.title), \(badge?.label ?? "not set up")")
+    }
+
+    private var badge: (symbol: String, color: Color, label: String)? {
+        switch status {
+        case .needsRequest: nil
+        case .denied: ("xmark.circle.fill", .orange, "denied")
+        case .unavailable: ("exclamationmark.circle.fill", .yellow, "unavailable")
+        case .granted: ("checkmark.circle.fill", .green, "on")
+        }
+    }
+
+    private struct TileBackground: ViewModifier {
+        let shape: RoundedRectangle
+
+        func body(content: Content) -> some View {
+            if #available(macOS 26, *) {
+                content.glassEffect(.regular.tint(Color.accentColor.opacity(0.18)), in: shape)
+            } else {
+                content.background(Color.accentColor.opacity(0.15), in: shape)
+            }
         }
     }
 }

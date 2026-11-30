@@ -79,23 +79,13 @@ private func require(_ value: @autoclosure () throws -> Bool, _ message: String)
         managed.cancel(unsupported.id)
         // Local read-only eligibility only: never call Verify or authorize.
         let output = UUID()
-        var snapshot = SessionRecoverySnapshot(projectID: workspace.selection.project, profileID: workspace.selection.profile)
+        var snapshot = SessionRecoverySnapshot(projectID: workspace.projectID, profileID: workspace.profileID)
         snapshot.remoteEvents = [.init(outputID: output, eventID: "fixture-event", provider: .youtube,
             channelID: "fixture-channel", publisherSessionID: UUID(), capturedAt: Date())]
-        workspace.recovery.remoteReview.load(snapshot, context: .init(projectID: workspace.selection.project,
-            profileID: workspace.selection.profile, generation: UUID()))
+        workspace.recovery.remoteReview.load(snapshot, context: .init(projectID: workspace.projectID,
+            profileID: workspace.profileID, generation: UUID()))
         try require(workspace.recovery.remoteReview.canVerify(output), "UI disappearance retired the current recovery review gate")
         workspace.recovery.remoteReview.load(nil, context: nil)
-    }
-    static func applyWithView(_ workspace: StudioWorkspace) async throws {
-        let retired = workspace.runtime
-        let oldDisappearance = WorkspaceViewReceipts.disappeared[ObjectIdentifier(retired), default: 0]
-        await workspace.applyPending()
-        let retiredSampleTime = retired.diagnostics.snapshot.time
-        try await waitForView(workspace, retired: retired, afterDisappearance: oldDisappearance)
-        try await waitForDiagnostics(workspace.runtime, after: Date())
-        try require(retired.diagnostics.snapshot.time == retiredSampleTime,
-            "Retired runtime continued publishing diagnostic samples after switching profiles")
     }
     static func waitForDiagnostics(_ runtime: StudioRuntime, after time: Date) async throws {
         for _ in 0..<300 {
@@ -153,14 +143,6 @@ private func require(_ value: @autoclosure () throws -> Bool, _ message: String)
         workspace.permissionChoicePending = true
         try require(StudioAutomationEndpoint.shared.interactionIsBlocked(), "Automation bypassed the workspace permission choice")
         workspace.permissionChoicePending = false
-        let wasShowingProjects = workspace.showProjects
-        workspace.previewPackage(root.appendingPathComponent("AutomationGate.streamshow"))
-        try require(workspace.packageBusy && StudioAutomationEndpoint.shared.interactionIsBlocked(), "Automation bypassed an active package operation")
-        // Cancel the actual pending read through its public preview lifecycle.
-        // A late result cannot overwrite this cancelled intent or open a sheet.
-        workspace.importPreview = nil
-        workspace.showProjects = wasShowingProjects
-        try require(!StudioAutomationEndpoint.shared.interactionIsBlocked(), "Automation gate remained stale after package completion")
         let window = NSWindow(contentRect: NSRect(x: 80, y: 80, width: 1440, height: 900),
             styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -214,95 +196,27 @@ private func require(_ value: @autoclosure () throws -> Bool, _ message: String)
         privacy.setScene(nil)
         try require(privacy.overlays().overlays.count == 1, "Explicit privacy restore lost overlays")
         ProjectOverlayStore.shared.publish(.empty)
-        let first = workspace.selection
-        try require(workspace.runtime.recorder.context.projectID == first.project.uuidString, "Recording project context is missing")
-        let firstStore = workspace.runtime.sceneStore
-        let scene = firstStore.scenes[0]
-        _ = workspace.runtime.dispatcher.execute(.renameScene(scene.id, to: "First Show Camera"))
-        workspace.runtime.flush()
-        workspace.create(named: "Second Show")
-        try require(workspace.selection == first, "Creating a show changed active project before Apply")
-        try await applyWithView(workspace)
-        try require(workspace.selection != first, "Apply did not select the new show")
-        try require(workspace.runtime.sceneStore.scenes[0].name != "First Show Camera", "Scene data leaked between projects")
-        firstStore.rename(scene.id, to: "Old Store Late Write")
-        firstStore.flushPendingWrites()
-        try require(workspace.runtime.sceneStore.scenes[0].name != "Old Store Late Write", "Old object writes crossed project directory")
-        workspace.stage(project: first.project, profile: first.profile)
-        try await applyWithView(workspace)
-        try require(workspace.runtime.sceneStore.scenes[0].name == "Old Store Late Write", "Persisted project did not reload")
-        workspace.addProfile(named: "Duplicate Profile", duplicate: true)
-        try await applyWithView(workspace)
-        try require(workspace.runtime.sceneStore.scenes[0].name == "Old Store Late Write", "Profile duplicate lost scenes")
-
-        // The actual switch retires its runtime before preparing the destination.
-        // A regular file at our new profile path must fail that preparation and
-        // leave the selected context operational through a fresh runtime.
-        let retainedSelection = workspace.selection
-        let retainedDirectory = workspace.directory(for: retainedSelection)
-        let retired = workspace.runtime
-        let retiredAccountsRevision = retired.providerAccounts.managedReadRevision
-        let retiredBinding = retired.recoveryBinding
-        workspace.addProfile(named: "Blocked Preparation", duplicate: false)
-        let blockedSelection = try workspace.pending.unwrap("Failed-switch profile was not staged")
-        let blockedDirectory = workspace.directory(for: blockedSelection)
-        try require(blockedDirectory != retainedDirectory, "Fixture must not replace the selected directory")
-        try FileManager.default.removeItem(at: blockedDirectory)
-        let marker = Data("owned-workspace-preparation-blocker".utf8)
-        try marker.write(to: blockedDirectory)
-        defer { if (try? Data(contentsOf: blockedDirectory)) == marker { try? FileManager.default.removeItem(at: blockedDirectory) } }
-        try await applyWithView(workspace)
-        try require(retired.providerAccounts.managedReadRevision != retiredAccountsRevision,
-            "Failure fixture did not exercise actual retirement of the old account session")
-        try require(workspace.selection == retainedSelection && workspace.pending == blockedSelection
-            && DesktopStorage.projectDirectory == retainedDirectory, "Failed preparation lost the selected profile/captured storage path")
-        try require(workspace.runtime !== retired && workspace.runtime.controller !== retired.controller
-            && workspace.runtime.providerAccounts !== retired.providerAccounts, "Failed preparation reused the retired runtime")
-        try require(!workspace.isSwitching && workspace.canSwitch && workspace.error?.isEmpty == false,
-            "Failed preparation stranded the switching guard or omitted its error")
-        try require(try Data(contentsOf: blockedDirectory) == marker, "Failed preparation removed the blocking file")
-        let reopened = workspace.runtime
-        try require(!reopened.controller.outputSessionActive && !reopened.controller.isPreviewing
-            && !reopened.recorder.state.isActive && !reopened.controller.secondaryRecorder.state.isActive
-            && reopened.controller.destinationOutputs.states.isEmpty, "Failed preparation started output/capture")
-        try require(reopened.recoveryBinding != nil && reopened.recoveryBinding !== retiredBinding
-            && StudioAutomationEndpoint.shared.isBound
-            && StudioAutomationEndpoint.shared.currentProfile?.id == retainedSelection.profile.uuidString,
-            "Failed preparation did not bind the fresh runtime/recovery context")
-        let reopenedScene = reopened.sceneStore.scenes[0]
-        let rename = reopened.dispatcher.execute(.renameScene(reopenedScene.id, to: "After Failed Switch"))
-        try require(rename.error == nil && rename.state.scenes.contains { $0.id == reopenedScene.id && $0.name == "After Failed Switch" },
-            "Reopened runtime dispatcher was not usable")
-        reopened.flush()
-        let reopenedDocument = try JSONDecoder().decode(SceneDocument.self,
-            from: Data(contentsOf: retainedDirectory.appendingPathComponent("stream.scenes.v2.json")))
-        try require(reopenedDocument.scenes.contains { $0.id == reopenedScene.id && $0.name == "After Failed Switch" },
-            "Reopened runtime did not write to its retained selected directory")
-        reopened.chat.receive(try JSONSerialization.data(withJSONObject: ["action": "event", "timestamp": 1_800_000_001,
-            "payload": ["connectionIdentifier": "fixture/reopened", "eventTypeId": 5,
-                "eventPayload": ["liveChatMessageId": "reopened", "text": "Reopened public fixture", "author": ["displayName": "Producer"]]]]))
-        try require(reopened.chat.queue.messages.count == 1, "Reopened chat session was not usable")
-        reopened.recoveryBinding?.checkpoint()
-        await workspace.recovery.flush()
-        let retainedSnapshot = try JSONDecoder().decode(SessionRecoverySnapshot.self,
-            from: Data(contentsOf: root.appendingPathComponent("SessionRecovery/current.v1.json")))
-        try require(retainedSnapshot.projectID == retainedSelection.project && retainedSnapshot.profileID == retainedSelection.profile
-            && retainedSnapshot.stagedSceneID == reopened.previewProgram.stagedScene?.id.rawValue,
-            "Reopened recovery binding failed to checkpoint the retained context")
-        // Remove only our known regular file; real prepare/switch can now retry.
-        try FileManager.default.removeItem(at: blockedDirectory)
-        try await applyWithView(workspace)
-        try require(workspace.selection == blockedSelection && workspace.pending == nil && !workspace.isSwitching
-            && workspace.runtime !== reopened && DesktopStorage.projectDirectory == blockedDirectory && workspace.error == nil,
-            "Recovered switch did not retry successfully after the owned blocker was removed")
-        try require(!workspace.runtime.controller.outputSessionActive && !workspace.runtime.recorder.state.isActive,
-            "Retry started an output")
-        workspace.stage(project: retainedSelection.project, profile: retainedSelection.profile)
-        try await applyWithView(workspace)
-        try require(workspace.selection == retainedSelection && workspace.runtime.sceneStore.scenes[0].name == "After Failed Switch",
-            "A later successful switch lost the recovered profile's persisted edit")
-        print("PASS: actual failed profile-directory preparation retires old account session, retains selection/path, rebuilds usable dispatcher/chat/recovery runtime, clears switch guard and retries after owned file cleanup with no outputs")
-
+        try require(DesktopStorage.projectDirectory.standardizedFileURL.path == seededDirectory.standardizedFileURL.path,
+                    "Studio did not preserve the previously active workspace directory")
+        let dispatcher = workspace.runtime.dispatcher
+        dispatcher.execute(.openSettings(nil))
+        for _ in 0..<100 where window.attachedSheet == nil { try await Task.sleep(for: .milliseconds(20)) }
+        try require(window.attachedSheet != nil, "Settings did not open as a window-modal sheet")
+        dispatcher.execute(.closeSettings)
+        for _ in 0..<100 where window.attachedSheet != nil { try await Task.sleep(for: .milliseconds(20)) }
+        try require(window.attachedSheet == nil, "Settings sheet did not dismiss")
+        print("PASS: legacy workspace opens in place and Settings opens and closes as a native sheet")
+        dispatcher.execute(.setDirectLiveEditing(true))
+        let layerCount = workspace.runtime.previewProgram.stagedScene!.layers.count
+        let added = dispatcher.execute(.addLayer(.shape(ShapeSourcePayload()), in: nil))
+        try require(added.error == nil, "Add Layer rejected a shape in the active scene")
+        let newLayer = try (workspace.runtime.previewProgram.stagedScene?.layers.last).unwrap("Added layer is missing")
+        try await Task.sleep(for: .milliseconds(250))
+        try require(workspace.runtime.previewProgram.stagedScene?.layers.count == layerCount + 1, "Staged layer was lost")
+        try require(workspace.runtime.sceneStore.selected?.layers.last?.id == newLayer.id, "Live scene did not retain added layer")
+        try require(workspace.runtime.sceneStore.selectedLayerIDs == [newLayer.id], "Outline deselected added layer")
+        dispatcher.execute(.undo)
+        print("PASS: Add Layer persists and selects the new shape across live outline updates")
         let runtime = workspace.runtime
         runtime.previewProgram.setDirectLiveEditing(false)
         let publicEvent = try JSONSerialization.data(withJSONObject: ["action": "event", "timestamp": 1_800_000_000,
@@ -325,7 +239,7 @@ private func require(_ value: @autoclosure () throws -> Bool, _ message: String)
         await workspace.recovery.flush()
         let recoveryURL = root.appendingPathComponent("SessionRecovery/current.v1.json")
         let snapshot = try JSONDecoder().decode(SessionRecoverySnapshot.self, from: Data(contentsOf: recoveryURL))
-        try require(snapshot.projectID == workspace.selection.project && snapshot.profileID == workspace.selection.profile, "Recovery checkpoint captured wrong context")
+        try require(snapshot.projectID == workspace.projectID && snapshot.profileID == workspace.profileID, "Recovery checkpoint captured wrong context")
         var altered = runtime.previewProgram.stagedScene!
         altered.layers[0].isVisible.toggle(); runtime.previewProgram.stage(altered)
         await workspace.recovery.restoreLocalContext?(snapshot)
@@ -334,86 +248,10 @@ private func require(_ value: @autoclosure () throws -> Bool, _ message: String)
         workspace.recovery.reviewRecordings?()
         try require(workspace.showRecordingLibrary, "Recovery did not open attached recording library")
 
-        let package = root.appendingPathComponent("Test.streamshow")
-        let imported = root.appendingPathComponent("imported", isDirectory: true)
-        let assetID = AssetID()
-        let relativePath = "Assets/\(assetID)/look.cube"
-        let fixtureURL = root.appendingPathComponent("look.cube")
-        let fixture = Data((["LUT_3D_SIZE 2"] + (0..<8).map { "\($0 % 2) \(($0 / 2) % 2) \($0 / 4)" }).joined(separator: "\n").utf8)
-        try fixture.write(to: fixtureURL)
-        var document = workspace.runtime.sceneStore.document
-        var effects = SourceEffects()
-        effects.lut.assetID = assetID
-        document.scenes[0].layers[0].effectOverrides = effects
-        let asset = LibraryAsset(id: assetID, name: "Test LUT", kind: .other, storage: .projectCopy,
-            relativePath: relativePath, fileName: "look.cube", lastKnownPath: "")
-        let folderID = AssetID()
-        let folderPath = "Assets/\(folderID)/Overlay"
-        let folderURL = root.appendingPathComponent("Overlay")
-        try FileManager.default.createDirectory(at: folderURL.appendingPathComponent("styles"), withIntermediateDirectories: true)
-        try Data("body { color: red }".utf8).write(to: folderURL.appendingPathComponent("styles/main.css"))
-        let folder = LibraryAsset(id: folderID, name: "Overlay folder", kind: .folder, storage: .projectCopy,
-            relativePath: folderPath, fileName: "Overlay", lastKnownPath: "")
-        var documents = ["stream.scenes.v2.json": try JSONEncoder().encode(document),
-            "stream.assets.v1.json": try JSONEncoder().encode(AssetLibraryDocument(assets: [asset, folder]))]
-        documents["comment-slots.json"] = try Data(contentsOf: workspace.directory(for: workspace.selection).appendingPathComponent("comment-slots.json"))
-        let packageMedia: [ShowPackageIO.Media] = [
-            .init(access: ResolvedAssetAccess(url: fixtureURL, needsSecurityScope: false), relativePath: relativePath),
-            .init(access: ResolvedAssetAccess(url: folderURL, needsSecurityScope: false), relativePath: folderPath)]
-        try ShowPackageIO.export(documents: documents, media: packageMedia,
-            name: "Transferred Show", includeMedia: true, to: package)
-        let preview = try ShowPackageIO.preview(package)
-        try require(preview.sceneNames.count == document.scenes.count, "Package preview lost scenes")
-        try ShowPackageIO.importFiles(from: package, to: imported, previewedManifest: preview.manifest)
-        let importedDocument = try JSONDecoder().decode(SceneDocument.self, from: Data(contentsOf: imported.appendingPathComponent("stream.scenes.v2.json")))
-        let importedAssets = try JSONDecoder().decode(AssetLibraryDocument.self, from: Data(contentsOf: imported.appendingPathComponent("stream.assets.v1.json")))
-        let importedSlots = try JSONDecoder().decode(StudioChatCoordinator.SlotPreferences.self, from: Data(contentsOf: imported.appendingPathComponent("comment-slots.json")))
-        try require(importedSlots.slots.count == 1 && importedSlots.slots[0] != slot, "Imported comment slot ID was not remapped")
-        try require(importedDocument.scenes.flatMap(\.layers).contains(where: { $0.id == importedSlots.slots[0] }), "Imported comment slot no longer references its text layer")
-        let importedID = importedAssets.assets[0].id
-        try require(importedID != assetID, "Imported asset ID was not remapped")
-        try require(importedDocument.scenes[0].layers[0].effectOverrides?.lut.assetID == importedID, "Imported LUT references are inconsistent")
-        let importedLUT = imported.appendingPathComponent(importedAssets.assets[0].relativePath!)
-        try require(try Data(contentsOf: importedLUT) == fixture, "Imported LUT bytes are missing")
-        _ = try CubeLUT.parse(Data(contentsOf: importedLUT))
-        let importedFolder = imported.appendingPathComponent(importedAssets.assets[1].relativePath!)
-        try require(try Data(contentsOf: importedFolder.appendingPathComponent("styles/main.css")) == Data("body { color: red }".utf8),
-            "Folder-backed asset bytes did not transfer with consistent IDs")
-        let manifestURL = package.appendingPathComponent("manifest.json")
-        let originalManifest = try Data(contentsOf: manifestURL)
-        var changedManifest = preview.manifest
-        changedManifest.name = "Different show after preview"
-        try JSONEncoder().encode(changedManifest).write(to: manifestURL, options: .atomic)
-        let unconfirmedDestination = root.appendingPathComponent("unconfirmed-import")
-        var rejectedChanged = false
-        do { try ShowPackageIO.importFiles(from: package, to: unconfirmedDestination, previewedManifest: preview.manifest) }
-        catch { rejectedChanged = String(describing: error).contains("changed after its preview") }
-        try require(rejectedChanged && !FileManager.default.fileExists(atPath: unconfirmedDestination.path),
-            "Import committed contents different from its confirmed package preview")
-        try originalManifest.write(to: manifestURL, options: .atomic)
-        // A folder symlink must fail the entire atomic export, preserving the
-        // destination and exposing a repairable error rather than omitting it.
-        try FileManager.default.createSymbolicLink(at: folderURL.appendingPathComponent("linked.css"), withDestinationURL: folderURL.appendingPathComponent("styles/main.css"))
-        let rejectedPackage = root.appendingPathComponent("Rejected.streamshow")
-        var rejected = false
-        do { try ShowPackageIO.export(documents: documents, media: packageMedia, name: "Rejected", includeMedia: true, to: rejectedPackage) }
-        catch { rejected = true }
-        try require(rejected && !FileManager.default.fileExists(atPath: rejectedPackage.path), "Symlinked media was exported or left a partial show")
-        let missing = await workspace.runtime.dispatcher.assetLibrary.importFile(at: root.appendingPathComponent("Unavailable.mov"), mode: .link)
-        try require(missing != nil, "Missing linked fixture did not register for repair")
-        var rejectedMissing = false
-        do { _ = try workspace.packageAssetContents(includeMedia: true) }
-        catch { rejectedMissing = String(describing: error).contains("Relink missing assets") }
-        try require(rejectedMissing, "Include Media silently downgraded an unavailable asset to linked")
-        let references = try workspace.packageAssetContents(includeMedia: false)
-        try require(references.media.isEmpty && references.document.assets.allSatisfy {
-            $0.storage == .linked && $0.bookmarkData == nil && $0.relativePath == nil && $0.lastKnownPath.isEmpty
-        }, "References-only transfer retained bytes, paths or sandbox grants")
-        try require(importedDocument.scenes[0].id != document.scenes[0].id, "Imported scene IDs were not remapped")
         // A truncated current scene file must offer explicit recovery, retain
         // the unreadable original, and never start an output after relaunch.
         workspace.runtime.flush()
-        let selectedDirectory = workspace.directory(for: workspace.selection)
+        let selectedDirectory = DesktopStorage.projectDirectory
         let currentURL = selectedDirectory.appendingPathComponent("stream.scenes.v2.json")
         _ = workspace.runtime.dispatcher.execute(.renameScene(workspace.runtime.sceneStore.scenes[0].id, to: "Last Saved"))
         workspace.runtime.flush()
@@ -433,9 +271,9 @@ private func require(_ value: @autoclosure () throws -> Bool, _ message: String)
         try require(restarted.sceneRecovery == nil, "Successful restore kept recovery pending")
         try require(restarted.error == nil, "Successful restore kept the previous error banner")
         try require(restarted.runtime.sceneStore.scenes.map(\.name) == recovery.document.scenes.map(\.name), "Accepted backup did not restore scenes")
-        print("PASS: actual shipping App root identity/environment chain recreates MainWindow across profile apply, same-profile failed preparation fallback and backup restore; old disappear cannot retire new accounts/managed start")
+        print("PASS: actual shipping App root identity/environment chain recreates MainWindow after backup restore; old disappear cannot retire new accounts/managed start")
         await RecordingTerminationDelegate.finishSession?()
-        print("PASS: shared chat staging/Take, recovery binding and attached library, project/profile switching, captured store paths, duplication, package preview, consistent ID remapping and packaged LUT bytes")
+        print("PASS: shared chat staging/Take, recovery binding and attached library")
         print("Qualification: shipping Workspace switching/recovery logic; temporary machine/project/preferences and generated credential/microphone/legacy-migration boundaries; no operator credentials, real capture or provider calls")
     }
 }

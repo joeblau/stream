@@ -30,17 +30,33 @@ struct DirectChatControls: View {
                 .font(.caption2).foregroundStyle(.secondary)
             DirectChatReceipts(manager: manager)
         }
-        .sheet(isPresented: $compose) { DirectChatCompose(manager: manager, presets: manager.presets) }
+        .studioSheet(isPresented: $compose) { DirectChatCompose(manager: manager, presets: manager.presets) }
     }
 }
-struct DirectChatMessageActions: View {
+struct ChatMessageMenu<Actions: View>: ViewModifier {
+    let manager: StudioDirectChatManager?
+    let message: StudioChatMessage
+    @ViewBuilder var actions: () -> Actions
+
+    func body(content: Content) -> some View {
+        if let manager {
+            content.modifier(DirectChatMessageActions(manager: manager, message: message, actions: actions))
+        } else {
+            content.contextMenu { actions() }
+        }
+    }
+}
+
+private struct DirectChatMessageActions<Actions: View>: ViewModifier {
     @ObservedObject var manager: StudioDirectChatManager
     let message: StudioChatMessage
+    @ViewBuilder var actions: () -> Actions
     @State private var reply = false
     @State private var review: ModerationReview?
     private struct ModerationReview { let kind: DirectChatWriteKind; let target: DirectChatWriteTarget }
-    var body: some View {
-        HStack {
+    func body(content: Content) -> some View {
+        content.contextMenu {
+            actions()
             if manager.canReply(message.id) { Button("Reply…") { reply = true } }
             Menu("Moderate…") {
                 moderationButton(.delete)
@@ -49,8 +65,8 @@ struct DirectChatMessageActions: View {
                 if manager.targetForMessage(message.id) == nil { Text("No current direct-provider route. This message is read-only.") }
                 Text("Owner/moderator roles are protected. Unban and role changes use the provider's controls.")
             }
-        }.controlSize(.small)
-        .sheet(isPresented: $reply) { DirectChatCompose(manager: manager, presets: manager.presets, reply: message) }
+        }
+        .studioSheet(isPresented: $reply) { DirectChatCompose(manager: manager, presets: manager.presets, reply: message) }
         .confirmationDialog("\(review?.kind.label ?? "Moderate") — \(message.author)?", isPresented: Binding(
             get: { review != nil }, set: { if !$0 { review = nil } }), titleVisibility: .visible) {
             if let action = review {

@@ -9,7 +9,7 @@ folder=ARGV[0]
 spec=YAML.load_file('project.yml')
 spec['name']='DynamicOverlayValidation'
 spec['packages'].each_value{|p| p['path']=File.join(root,p['path']) if p['path']}
-spec['targets'].select!{|name,_| ['StreamCore','StreamMac'].include?(name)}
+spec['targets'].select!{|name,_| ['StreamCore','Studio'].include?(name)}
 # Tool fixtures exercise host code; they neither embed nor activate extensions.
 spec['targets'].each_value{|t| t['dependencies']&.reject!{|d| d['target'] && !spec['targets'].key?(d['target'])}}
 spec['schemes']={}
@@ -17,7 +17,7 @@ spec['targets'].each_value do |target|
   target['sources'].map!{|s| s.is_a?(String) ? File.join(root,s) : s.merge('path'=>File.join(root,s['path']))}
   target.delete('entitlements')
 end
-h=spec['targets'].delete('StreamMac')
+h=spec['targets'].delete('Studio').tap{|t|t['settings']['base'].delete('PRODUCT_NAME');t['settings']['base'].delete('PRODUCT_MODULE_NAME')}
 h['type']='tool'
 h['sources'][0]={'path'=>File.join(root,'StreamMac'),'excludes'=>['StreamMacApp.swift']}
 h['sources'] << File.join(root,'scripts/dynamic_overlay_harness.swift')

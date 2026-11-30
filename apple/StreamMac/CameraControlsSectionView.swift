@@ -177,7 +177,7 @@ private struct CameraDeviceControlsView: View {
                         }
                         .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(.bordered)
+                    .modifier(StudioGlassButtonStyle(prominent: false))
                     .help("Trigger \(reaction.displayName) — rendered into \(snapshot.displayName)'s feed (preview and program)")
                 }
             }

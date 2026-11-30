@@ -32,19 +32,17 @@ struct FixtureRecorder { var canStop = false; var state = FixtureRecordingState.
 struct FixtureController { var isRehearsing = false }
 struct RecordingOptionsView: View { let recorder: FixtureRecorder; var body: some View { Button("Recording Options", systemImage: "slider.horizontal.3") {}.labelStyle(.iconOnly) } }
 struct RecordingLibraryView: View { let recorder: FixtureRecorder; var openRequest: Binding<Bool>?; let addMarker: (String) -> Void; var body: some View { Button("Recording Library", systemImage: "film.stack") {}.labelStyle(.iconOnly) } }
-struct SessionRecoveryReviewButton: View { var relink: () -> Void; var body: some View { EmptyView() } }
 struct FixtureControlsView: View {
     var kind: String
     init(kind: String) { self.kind = kind }
     @State private var workspace = FixtureWorkspace()
     private let dispatcher = FixtureDispatcher(), recorder = FixtureRecorder(), controller = FixtureController()
     private var reduceMotion = true
-    private enum InspectorTab { case assets, destinations }
-    @State private var inspectorTab = InspectorTab.assets
-    @State private var showInspectorPanel = false
+    private enum FixtureSettingsPane { case assets, destinations }
+    private func showSettings(_ pane: FixtureSettingsPane) {}
     @State private var showPreflight = false
     private var directLiveBinding: Binding<Bool> { .constant(false) }
-    var body: some View { if kind == "transport" { transportBar } else { transitionControls } }
+    var body: some View { transportBar }
 '''
 MAIN = r'''
 
@@ -80,7 +78,7 @@ MAIN = r'''
         }
         for value in 11...20 {
             let points = Double(value)
-            for kind in ["transport", "transition"] {
+            for kind in ["transport"] {
                 // Each explicit native style owns a fresh hosting hierarchy;
                 // this checks static layout, not OS style-change delivery.
                 for style in [NSScroller.Style.overlay, .legacy] {
@@ -179,7 +177,7 @@ MAIN = r'''
                 }
             }
         }
-        line("PASS: 40 owned offscreen row/style cases at configured 11...20-point text; source rows and styles, exact intrinsic height/native scrolling, no runtime/devices/global input/AX claim")
+        line("PASS: 20 owned offscreen row/style cases at configured 11...20-point text; source rows and styles, exact intrinsic height/native scrolling, no runtime/devices/global input/AX claim")
     }
 }
 
@@ -221,7 +219,7 @@ def main():
     apple = Path(__file__).resolve().parents[1]
     source = (args.main_window_source or apple / "StreamMac/MainWindowView.swift").read_text()
     rows = "\n".join(property_source(source, name) for name in
-                     ("transportBar", "streamStatusBadge", "goLiveButton", "transitionControls"))
+                     ("transportBar", "streamStatusBadge", "goLiveButton"))
     # The status badge is a separate method rather than a computed property.
     start = source.index("    private func badge(")
     end = source.index("    /// One button per streaming", start)

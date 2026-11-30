@@ -85,7 +85,7 @@ struct AppAudioSourcesSectionView: View {
         } header: {
             Text("App Audio")
         }
-        .sheet(item: $pickerMode) { mode in
+        .studioSheet(item: $pickerMode) { mode in
             AppAudioTargetPickerView(monitor: controller.capturePool.runningApps) { name, payload in
                 switch mode {
                 case .add:
@@ -301,7 +301,7 @@ struct AppAudioSourcesSectionView: View {
         case .application:
             return "Application — \(payload.bundleID ?? "not configured")"
         case .system:
-            return "System mix — every app except StreamMac"
+            return "System mix — every app except Stream"
         }
     }
 

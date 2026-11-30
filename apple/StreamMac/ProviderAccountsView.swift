@@ -145,8 +145,8 @@ struct ProviderAccountsView: View {
         .onChange(of: channelID) { _, _ in twitchIngest.cancel(); twitchIngestID = nil; twitchEndpoint = ""; importJob?.cancel(); importing = false; eventID = ""; thumbnail = nil }
         .onChange(of: eventID) { _, _ in thumbnail = nil }
         .onDisappear { twitchIngest.cancel(); importJob?.cancel(); importJob = nil }
-        .sheet(isPresented: $showSchedule) { ProviderShowSchedulingEditor(coordinator: scheduling, destinations: destinations.draft) }
-        .sheet(item: $edit) { selection in
+        .studioSheet(isPresented: $showSchedule) { ProviderShowSchedulingEditor(coordinator: scheduling, destinations: destinations.draft) }
+        .studioSheet(item: $edit) { selection in
             YouTubeEventEditor(selection: selection) { draft in
                 if let event = selection.event { accounts.editYouTube(eventID: event.id, draft: draft) }
                 else { accounts.createYouTube(draft, channelID: channelID) }

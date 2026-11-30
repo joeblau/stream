@@ -1,3 +1,5 @@
+import AppKit
+import ApplicationServices
 import Combine
 import CoreMedia
 import ScreenCaptureKit
@@ -54,6 +56,7 @@ final class ScreenSourceCapture: ObservableObject {
     /// permission denial, start failure, or a mid-capture stop). User
     /// cancellation is not an error and leaves this nil.
     @Published private(set) var errorMessage: String?
+    @Published private(set) var windowSizingNotice: String?
 
     /// Called with each screen sample buffer, hopped to the main actor. The
     /// consumer is expected to throttle; capture runs at the source's refresh.
@@ -101,6 +104,24 @@ final class ScreenSourceCapture: ObservableObject {
     /// region dynamics can re-apply it (with a new `sourceRect`) through
     /// `updateConfiguration`. Nil whenever no stream runs.
     private var activeConfiguration: SCStreamConfiguration?
+    /// What `syncApplicationWindow` needs to re-fit a captured application's
+    /// window to its layer frame. Set when a format-pinned application
+    /// capture starts and cleared with the stream. Sizing is NOT continuous:
+    /// it runs once as the capture starts and again only on request, so the
+    /// operator stays free to arrange the app by hand in between.
+    private struct ApplicationWindowSizing {
+        let client: WindowSizingClient
+        let pid: Int32
+        let window: SCWindow
+        let format: LayerFrameFormat
+        let scale: CGFloat
+    }
+    private var applicationSizing: ApplicationWindowSizing?
+    private var isSyncingWindow = false
+    /// True while the last sizing pass was refused for want of the macOS
+    /// permission, so returning to Stream from System Settings retries once.
+    private var awaitingWindowPermission = false
+    private var activationObserver: AnyCancellable?
     /// C04: the live region/zoom/tracking runtime (pinned display captures
     /// with region dynamics only); torn down with the stream.
     private var regionDynamics: ScreenRegionDynamicsController?
@@ -124,6 +145,16 @@ final class ScreenSourceCapture: ObservableObject {
         // retain its observers.
         pickerObserver = observer
         picker.add(observer)
+        // The operator turns window resizing on in System Settings and comes
+        // back: fit the window then, without another click.
+        activationObserver = NotificationCenter.default
+            .publisher(for: NSApplication.didBecomeActiveNotification)
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.awaitingWindowPermission else { return }
+                    await self.syncApplicationWindow(requestingPermission: false)
+                }
+            }
     }
 
     /// Presents the system content-sharing picker, then starts an SCStream for
@@ -202,6 +233,9 @@ final class ScreenSourceCapture: ObservableObject {
             configuration.width = max(2, Int((filter.contentRect.width * scale).rounded()))
             configuration.height = max(2, Int((filter.contentRect.height * scale).rounded()))
         }
+        if pinnedPayload?.opensApplication == true { configuration.ignoreShadowsSingleWindow = true }
+        // Capture native window pixels. The compositor applies the layer crop;
+        // fitting here first would bake letterboxing into mismatched windows.
         configuration.pixelFormat = kCVPixelFormatType_32BGRA
         configuration.showsCursor = privacy.showsCursor
         configuration.capturesAudio = privacy.capturesAudio
@@ -251,7 +285,7 @@ final class ScreenSourceCapture: ObservableObject {
             }
             self.stream = stream
             self.output = output
-            self.activeConfiguration = dynamics != nil ? configuration : nil
+            self.activeConfiguration = dynamics != nil || pinnedPayload?.opensApplication == true ? configuration : nil
             let starting = pendingStarts.begin()
             defer { pendingStarts.finish(starting) }
             try await stream.startCapture()
@@ -319,8 +353,65 @@ final class ScreenSourceCapture: ObservableObject {
         errorMessage = nil
         let privacy = payload.effectivePrivacy(defaults: defaults)
         do {
-            let content = try await SCShareableContent.current
+            var content = try await SCShareableContent.current
             guard permissionAvailable, requestGeneration == request else { return }
+            if payload.target == .application, payload.opensApplication == true {
+                guard let id = payload.targetIdentifier, id != Self.studioBundleID,
+                      !privacy.excludedBundleIDs.contains(id) else {
+                    errorMessage = "Application capture is excluded for this target."
+                    return
+                }
+                let running = NSRunningApplication.runningApplications(withBundleIdentifier: id).first
+                if running == nil || Self.applicationWindow(id, in: content, privacy: privacy) == nil {
+                    guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else {
+                        errorMessage = "The selected application is no longer installed."
+                        return
+                    }
+                    let launch = NSWorkspace.OpenConfiguration()
+                    launch.activates = false
+                    _ = try await NSWorkspace.shared.openApplication(at: url, configuration: launch)
+                    for _ in 0..<40 {
+                        guard permissionAvailable, requestGeneration == request else { return }
+                        content = try await SCShareableContent.current
+                        if Self.applicationWindow(id, in: content, privacy: privacy) != nil { break }
+                        try await Task.sleep(for: .milliseconds(200))
+                    }
+                }
+                guard permissionAvailable, requestGeneration == request else { return }
+                guard let window = Self.applicationWindow(id, in: content, privacy: privacy) else {
+                    errorMessage = "The selected application has no shareable window. Open a window and retry."
+                    return
+                }
+                var filter = SCContentFilter(desktopIndependentWindow: window)
+                let scale = CGFloat(filter.pointPixelScale)
+                var sizing: ApplicationWindowSizing?
+                var notice: String?
+                var permissionRefused = false
+                if let format = payload.applicationFrameFormat, let pid = window.owningApplication?.processID {
+                    let context = ApplicationWindowSizing(client: WindowSizingClient(), pid: pid, window: window,
+                                                          format: format, scale: scale)
+                    sizing = context
+                    // Fit the window ONCE, before the stream starts.
+                    let result = await Self.fitWindow(context)
+                    notice = result.notice
+                    permissionRefused = result.needsPermission
+                    guard requestGeneration == request, permissionAvailable else { return }
+                    // ScreenCaptureKit snapshots window geometry in the filter.
+                    let refreshed = try await SCShareableContent.current
+                    guard requestGeneration == request, permissionAvailable else { return }
+                    guard let updated = refreshed.windows.first(where: { $0.windowID == window.windowID && $0.owningApplication?.processID == pid }) else {
+                        errorMessage = "The application window closed before capture started."; return
+                    }
+                    filter = SCContentFilter(desktopIndependentWindow: updated)
+                }
+                await start(with: filter, privacy: privacy, pinnedPayload: payload)
+                if isCapturing, activePinnedPayload == payload, let sizing {
+                    windowSizingNotice = notice
+                    applicationSizing = sizing
+                    awaitingWindowPermission = permissionRefused
+                }
+                return
+            }
             switch Self.resolve(payload, privacy: privacy, in: content) {
             case .filter(let filter):
                 if let conflict = Self.trackingConflict(payload, privacy: privacy) {
@@ -349,6 +440,105 @@ final class ScreenSourceCapture: ObservableObject {
                 errorMessage = "Screen capture is temporarily unavailable. Unlock this Mac and check the selected display or app, then retry. (\(error.localizedDescription))"
             }
             screenSourceLog.error("Shareable content unavailable: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    private static func applicationWindow(_ id: String, in content: SCShareableContent,
+                                          privacy: EffectiveCapturePrivacy) -> SCWindow? {
+        let windows = content.windows.filter { window in
+            guard window.owningApplication?.bundleIdentifier == id, window.windowLayer == 0,
+                  window.frame.width > 1, window.frame.height > 1,
+                  case .filter = windowFilter(window, privacy: privacy) else { return false }
+            return true
+        }
+        // ScreenCaptureKit supplies window-server order. Prefer an on-screen
+        // document to an off-screen one belonging to the same application.
+        let visible = windows.filter(\.isOnScreen)
+        let candidates = visible.isEmpty ? windows : visible
+        // Some apps put a tiny floating toolbar in front of the document.
+        return candidates.first { $0.frame.width >= 120 && $0.frame.height >= 80 } ?? candidates.first
+    }
+
+    private static func sizeWindow(_ client: WindowSizingClient, pid: Int32, window: SCWindow,
+                                   format: LayerFrameFormat, scale: CGFloat) async -> (CGSize, String?) {
+        guard let canvas = OutputCanvasStore.shared.snapshot() else { return (.zero, "Waiting for the Program canvas size.") }
+        var dimensions = format.dimensions(in: canvas)
+        let fixed = format.fixesDimensions && format != .programFrame
+        if fixed {
+            dimensions.width /= max(1, scale)
+            dimensions.height /= max(1, scale)
+        }
+        return await client.resize(pid: pid, windowID: window.windowID, frame: window.frame, title: window.title ?? "", dimensions: dimensions, fixed: fixed)
+    }
+
+    /// Shown on the layer while macOS hasn't allowed Stream to resize other
+    /// apps' windows. The pane was renamed in macOS 27.
+    static var windowPermissionNotice: String {
+        let pane: String
+        if #available(macOS 27, *) { pane = "Device Control and Data Access" } else { pane = "Accessibility" }
+        return "Window resizing is off. Turn on Stream in System Settings › Privacy & Security › \(pane), then return to Stream."
+    }
+
+    /// One sizing pass. `needsPermission` separates "macOS hasn't allowed
+    /// window resizing" from every other outcome, so the caller can offer
+    /// the permission flow and retry when the operator comes back.
+    private static func fitWindow(_ sizing: ApplicationWindowSizing) async
+        -> (size: CGSize, notice: String?, needsPermission: Bool) {
+        guard await sizing.client.accessibility(prompt: false) else {
+            return (.zero, windowPermissionNotice, true)
+        }
+        let (size, notice) = await sizeWindow(sizing.client, pid: sizing.pid, window: sizing.window,
+                                              format: sizing.format, scale: sizing.scale)
+        return (size, notice, false)
+    }
+
+    /// Asks macOS for the window-resizing permission. The system alert lists
+    /// Stream in the Privacy & Security pane; the pane is also opened
+    /// directly because the alert is easy to miss behind other windows.
+    static func requestWindowResizingPermission(_ client: WindowSizingClient = WindowSizingClient()) async {
+        guard !(await client.accessibility(prompt: true)),
+              let settings = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+        else { return }
+        NSWorkspace.shared.open(settings)
+    }
+
+    /// True when this capture pins an application window to a frame format,
+    /// i.e. `syncApplicationWindow` has something to fit.
+    var canSyncApplicationWindow: Bool { applicationSizing != nil && isCapturing }
+
+    /// Fits the captured application's window to its layer frame ONCE and
+    /// points the running stream at the window's new pixel size. Runs when
+    /// the operator asks (the layer row's sync button, re-choosing the frame
+    /// format) and when Stream becomes active again after a permission
+    /// refusal — never on a timer.
+    func syncApplicationWindow(requestingPermission: Bool) async {
+        guard let sizing = applicationSizing, isCapturing, !isSyncingWindow else { return }
+        isSyncingWindow = true
+        defer { isSyncingWindow = false }
+        let generation = requestGeneration
+        let result = await Self.fitWindow(sizing)
+        guard requestGeneration == generation else { return }
+        awaitingWindowPermission = result.needsPermission
+        if windowSizingNotice != result.notice { windowSizingNotice = result.notice }
+        if result.needsPermission {
+            if requestingPermission { await Self.requestWindowResizingPermission(sizing.client) }
+            return
+        }
+        guard result.size.width > 0, result.size.height > 0,
+              let stream, let config = activeConfiguration else { return }
+        // The stream follows the window itself; only its output size is fixed
+        // at start, so re-point it at the window's new pixel dimensions.
+        let width = max(2, Int((result.size.width * sizing.scale).rounded()))
+        let height = max(2, Int((result.size.height * sizing.scale).rounded()))
+        guard config.width != width || config.height != height else { return }
+        let oldWidth = config.width, oldHeight = config.height
+        config.width = width; config.height = height
+        do {
+            try await stream.updateConfiguration(config)
+            screenSourceLog.info("Application window synced: capture is \(width, privacy: .public)x\(height, privacy: .public) px")
+        } catch {
+            config.width = oldWidth; config.height = oldHeight
+            screenSourceLog.error("Capture size update failed after window sync: \(error.localizedDescription, privacy: .public)")
         }
     }
 
@@ -437,6 +627,7 @@ final class ScreenSourceCapture: ObservableObject {
         await retireCurrentStream().value
     }
     private func retireCurrentStream() -> Task<Bool, Never> {
+        applicationSizing = nil; awaitingWindowPermission = false
         let revision = browserExclusion.beginRetirement()
         closeAudioRoute?(revision); audioDelivery.setOpen(false)
         delivery?.invalidate(); delivery = nil
@@ -446,6 +637,7 @@ final class ScreenSourceCapture: ObservableObject {
         if let stream, !unretiredStreams.contains(where: { $0 === stream }) { unretiredStreams.append(stream) }
         self.stream = nil; output = nil; activeConfiguration = nil
         regionDynamics?.stop(); regionDynamics = nil; isCapturing = false
+        windowSizingNotice = nil
         activePrivacy = nil; activePinnedPayload = nil
         let previous = retirementTask, installing = exclusionTask, generation = requestGeneration
         let task = Task { [self] in

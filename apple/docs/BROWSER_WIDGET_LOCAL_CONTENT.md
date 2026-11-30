@@ -1,6 +1,6 @@
 # Local HTML in the browser helper
 
-The existing Browser Source inspector now lists HTML-file and folder assets from
+The Browser Source section of the layer editor lists HTML-file and folder assets from
 its current profile's Asset Library. Import an HTML file for a self-contained
 page. To include relative CSS, scripts, images or media, deliberately link a
 folder in the Asset Library and select it here; its entry point is `index.html`.

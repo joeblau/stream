@@ -40,9 +40,11 @@ struct LayerPanelView: View {
     @State private var draftName = ""
     /// C02: presents the screen-source picker for "New Screen Source…".
     @State private var screenSourcePickerPresented = false
+    @State private var applicationPickerPresented = false
     /// A02 (issue #97): presents the media file picker — registering a new
     /// media source (+ binding a layer), or relinking an existing one.
     @State private var mediaPick: MediaPick?
+    @State private var mediaImporterPresented = false
 
     /// A02: what the media file picker is picking FOR.
     private enum MediaPick {
@@ -104,23 +106,40 @@ struct LayerPanelView: View {
             Button("Cancel", role: .cancel) {}
         }
         // C02: register a new pinned screen source, then bind a layer to it.
-        .sheet(isPresented: $screenSourcePickerPresented) {
+        .studioSheet(isPresented: $screenSourcePickerPresented) {
             ScreenSourcePickerView { name, payload in
                 let source = sceneStore.addSource(
                     SourceDefinition(name: name, payload: .screen(payload)))
-                addScreenLayer(boundTo: source)
+                addSourceLayer(source)
+            }
+        }
+        .studioSheet(isPresented: $applicationPickerPresented) {
+            ApplicationLayerPicker { name, bundleID, format in
+                guard var scene = previewProgram.stagedScene else { return }
+                var source = ScreenSourcePayload(target: .application, targetIdentifier: bundleID, applicationBundleID: bundleID)
+                source.opensApplication = true
+                source.applicationFrameFormat = format
+                var transform = LayerTransform.fullscreen
+                transform.frameFormat = format
+                let canvas = dispatcher.state.activeProfile.canvasSize
+                let size = transform.pixelSize(in: canvas)
+                transform.size = GraphSize(width: size.width / canvas.width, height: size.height / canvas.height)
+                let layer = LayerNode(name: name, payload: .screen(source), transform: transform)
+                scene.layers.append(layer)
+                if dispatcher.execute(.updateScene(scene)).error == nil { sceneStore.selectedLayerIDs = [layer.id] }
             }
         }
         // A02: pick a video file — either registering a new media source
         // (and binding a layer to it) or relinking an existing source.
-        .fileImporter(isPresented: mediaPickPresented,
+        .fileImporter(isPresented: $mediaImporterPresented,
                       allowedContentTypes: [.movie, .mpeg4Movie, .quickTimeMovie]) { result in
             handleMediaPick(result)
         }
         // Keep the shared selection pointing at layers that still exist
         // (scene switch, deletion, revert).
         .onChange(of: stagedLayerIDs, initial: true) { _, ids in
-            sceneStore.selectedLayerIDs.formIntersection(ids)
+            let retained = sceneStore.selectedLayerIDs.intersection(ids)
+            if retained != sceneStore.selectedLayerIDs { sceneStore.selectedLayerIDs = retained }
         }
     }
 
@@ -197,9 +216,7 @@ struct LayerPanelView: View {
 
     private func layerRow(_ layer: LayerNode, in scene: Scene) -> some View {
         HStack(spacing: 6) {
-            Image(systemName: layer.payload.systemImage)
-                .foregroundStyle(.studioSecondary)
-                .frame(width: 16)
+            LayerRowIcon(payload: layer.payload)
             Text(layer.name)
                 .lineLimit(1)
                 .foregroundStyle(layer.isVisible ? AnyShapeStyle(.primary) : AnyShapeStyle(.studioSecondary))
@@ -213,10 +230,13 @@ struct LayerPanelView: View {
                     .help("\(layer.payload.displayName) layers are model-only — the render path composites camera, screen, syphon, media, text, shape, and nested scene layers today.")
             }
             if let missing = missingReason(for: layer) {
+                // Multicolor (yellow triangle, dark mark) stays legible on the
+                // accent-colored selection, where flat orange disappears.
                 Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
+                    .symbolRenderingMode(.multicolor)
                     .imageScale(.small)
                     .help(missing)
+                    .accessibilityLabel(missing)
             }
             Spacer()
             lockButton(isLocked: scene.isEffectivelyLocked(layer),
@@ -225,6 +245,9 @@ struct LayerPanelView: View {
                            : scene.isEffectivelyLocked(layer) ? "Locked via group"
                            : "Lock \(layer.name)") {
                 dispatcher.execute(.setLayerLocked(layer.id, locked: !layer.isLocked, in: nil))
+            }
+            if let key = windowSyncKey(for: layer) {
+                syncWindowButton(for: layer, key: key)
             }
             eyeButton(isVisible: layer.isVisible, help: "\(layer.isVisible ? "Hide" : "Show") \(layer.name)") {
                 dispatcher.execute(.setLayerVisibility(layer.id, visible: !layer.isVisible, in: nil))
@@ -238,6 +261,7 @@ struct LayerPanelView: View {
         .accessibilityAction(named: Text("Select Layer")) { sceneStore.selectedLayerIDs = [layer.id] }
         .accessibilityAction(named: Text("Move Layer Forward")) { moveAccessibleLayer(layer, in: scene, offset: 1) }
         .accessibilityAction(named: Text("Move Layer Backward")) { moveAccessibleLayer(layer, in: scene, offset: -1) }
+        .contentShape(Rectangle())
         .contextMenu { layerContextMenu(layer, in: scene) }
         .draggable(layer.id.rawValue.uuidString)
         .dropDestination(for: String.self) { payload, _ in
@@ -271,6 +295,33 @@ struct LayerPanelView: View {
         .dropDestination(for: String.self) { payload, _ in
             handleDrop(payload, onto: .group(group.id), in: scene)
         }
+    }
+
+    /// The capture key of an application layer pinned to a frame format —
+    /// the only layers whose window Stream can fit to the frame — else nil.
+    private func windowSyncKey(for layer: LayerNode) -> CaptureSourceKey? {
+        guard let key = captureSourceKey(for: layer), case .screen(let source) = key,
+              source.opensApplication == true, source.applicationFrameFormat != nil else { return nil }
+        return key
+    }
+
+    /// Fits the captured app's window to the layer frame once. Window sizing
+    /// is on demand (here, and when the frame format is chosen), never on a
+    /// timer, so this is how the operator re-syncs after moving things.
+    private func syncWindow(_ key: CaptureSourceKey) {
+        Task { await capturePool.syncApplicationWindow(for: key) }
+    }
+
+    private func syncWindowButton(for layer: LayerNode, key: CaptureSourceKey) -> some View {
+        let help = "Resize \(layer.name)’s window to fit this layer’s frame"
+        return Button { syncWindow(key) } label: {
+            Image(systemName: "arrow.triangle.2.circlepath")
+                .foregroundStyle(.secondary)
+        }
+        .buttonStyle(.borderless)
+        .disabled(!capturePool.canSyncApplicationWindow(for: key))
+        .help(help)
+        .accessibilityLabel(help)
     }
 
     private func eyeButton(isVisible: Bool, help: String, action: @escaping () -> Void) -> some View {
@@ -308,7 +359,7 @@ struct LayerPanelView: View {
             return "Screen recording permission is not granted — this layer renders black."
         case .camera, .screen, .syphon:
             guard let key = captureSourceKey(for: layer) else { return nil }
-            return capturePool.problem(for: key)
+            return capturePool.problem(for: key) ?? capturePool.windowSizingNotice(for: key)
         case .media:
             // A02: unbound media layers have no file to play; bound ones
             // surface the playback engine's error state.
@@ -350,6 +401,27 @@ struct LayerPanelView: View {
         }
         Button("Duplicate") {
             dispatcher.execute(.duplicateLayer(layer.id, in: nil))
+        }
+        if layer.payload.isScreen || layer.payload.isCamera {
+            if case .screen(let source) = layer.payload, source.opensApplication == true {
+                Button("Window Resizing Permission…") {
+                    Task { await ScreenSourceCapture.requestWindowResizingPermission() }
+                }
+                if let key = windowSyncKey(for: layer) {
+                    Button("Sync Window Size") { syncWindow(key) }
+                        .disabled(!capturePool.canSyncApplicationWindow(for: key))
+                }
+            }
+            Button("Fill Program Frame") {
+                frameFormatBinding(for: layer, in: scene).wrappedValue = .programFrame
+            }
+            .disabled(!dispatcher.canExecute(.setLayerTransform(layer.id, layer.transform, in: scene.id)))
+            Menu("Aspect Ratio") {
+                LayerAspectRatioChoices(current: layer.transform.frameFormat) { format in
+                    frameFormatBinding(for: layer, in: scene).wrappedValue = format
+                }
+            }
+            .disabled(!dispatcher.canExecute(.setLayerTransform(layer.id, layer.transform, in: scene.id)))
         }
         // C10 (issue #79): relink a registry-bound source whose identity
         // can't be restored (device gone for good) — the replacement updates
@@ -473,6 +545,7 @@ struct LayerPanelView: View {
                 // policy (loop/autoplay/end action/trim) survives.
                 Button("Relink Media File…") {
                     mediaPick = .relink(sourceID)
+                    mediaImporterPresented = true
                 }
                 .help("Point \"\(definition.name)\" at a different video file — every layer using it follows.")
             default:
@@ -500,186 +573,75 @@ struct LayerPanelView: View {
         dispatcher.execute(.moveLayer(layer.id, toIndex: target, group: layer.groupID, in: nil))
     }
 
-    /// A drag's target index after its source row is removed (the dispatcher
-    /// removes the layer, then inserts at `toIndex`).
-    private func postRemovalIndex(of target: LayerID, removing dragged: LayerID,
-                                  in scene: Scene) -> Int? {
-        guard let targetIndex = scene.layers.firstIndex(where: { $0.id == target }),
-              let sourceIndex = scene.layers.firstIndex(where: { $0.id == dragged })
-        else { return nil }
-        return sourceIndex < targetIndex ? targetIndex - 1 : targetIndex
+    /// Place the dragged layer at the target row's slot. Dropping on a group
+    /// header instead places it in front of that group's existing members.
+    private func handleDrop(_ payload: [String], onto row: RowID, in originalScene: Scene) -> Bool {
+        guard let scene = previewProgram.stagedScene, scene.id == originalScene.id,
+              let item = payload.first, let uuid = UUID(uuidString: item),
+              let source = scene.layers.firstIndex(where: { $0.id == LayerID(uuid) }) else { return false }
+        let destination: Int
+        let group: GroupID?
+        switch row {
+        case .layer(let id):
+            guard let index = scene.layers.firstIndex(where: { $0.id == id }) else { return false }
+            destination = index
+            group = scene.layers[index].groupID
+        case .group(let id):
+            guard let front = scene.layers.lastIndex(where: { $0.groupID == id }) else { return false }
+            destination = source > front ? front + 1 : front
+            group = id
+        }
+        guard source != destination || scene.layers[source].groupID != group else { return false }
+        return dispatcher.execute(.moveLayer(scene.layers[source].id, toIndex: destination,
+                                             group: group, in: scene.id)).error == nil
     }
 
-    /// Dropping a layer onto a row moves it directly in FRONT of that row in
-    /// z-order (display above) and adopts the row's group: dropping onto a
-    /// group member joins that group, onto an ungrouped row ungroups, onto a
-    /// group row enters the group at the front.
-    private func handleDrop(_ payload: [String], onto row: RowID, in scene: Scene) -> Bool {
-        guard let uuidString = payload.first,
-              let uuid = UUID(uuidString: uuidString) else { return false }
-        let dragged = LayerID(uuid)
-        guard scene.layers.contains(where: { $0.id == dragged }) else { return false }
-
-        let targetLayerID: LayerID
-        let targetGroup: GroupID?
-        switch row {
-        case .layer(let layerID):
-            guard layerID != dragged else { return false }
-            targetLayerID = layerID
-            targetGroup = scene.layers.first(where: { $0.id == layerID })?.groupID ?? nil
-        case .group(let groupID):
-            guard let frontmost = scene.members(of: groupID).last else { return false }
-            guard frontmost.id != dragged else { return false }
-            targetLayerID = frontmost.id
-            targetGroup = groupID
-        }
-        guard let targetIndex = postRemovalIndex(of: targetLayerID, removing: dragged, in: scene)
-        else { return false }
-
-        // Skip the command when the drop is a true no-op (same slot, same
-        // group) so it doesn't flag spurious unpublished edits.
-        let sourceIndex = scene.layers.firstIndex(where: { $0.id == dragged }) ?? -1
-        let finalIndex = min(targetIndex + 1, scene.layers.count - 1)
-        let currentGroup = scene.layers.first(where: { $0.id == dragged })?.groupID ?? nil
-        guard finalIndex != sourceIndex || currentGroup != targetGroup else { return false }
-
-        dispatcher.execute(.moveLayer(dragged, toIndex: targetIndex + 1, group: targetGroup, in: nil))
-        return true
+    private func frameFormatBinding(for layer: LayerNode, in scene: Scene,
+                                    requiresSelection: Bool = false) -> Binding<LayerFrameFormat?> {
+        Binding(get: { layer.transform.frameFormat }, set: { format in
+            guard let staged = previewProgram.stagedScene, staged.id == scene.id,
+                  !requiresSelection || sceneStore.selectedLayerIDs == [layer.id],
+                  let current = staged.layers.first(where: { $0.id == layer.id }) else { return }
+            // Choosing a NEW format changes the capture's identity, so the
+            // capture restarts and fits the app's window as it starts.
+            // Re-choosing the CURRENT one (e.g. Fill Program Frame again)
+            // restarts nothing, so fit the window explicitly: that click is
+            // the operator asking for the app to match the frame.
+            if format != nil, current.transform.frameFormat == format, let key = windowSyncKey(for: current) {
+                syncWindow(key)
+            }
+            guard current.transform.frameFormat != format || format == .programFrame else { return }
+            let updated = CanvasGeometry.applyingFrameFormat(format, to: current, canvas: dispatcher.state.activeProfile.canvasSize)
+            guard updated != current.transform else { return }
+            dispatcher.execute(.setLayerTransform(current.id, updated, in: staged.id), coalescing: false)
+        })
     }
 
     // MARK: - Bottom bar
 
     private var bottomBar: some View {
         HStack(spacing: 12) {
-            Menu {
-                // C01 (issue #76): a camera layer binds an existing registry
-                // source (each captures independently through the pool), or
-                // the plain system-default camera — the pre-C01 behavior.
-                Menu("Camera") {
-                    ForEach(sceneStore.sources.filter { $0.payload.isCamera }) { source in
-                        Button(source.name) {
-                            addCameraLayer(boundTo: source)
-                        }
-                    }
-                    if sceneStore.sources.contains(where: { $0.payload.isCamera }) {
-                        Divider()
-                    }
-                    Button("Camera (System Default)") {
-                        dispatcher.execute(.addLayer(.camera(CameraSourcePayload()), in: nil))
-                    }
-                }
-                // C02 (issue #77): a screen layer binds an existing registry
-                // source (each captures independently), or creates a new one
-                // from the display/window/application picker. The plain
-                // system-picker entry keeps the pre-C02 default behavior.
-                Menu("Screen") {
-                    ForEach(sceneStore.sources.filter { $0.payload.isScreen }) { source in
-                        Button(source.name) {
-                            addScreenLayer(boundTo: source)
-                        }
-                    }
-                    if sceneStore.sources.contains(where: { $0.payload.isScreen }) {
-                        Divider()
-                    }
-                    Button("New Screen Source…") {
-                        screenSourcePickerPresented = true
-                    }
-                    Button("Screen (System Picker)") {
-                        dispatcher.execute(.addLayer(.screen(ScreenSourcePayload()), in: nil))
-                    }
-                }
-                Divider()
-                // C09 (issue #163): a syphon layer binds a registered Syphon
-                // source; servers are discovered and registered from the
-                // Sources tab (they can't be picked from a static menu —
-                // the directory is live).
-                Menu("Syphon") {
-                    ForEach(sceneStore.sources.filter { $0.payload.isSyphon }) { source in
-                        Button(source.name) {
-                            addSyphonLayer(boundTo: source)
-                        }
-                    }
-                    if !sceneStore.sources.contains(where: { $0.payload.isSyphon }) {
-                        Button("No Syphon Sources — add one from the Sources tab") {}
-                            .disabled(true)
-                    }
-                }
-                Divider()
-                // A02 (issue #97): a media layer binds a registered media
-                // source (each plays independently through the pool), or
-                // creates one from a user-picked video file.
-                Menu("Media") {
-                    ForEach(sceneStore.sources.filter { $0.payload.isMedia }) { source in
-                        Button(source.name) {
-                            addMediaLayer(boundTo: source)
-                        }
-                    }
-                    if sceneStore.sources.contains(where: { $0.payload.isMedia }) {
-                        Divider()
-                    }
-                    Button("New Media Source…") {
-                        mediaPick = .newSourceAndLayer
-                    }
-                }
-                Divider()
-                // G06 (issue #113): a PDF layer binds a registered
-                // presentation source; decks are imported from the Sources
-                // tab (like Syphon servers, the directory is live).
-                Menu("PDF / Slides") {
-                    ForEach(sceneStore.sources.filter { $0.payload.isPDF }) { source in
-                        Button(source.name) {
-                            addPDFLayer(boundTo: source)
-                        }
-                    }
-                    if !sceneStore.sources.contains(where: { $0.payload.isPDF }) {
-                        Button("No PDF Sources — import one from the Sources tab") {}
-                            .disabled(true)
-                    }
-                }
-                // G08 (issue #115): a browser-overlay widget layer — paste a
-                // URL or pick a local HTML asset in the inspector.
-                Button("Browser Overlay") {
-                    dispatcher.execute(.addLayer(.web(WebSourcePayload()), in: nil))
-                }
-                Divider()
-                // S07: text and shape render now (generated by the compositor).
-                Button("Text") {
-                    dispatcher.execute(.addLayer(.text(TextSourcePayload(text: "Text")), in: nil))
-                }
-                Button("Timer") {
-                    dispatcher.execute(.addLayer(.text(TextSourcePayload(timer: TimerOverlayConfiguration())), in: nil))
-                }
-                Button("Ticker") {
-                    dispatcher.execute(.addLayer(.text(TextSourcePayload(text: "Announcements",
-                        ticker: TickerOverlayConfiguration())), in: nil))
-                }
-                Button("Shape") {
-                    dispatcher.execute(.addLayer(.shape(ShapeSourcePayload()), in: nil))
-                }
-                Divider()
-                // S06: nest another scene as a reusable layer. Cycle/depth
-                // validation is the dispatcher's — a rejection surfaces its
-                // plain-language reason in the diagnostics strip.
-                Menu("Scene") {
-                    ForEach(sceneStore.scenes) { scene in
-                        Button(scene.name) {
-                            dispatcher.execute(.addLayer(.scene(SceneReferencePayload(sceneID: scene.id)), in: nil))
-                        }
-                    }
-                }
-                Divider()
-                // Model-only kinds persist in the graph but the render path
-                // can't paint them yet — listed disabled and clearly marked.
-                ForEach(modelOnlyKinds, id: \.displayName) { payload in
-                    Button("\(payload.displayName) (not rendered yet)") {}
-                        .disabled(true)
-                }
-            } label: {
-                Label("Add Layer", systemImage: "plus")
+            StableLayerMenu(owner: ObjectIdentifier(dispatcher), sceneID: previewProgram.stagedScene?.id,
+                            sources: sceneStore.sources, scenes: sceneStore.scenes) {
+                addLayerMenu
             }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            .help("Add a layer at the front of the scene")
+            .equatable()
+
+            if let scene = previewProgram.stagedScene, sceneStore.selectedLayerIDs.count == 1,
+               let layer = scene.layers.first(where: { sceneStore.selectedLayerIDs.contains($0.id) }),
+               layer.payload.isScreen || layer.payload.isCamera {
+                Picker("Resolution", selection: frameFormatBinding(for: layer, in: scene, requiresSelection: true)) {
+                    Text("Automatic").tag(Optional<LayerFrameFormat>.none)
+                    ForEach(LayerFrameFormat.allCases, id: \.self) { format in
+                        Text(format.label).tag(Optional(format))
+                    }
+                }
+                .pickerStyle(.menu)
+                .lineLimit(1)
+                .disabled(!dispatcher.canExecute(.setLayerTransform(layer.id, layer.transform, in: scene.id)))
+                .accessibilityLabel("Resolution for \(layer.name)")
+                .help("Set this layer’s frame dimensions in Program pixels.")
+            }
 
             Spacer()
 
@@ -698,6 +660,140 @@ struct LayerPanelView: View {
         .padding(.vertical, 8)
     }
 
+    private var addLayerMenu: some View {
+        Menu {
+            // C01 (issue #76): a camera layer binds an existing registry
+            // source (each captures independently through the pool), or
+            // the plain system-default camera — the pre-C01 behavior.
+            Menu("Camera") {
+                ForEach(sceneStore.sources.filter { $0.payload.isCamera }) { source in
+                    Button(source.name) {
+                        addSourceLayer(source)
+                    }
+                }
+                if sceneStore.sources.contains(where: { $0.payload.isCamera }) {
+                    Divider()
+                }
+                Button("Camera (System Default)") {
+                    dispatcher.execute(.addLayer(.camera(CameraSourcePayload()), in: nil))
+                }
+            }
+            Button("Application…") { applicationPickerPresented = true }
+            // C02 (issue #77): a screen layer binds an existing registry
+            // source (each captures independently), or creates a new one
+            // from the display/window/application picker. The plain
+            // system-picker entry keeps the pre-C02 default behavior.
+            Menu("Screen") {
+                ForEach(sceneStore.sources.filter { $0.payload.isScreen }) { source in
+                    Button(source.name) {
+                        addSourceLayer(source)
+                    }
+                }
+                if sceneStore.sources.contains(where: { $0.payload.isScreen }) {
+                    Divider()
+                }
+                Button("New Screen Source…") {
+                    screenSourcePickerPresented = true
+                }
+                Button("Screen (System Picker)") {
+                    dispatcher.execute(.addLayer(.screen(ScreenSourcePayload()), in: nil))
+                }
+            }
+            Divider()
+            // C09 (issue #163): a syphon layer binds a registered Syphon
+            // source; servers are discovered and registered from the
+            // Sources tab (they can't be picked from a static menu —
+            // the directory is live).
+            Menu("Syphon") {
+                ForEach(sceneStore.sources.filter { $0.payload.isSyphon }) { source in
+                    Button(source.name) {
+                        addSourceLayer(source)
+                    }
+                }
+                if !sceneStore.sources.contains(where: { $0.payload.isSyphon }) {
+                    Button("No Syphon Sources — add one from the Sources tab") {}
+                        .disabled(true)
+                }
+            }
+            Divider()
+            // A02 (issue #97): a media layer binds a registered media
+            // source (each plays independently through the pool), or
+            // creates one from a user-picked video file.
+            Menu("Media") {
+                ForEach(sceneStore.sources.filter { $0.payload.isMedia }) { source in
+                    Button(source.name) {
+                        addSourceLayer(source)
+                    }
+                }
+                if sceneStore.sources.contains(where: { $0.payload.isMedia }) {
+                    Divider()
+                }
+                Button("New Media Source…") {
+                    mediaPick = .newSourceAndLayer
+                    mediaImporterPresented = true
+                }
+            }
+            Divider()
+            // G06 (issue #113): a PDF layer binds a registered
+            // presentation source; decks are imported from the Sources
+            // tab (like Syphon servers, the directory is live).
+            Menu("PDF / Slides") {
+                ForEach(sceneStore.sources.filter { $0.payload.isPDF }) { source in
+                    Button(source.name) {
+                        addSourceLayer(source)
+                    }
+                }
+                if !sceneStore.sources.contains(where: { $0.payload.isPDF }) {
+                    Button("No PDF Sources — import one from the Sources tab") {}
+                        .disabled(true)
+                }
+            }
+            // G08 (issue #115): a browser-overlay widget layer — paste a
+            // URL or pick a local HTML asset in the inspector.
+            Button("Browser Overlay") {
+                dispatcher.execute(.addLayer(.web(WebSourcePayload()), in: nil))
+            }
+            Divider()
+            // S07: text and shape render now (generated by the compositor).
+            Button("Text") {
+                dispatcher.execute(.addLayer(.text(TextSourcePayload(text: "Text")), in: nil))
+            }
+            Button("Timer") {
+                dispatcher.execute(.addLayer(.text(TextSourcePayload(timer: TimerOverlayConfiguration())), in: nil))
+            }
+            Button("Ticker") {
+                dispatcher.execute(.addLayer(.text(TextSourcePayload(text: "Announcements",
+                    ticker: TickerOverlayConfiguration())), in: nil))
+            }
+            Button("Shape") {
+                dispatcher.execute(.addLayer(.shape(ShapeSourcePayload()), in: nil))
+            }
+            Divider()
+            // S06: nest another scene as a reusable layer. Cycle/depth
+            // validation is the dispatcher's — a rejection surfaces its
+            // plain-language reason in the diagnostics strip.
+            Menu("Scene") {
+                ForEach(sceneStore.scenes) { scene in
+                    Button(scene.name) {
+                        dispatcher.execute(.addLayer(.scene(SceneReferencePayload(sceneID: scene.id)), in: nil))
+                    }
+                }
+            }
+            Divider()
+            // Model-only kinds persist in the graph but the render path
+            // can't paint them yet — listed disabled and clearly marked.
+            ForEach(modelOnlyKinds, id: \.displayName) { payload in
+                Button("\(payload.displayName) (not rendered yet)") {}
+                    .disabled(true)
+            }
+        } label: {
+            Label("Add Layer", systemImage: "plus")
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("Add a layer at the front of the scene")
+    }
+
     /// Every payload kind the render path cannot composite yet.
     private var modelOnlyKinds: [LayerPayload] {
         [
@@ -707,80 +803,20 @@ struct LayerPanelView: View {
         ]
     }
 
-    // MARK: - Source-bound camera layers (C01, issue #76)
-
-    /// Adds a camera layer bound to `source` at the front of the staged
-    /// scene — fullscreen when the scene has no camera yet, a PIP when one
-    /// is already placed (so the new camera never covers it). Routes through
-    /// `.updateScene` (the dispatcher's lock and undo path) rather than
-    /// `.addLayer`, which would auto-bind the FIRST registered camera source
-    /// — wrong once several camera sources coexist.
-    private func addCameraLayer(boundTo source: SourceDefinition) {
+    private func addSourceLayer(_ source: SourceDefinition) {
         guard var scene = previewProgram.stagedScene else { return }
-        var layer = scene.layers.contains(where: { $0.payload.isCamera })
-            ? LayerNode.cameraPIP(corner: .bottomRight, scale: 0.28, sourceID: source.id)
-            : LayerNode.fullscreenCamera(sourceID: source.id)
-        layer.name = source.name
-        layer.payload = source.payload
+        var layer: LayerNode
+        if source.payload.isCamera && scene.layers.contains(where: { $0.payload.isCamera }) {
+            layer = .cameraPIP(corner: .bottomRight, scale: 0.28, sourceID: source.id)
+            layer.name = source.name
+            layer.payload = source.payload
+        } else {
+            layer = LayerNode(name: source.name, sourceID: source.id, payload: source.payload, transform: .fullscreen)
+        }
         scene.layers.append(layer)
-        dispatcher.execute(.updateScene(scene))
-    }
-
-    // MARK: - Source-bound screen layers (C02, issue #77)
-
-    /// Adds a fullscreen screen layer bound to `source` at the front of the
-    /// staged scene. Routes through `.updateScene` (the dispatcher's lock and
-    /// undo path) rather than `.addLayer`, which would auto-bind the FIRST
-    /// registered screen source — wrong once several screen sources coexist.
-    private func addScreenLayer(boundTo source: SourceDefinition) {
-        guard var scene = previewProgram.stagedScene else { return }
-        var layer = LayerNode.fullscreenScreen(sourceID: source.id)
-        layer.name = source.name
-        layer.payload = source.payload
-        scene.layers.append(layer)
-        dispatcher.execute(.updateScene(scene))
-    }
-
-    // MARK: - Source-bound Syphon layers (C09, issue #163)
-
-    /// Adds a fullscreen layer bound to a registered Syphon `source` at the
-    /// front of the staged scene. Routes through `.updateScene` (the
-    /// dispatcher's lock and undo path), exactly like the camera/screen
-    /// variants.
-    private func addSyphonLayer(boundTo source: SourceDefinition) {
-        guard var scene = previewProgram.stagedScene else { return }
-        let layer = LayerNode(name: source.name, sourceID: source.id,
-                              payload: source.payload, transform: .fullscreen)
-        scene.layers.append(layer)
-        dispatcher.execute(.updateScene(scene))
-    }
-
-    // MARK: - Source-bound media layers (A02, issue #97)
-
-    /// Adds a fullscreen layer bound to a registered media `source` at the
-    /// front of the staged scene. Routes through `.updateScene` (the
-    /// dispatcher's lock and undo path), exactly like the camera/screen/
-    /// syphon variants. Fullscreen = full-frame playout; the user resizes
-    /// the layer for overlay (PIP-style) playout, and the renderer
-    /// aspect-fits either way.
-    private func addMediaLayer(boundTo source: SourceDefinition) {
-        guard var scene = previewProgram.stagedScene else { return }
-        let layer = LayerNode(name: source.name, sourceID: source.id,
-                              payload: source.payload, transform: .fullscreen)
-        scene.layers.append(layer)
-        dispatcher.execute(.updateScene(scene))
-    }
-
-    // MARK: - Source-bound PDF layers (G06, issue #113)
-
-    /// Adds a fullscreen layer bound to a registered PDF `source` at the
-    /// front of the staged scene — the media/Syphon binding pattern.
-    private func addPDFLayer(boundTo source: SourceDefinition) {
-        guard var scene = previewProgram.stagedScene else { return }
-        let layer = LayerNode(name: source.name, sourceID: source.id,
-                              payload: source.payload, transform: .fullscreen)
-        scene.layers.append(layer)
-        dispatcher.execute(.updateScene(scene))
+        if dispatcher.execute(.updateScene(scene)).error == nil {
+            sceneStore.selectedLayerIDs = [layer.id]
+        }
     }
 
     /// Handles the media file picker: registering a new media source and
@@ -796,7 +832,7 @@ struct LayerPanelView: View {
             let source = sceneStore.addSource(SourceDefinition(
                 name: url.deletingPathExtension().lastPathComponent,
                 payload: .media(payload)))
-            addMediaLayer(boundTo: source)
+            addSourceLayer(source)
         case .relink(let sourceID):
             guard let existing = sceneStore.source(withID: sourceID),
                   case .media(var existingPayload) = existing.payload else { return }
@@ -805,12 +841,6 @@ struct LayerPanelView: View {
             existingPayload.fileName = payload.fileName
             sceneStore.relinkSource(sourceID, to: .media(existingPayload))
         }
-    }
-
-    private var mediaPickPresented: Binding<Bool> {
-        Binding(
-            get: { mediaPick != nil },
-            set: { if !$0 { mediaPick = nil } })
     }
 
     // MARK: - Rename alert
@@ -833,6 +863,23 @@ struct LayerPanelView: View {
     }
 }
 
+/// Live capture status updates redraw the outline. Only changes to the choices
+/// themselves should rebuild a menu while AppKit is tracking a submenu.
+private struct StableLayerMenu<Content: View>: View, Equatable {
+    let owner: ObjectIdentifier
+    let sceneID: SceneID?
+    let sources: [SourceDefinition]
+    let scenes: [Scene]
+    @ViewBuilder let content: () -> Content
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.owner == rhs.owner && lhs.sceneID == rhs.sceneID &&
+            lhs.sources == rhs.sources && lhs.scenes == rhs.scenes
+    }
+
+    var body: some View { content() }
+}
+
 /// C10 (issue #79): the CoreGraphics display ID backing an `NSScreen` — the
 /// same stable identifier a `ScreenSourcePayload` pins, so the relink menu
 /// can re-point a display source without ScreenCaptureKit (and without
@@ -840,5 +887,66 @@ struct LayerPanelView: View {
 private extension NSScreen {
     var streamDisplayID: CGDirectDisplayID? {
         deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
+    }
+}
+
+struct LayerAspectRatioChoices: View {
+    let current: LayerFrameFormat?
+    let select: (LayerFrameFormat?) -> Void
+
+    var body: some View {
+        Button { select(nil) } label: {
+            if current == nil { Label("Automatic", systemImage: "checkmark") }
+            else { Text("Automatic") }
+        }
+        ForEach(LayerFrameFormat.allCases.filter { !$0.fixesDimensions }, id: \.self) { format in
+            Button { select(format) } label: {
+                if current == format { Label(format.label, systemImage: "checkmark") }
+                else { Text(format.label) }
+            }
+        }
+    }
+}
+
+/// The leading icon of a layer row. Application captures show the captured
+/// app's own icon (what the user recognizes); everything else, and an app
+/// that isn't installed, uses the payload's SF Symbol.
+private struct LayerRowIcon: View {
+    let payload: LayerPayload
+
+    var body: some View {
+        Group {
+            if let icon = applicationIcon {
+                Image(nsImage: icon)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
+            } else {
+                Image(systemName: payload.systemImage)
+                    .foregroundStyle(.studioSecondary)
+            }
+        }
+        .frame(width: 16, height: 16)
+        .accessibilityHidden(true)
+    }
+
+    private var applicationIcon: NSImage? {
+        guard case .screen(let source) = payload,
+              source.opensApplication == true || source.target == .application,
+              let bundleID = source.applicationBundleID
+        else { return nil }
+        return Self.icon(forBundleID: bundleID)
+    }
+
+    /// Rows redraw on every live capture-status update; resolve each app's
+    /// icon through LaunchServices once. A miss is cached too.
+    @MainActor private static var iconCache: [String: NSImage?] = [:]
+
+    @MainActor private static func icon(forBundleID bundleID: String) -> NSImage? {
+        if let cached = iconCache[bundleID] { return cached }
+        let icon = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
+            .map { NSWorkspace.shared.icon(forFile: $0.path) }
+        iconCache[bundleID] = icon
+        return icon
     }
 }

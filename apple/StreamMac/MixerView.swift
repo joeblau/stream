@@ -73,7 +73,7 @@ struct MixerPanelView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .task { await pollLevels() }
-        .sheet(item: $fxRack) { target in
+        .studioSheet(item: $fxRack) { target in
             ChannelFXRackView(channel: target.channel, title: name(for: target.channel))
         }
         .onAppear {
@@ -233,7 +233,7 @@ struct MixerPanelView: View {
     private func fxButton(for id: AudioChannelID) -> some View {
         let active = dispatcher.state.fxChain(forLabel: id.label).isActive
         return Button("FX") { fxRack = FXRackTarget(channel: id) }
-            .buttonStyle(.bordered)
+            .modifier(StudioGlassButtonStyle(prominent: false))
             .controlSize(.mini)
             .tint(active ? .purple : nil)
             .accessibilityLabel("Audio effects for \(name(for: id))")
@@ -371,7 +371,7 @@ struct MixerPanelView: View {
     private func stripButton(_ title: String, active: Bool, tint: Color,
                              action: @escaping () -> Void) -> some View {
         Button(title, action: action)
-            .buttonStyle(.bordered)
+            .modifier(StudioGlassButtonStyle(prominent: false))
             .controlSize(.mini)
             .tint(active ? tint : nil)
     }

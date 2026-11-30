@@ -571,6 +571,12 @@ final class MediaSourcePlayback: MediaFrameSource, @unchecked Sendable {
 
     // MARK: - Frame + audio pulling (composition engine tick)
 
+    func thumbnailFrame() -> CVPixelBuffer? {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        return retired ? nil : lastVideoBuffer
+    }
+
     /// The composition engines' per-tick read: the frame for the player's
     /// CURRENT item time (the newest decoded frame when playing; the held
     /// frame when paused/ended — the documented last-frame fallback), plus a

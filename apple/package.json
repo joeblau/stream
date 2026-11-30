@@ -2,6 +2,8 @@
   "name": "stream-ios",
   "private": true,
   "scripts": {
-    "stream": "zsh scripts/stream.zsh"
+    "studio": "zsh scripts/studio.zsh",
+    "Studio": "zsh scripts/studio.zsh",
+    "field": "zsh scripts/field.zsh"
   }
 }
