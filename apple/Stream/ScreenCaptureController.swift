@@ -255,9 +255,8 @@ final class ScreenCaptureController: NSObject {
         configuration.capturesAudio = settings.includeAppAudio
         configuration.sampleRate = 48_000
         configuration.channelCount = 2
-        // Bloxwap runs inside Stream's WKWebView, so its effects are current-process
-        // audio. Keep them in the ScreenCaptureKit app-audio track; the microphone
-        // remains a separate track and can still be muted independently.
+        // Keep Stream's own audio in the ScreenCaptureKit app-audio track; the
+        // microphone remains a separate track and can still be muted independently.
         configuration.excludesCurrentProcessAudio = false
 
         let stream = SCStream(filter: filter, configuration: configuration, delegate: output)
