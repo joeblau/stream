@@ -68,7 +68,7 @@ Twitch requested migration opens the provider-issued, validated EventSub URL as-
 DEVELOPER_DIR=/Applications/Xcode-26.6.0.app/Contents/Developer scripts/run_direct_chat_harness.zsh
 DEVELOPER_DIR=/Applications/Xcode-26.6.0.app/Contents/Developer scripts/run_provider_accounts_harness.zsh
 DEVELOPER_DIR=/Applications/Xcode-26.6.0.app/Contents/Developer xcodebuild -project Stream.xcodeproj -scheme StreamCoreTests -destination 'platform=macOS' -only-testing:StreamCoreTests/ProviderAPITests -only-testing:StreamCoreTests/PortableShowTests CODE_SIGNING_ALLOWED=NO test
-DEVELOPER_DIR=/Applications/Xcode-26.6.0.app/Contents/Developer xcodebuild -project Stream.xcodeproj -scheme StreamMac -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO build
+DEVELOPER_DIR=/Applications/Xcode-26.6.0.app/Contents/Developer xcodebuild -project Stream.xcodeproj -scheme Studio -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO build
 ```
 
 The #142 change passed the native manager and account harnesses, 19 provider/portable Core tests, and full native application builds with Xcode 26.6 and 27.2. Injected responses exercise production code; they do not establish live service authorization or delivery.

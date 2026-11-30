@@ -8,9 +8,11 @@ On 2026-10-21, Mac15,8 / M3 Max, macOS 27.2 (26B118), Xcode 27.2 (27B5038j), the
 
 | Actual native exercise | Result |
 | --- | --- |
-| External AX tree, four studio panels | 166 elements initially; Scenes, Preview and program, Chat and Inspector have native names. |
+| External AX tree, three studio panels | Scenes, Preview and program, and Chat have native names; the layer editor sits inside the canvas panel. |
 | Annotation palette | Previously six buttons had empty accessible names and no selected values. Each now announces a distinct color and selected state. Public AX Press selects Blue in the actual annotation store and updates its native value. |
-| Compact Layout toolbar action and 1024×640 content | Chat/Inspector/Settings disappear; Scenes and canvas remain. Take, Record, Preview and Public Go Live retain positive bounds inside the native window. |
+| Settings page | The toolbar Settings toggle covers the columns with the group list and selected group and removes the columns from the AX tree; Done restores them. |
+| Layer editor edge | A drag resizes the editor under the monitors; its named Taller/Shorter actions step it. |
+| Comments toolbar toggle and 1024×640 content | Chat disappears; Scenes and canvas remain. Take, Record, Preview and Public Go Live retain positive bounds inside the native window. |
 | Largest app text setting | Preview-off text grows from 16 to 24 points high in the native tree; the root receives `accessibility1`. Primary production controls remain inside the compact window. |
 | Reduce Motion | The actual root inherits the shipping `studioReduceMotion` environment value. Animation presentation has not been independently visually qualified. |
 | Interface size/contrast controls | Native size slider exposes 20. Public AX Press turns the real contrast preference off and on. |
@@ -18,4 +20,4 @@ On 2026-10-21, Mac15,8 / M3 Max, macOS 27.2 (26B118), Xcode 27.2 (27B5038j), the
 
 The high-contrast appearance is a **reproduced open qualification gap** on this host: `NSAppearance(named: .accessibilityHighContrastDarkAqua)` aliases DarkAqua and the actual root `colorSchemeContrast` remains `standard`, even with the preference enabled through its native control. One owned-HostingView public appearance override produced the same DarkAqua/standard result and was restored immediately. The fixture reports all preceding software results and exits **77 UNQUALIFIED** for this remaining contrast gap. It does not use the underscored SwiftUI contrast setter, a video contrast filter or a system preference change to force a pass.
 
-This evidence does not qualify spoken VoiceOver navigation, all custom canvas actions, every inspector/settings subview, physical keyboard traversal under the operator's accessibility settings, visual contrast ratios, reduced-motion presentation, all display sizes or release signing. Those manual/native gates remain open. An AX tree inspection is not full VoiceOver qualification.
+This evidence does not qualify spoken VoiceOver navigation, all custom canvas actions, every layer-editor/settings subview, physical keyboard traversal under the operator's accessibility settings, visual contrast ratios, reduced-motion presentation, all display sizes or release signing. Those manual/native gates remain open. An AX tree inspection is not full VoiceOver qualification.

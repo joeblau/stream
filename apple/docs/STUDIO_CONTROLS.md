@@ -1,6 +1,6 @@
 # Studio keyboard controls and accessibility
 
-Open **Commands** in the toolbar or press **Shift-Command-P** to search studio
+Press **Shift-Command-P** or open Settings > Keyboard to search studio
 commands. Use arrows to select a result and Return to run it. The palette shows
 current availability and the reason a command cannot run. Commands are checked
 again by the shared dispatcher when invoked.
@@ -34,15 +34,15 @@ commands. Bindings target stable resource IDs; removed guests retain missing
 mappings, and commands resolve against the current admitted connection before
 execution.
 
-Settings > Application offers interface text size, increased interface contrast,
+Settings > General offers interface text size, increased interface contrast,
 and reduced UI motion. Explicit interface captions scale with the text-size
-setting on macOS, including the scene browser, mixer, inspector, chat, settings
+setting on macOS, including the scene browser, layer editor, comments, settings
 and command palette. Contrast uses opaque panel surfaces, borders and legible
 secondary text alongside the native control appearance; media pixels retain
 their original colors. System Reduce Motion also suppresses UI animations. These
-preferences are machine-local. Compact Layout hides chat/inspector on a laptop;
-the toolbar restores panels and its Focus menu moves keyboard focus. The
-inspector uses a menu so every section fits on a narrow panel. Layer rows expose
+preferences are machine-local. The toolbar's Scenes and Comments toggles hide
+or restore the side panels on a laptop; Settings > General restores the default
+layout. Layer rows expose
 named visibility/selection/order actions to VoiceOver. Mixer faders and buttons
 announce their channel, value, and state; rapidly updating meters are excluded
 from the accessibility tree. Chat's Follow New Messages toggle lets a producer
@@ -170,7 +170,7 @@ previously recorded semantic and visual qualification gaps.
 
 ## Show macros
 
-Inspector > Macros creates named ordered sequences from the shared command
+Settings > Macros creates named ordered sequences from the shared command
 catalog. Edit a step's delay, condition and Stop/Continue failure policy, and
 move steps with keyboard buttons. Preview / Run lists every step and its current
 availability before running. Future steps are checked again at execution time;

@@ -1,6 +1,6 @@
 # External display output
 
-The outputs inspector offers Program (including composed overlays), Clean Program
+Settings > Outputs offers Program (including composed overlays), Clean Program
 (the taken scene without global overlays or annotations), a saved destination's
 canvas, and the taken secondary layout. External output is an optional,
 borderless, non-key video surface. It creates no audio output or publisher.
@@ -117,7 +117,7 @@ Cancellation revokes the clean-render permit synchronously and retains its
 reservation until `CompositionEngine.removeSink` acknowledges teardown. A fast
 stop/restart cannot make in-flight composition disappear from accounting. New
 secondary-monitor demand can revoke the optional external Clean surface, with
-the actual budget reason shown in the outputs inspector.
+the actual budget reason shown in Settings > Outputs.
 
 `CompositorWorkloadBudget` is the shared production preflight policy. Focused
 native tests check the exact ceiling, qualification refusal, later-secondary

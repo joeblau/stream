@@ -2,7 +2,7 @@
 
 The embedded Guests panel exposes mute and monitor solo for the current ready
 connection. Both edit the existing persisted mixer document through
-StudioCommandDispatcher, using the same channel as the Mixer inspector. There
+StudioCommandDispatcher, using the same channel as Settings > Mixer. There
 is no separate guest gain, mute or solo state. Mute affects the guest channel;
 solo affects private Monitor after Monitor admission and leaves Program
 unchanged. A saved solo for a guest without Monitor permission grants no route

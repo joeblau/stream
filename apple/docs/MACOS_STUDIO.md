@@ -17,61 +17,20 @@ build's downloaded artifacts and retains the other architecture's slice.
 CI builds the
 desktop app and runs the shared logic suite on Apple Silicon and Intel hosted
 macOS 26 runners; the existing iOS simulator job is retained. Unsigned local
-validation uses `xcodebuild -scheme StreamMac -destination 'platform=macOS'
+validation uses `xcodebuild -scheme Studio -destination 'platform=macOS'
 CODE_SIGNING_ALLOWED=NO build`.
 
-## Shows, profiles, and storage
+## Studio workspace
 
-The toolbar's show name opens the embedded project browser. Create, rename,
-duplicate, or archive shows; create independent or duplicated profiles. Selecting
-a show stages it. Apply stops local preview and reconstructs the studio only
-after publishing, recordings, guest video return and device outputs stop and
-release their resources. Creating or duplicating a show leaves the
-active output untouched. Local shows need no account.
+Studio opens one persistent workspace containing your scenes, assets, mixer settings, source selections and destinations. Fresh installations store it in the app’s Application Support folder under `StreamStudio/Studio`. Upgrades reopen the previously active workspace in its existing directory so linked files and Keychain credentials keep working.
 
-Desktop data lives in the app's Application Support `StreamStudio` folder:
-`Projects/<project UUID>/<profile UUID>`. Each profile owns scenes, overlays,
-assets, mixer settings, source selections, destination metadata, shortcuts,
-annotations, and presentation state. Device identities are references that can
-need repair on another Mac. Permissions, interface preferences, global shortcut
-consent, and installed adapters belong to the Mac. Destination secrets belong
-to stable IDs in Keychain, not project JSON. The older desktop App Group files
-are copied once without removing them; desktop settings then use a separate
-versioned file and Keychain service. The iOS app keeps its original settings
-store and publishing policy.
-
-Backup History previews valid scene snapshots and restores one explicitly while
-outputs are stopped. Up to 20 previous valid versions are retained per saved
-document. Atomic saves leave either the previous or new complete JSON. Corrupt
-or newer scene documents retain their original bytes in a quarantine backup.
-An unreadable scene file offers the last valid backup in an attached recovery
-sheet; accepting it restores the previewed scene names without starting outputs.
-Catalog recovery requires explicitly accepting the recovered catalog. Assets
-are not duplicated on every autosave.
-
-Export Show writes a versioned `.streamshow` package with SHA-256 file checks.
-Choose the selected scene (including nested scene dependencies) or the whole
-profile, and whether to include readable library media and files used by media
-sources, sound pads, playlists, scene sounds, and stinger transitions. Export
-registers those file references in its package snapshot without changing the
-active profile. Without media, import
-keeps repairable asset entries. Stream keys, credentials, remote widget URLs,
-machine device selections, and sandbox bookmarks are omitted. Account and PTZ
-configuration are not included. Finder opening, a package dropped onto Shows and Profiles, and the Import Show button show
-a preview; import creates a separate show, remaps IDs, then stages it for Apply.
-Mixed drops select the single package; multiple packages show an error. A delayed
-drop cannot replace a newer selection. Import refuses a package changed since
-its preview. Relink missing sources/assets and configure destinations before production.
-Copied HTML/media can contain the producer's own content.
-Native file delivery and sandbox/restart evidence, including the remaining
-picker and physical gesture limits, are documented in
-[Portable show native entry](PORTABLE_SHOW_NATIVE_ENTRY.md).
+**File → Starter Scenes** adds an editable scene from a template. **File → Scene Backup History** lets you review and restore a previous scene document when outputs are stopped. Studio retains up to 20 valid versions and offers a recovery sheet if the current scene document becomes unreadable.
 
 ## Desktop and shared boundaries
 
 | Owner | Responsibility |
 | --- | --- |
-| `StreamMac` | Retained show/profile runtime, versioned desktop persistence, machine-scoped bookmarks/consent, macOS capture adapters, mixer/control integration, scene compositor, recording/output orchestration and embedded UI |
+| `StreamMac` | Persistent studio runtime, versioned desktop persistence, machine-scoped bookmarks/consent, macOS capture adapters, mixer/control integration, scene compositor, recording/output orchestration and embedded UI |
 | `StreamCore` | Cross-platform serializable models, protocol/credential primitives, validation, telemetry/adaptive policy and reusable Apple media/audio utilities behind their supported platform APIs |
 | `StreamBroadcast` | Existing process-independent publisher adapters, network recovery and raw-sample encoding; compiled into the app targets without importing desktop UI/capture adapters |
 | iOS `Stream` | Its existing settings store, screen-capture lifecycle and publishing UI/policy; it does not compile `StreamMac` or link its Syphon/AppKit adapters |
@@ -85,11 +44,34 @@ Unknown/corrupt desktop documents are preserved. Shared tests, retained iOS
 simulator checks and native desktop lifecycle/media fixtures verify these
 boundaries; real provider acceptance is a separate transport qualification.
 
+## Window layout
+
+The studio window has three columns: scenes on the left, the screen with the
+layer list in the middle, and comments on the right. The screen is Program,
+what you are sending; scene selections and edits apply to it immediately. There
+is no Preview monitor, Take or Revert in the studio. The layer list under the
+screen shows the scene's layers; its Properties button opens the scene and
+selected-layer settings, and its top edge drags to resize it. Annotation tools,
+colors and visibility are in the Annotate menu. The toolbar's Scenes and
+Comments toggles hide either side column.
+
+Guides that describe Preview, Take, Revert or turning Direct Live Editing off
+describe the earlier staged workflow. Its commands remain for external
+controllers, but the studio keeps direct-live editing on.
+
+Open **Studio → Settings…** or press **⌘,** to open the settings sheet. Choose a group on the left to edit its settings on the right. The groups are General, Sources, Capture Privacy, Assets,
+Transitions, Destinations, Video, Outputs, Audio, Mixer, Sound, Comments,
+Guests, Macros, Keyboard, Controllers, Diagnostics and Help. Done or Escape
+returns to the studio. Video, Audio and Capture Privacy edits wait for Apply;
+the other groups act as they are changed. The secondary canvas is in
+Settings > Outputs, the camera switcher in Settings > Sources, and preflight
+in Settings > Destinations.
+
 ## Production
 
 Grant camera and microphone access when requested. Screen capture uses the
 system picker and Screen Recording permission; denied access can be repaired in
-System Settings. The Sources inspector adds cameras, screen selections, media,
+System Settings. Settings > Sources adds cameras, screen selections, media,
 PDFs, Syphon feeds, and web overlays. Capture resources are shared by their
 stable identities and unavailable sources show inline health.
 See [native source failover qualification](SOURCE_FAILOVER_NATIVE.md) for measured
@@ -316,7 +298,7 @@ The sidebar and Settings share one runtime-owned Restream session. Configure the
 
 Filter by platform, destination, author or event type; search author/message text and favorite messages. Queue a message and use Previous/Next to select it. Selection remains independent of the displayed comment. Disable Follow to retain a reading anchor while messages arrive; the feed is bounded to 1,000 messages, 200 favorites and 100 queued items.
 
-Create a Comment Slot in the staged scene, choose it, and use Show or drag a normalized message onto it. Hide changes staged visibility. Take publishes those changes; Direct Live Editing applies them immediately. Resize and style the layer in the inspector. Complete long/Unicode text uses fitted pages rather than clipping; Previous/Next Page stages the selected page and Take publishes it. The full message remains in the queue and scene payload.
+Create a Comment Slot in the staged scene, choose it, and use Show or drag a normalized message onto it. Hide changes staged visibility. Take publishes those changes; Direct Live Editing applies them immediately. Resize and style the layer in the layer editor. Complete long/Unicode text uses fitted pages rather than clipping; Previous/Next Page stages the selected page and Take publishes it. The full message remains in the queue and scene payload.
 
 Avatar is off by default. When enabled, Show loads only an available supported public provider image with bounded ephemeral fetching; completion still follows the Preview/Take policy. Missing metadata reports a warning, and saved scenes do not preserve avatar URLs or image bytes. Plain emote text remains intact. Optional static Twitch emote tiles use the authorized shared reader and bounded image loading; enable them explicitly, stage the tile, then Take. Animated and inline image emotes remain unavailable. See [static Twitch emotes](STATIC_TWITCH_EMOTES.md). Audience Events adds supported type filters, local text-card palettes and default-off manual alert promotion into a separate staged slot; Take publishes each card/page/hide with Direct Live Editing off. See [audience event cards](AUDIENCE_EVENTS.md). Supported send/reply/delete controls require their actual granted scopes and ownership. YouTube threaded replies and unauthorized moderation remain disabled. Per-provider viewer readings expire or become unavailable; no synthetic zero or remote LIVE state is inferred. The queue is session-local; only slot IDs persist with the profile. Authorized live feeds, avatar delivery and audience visibility still need acceptance.
 

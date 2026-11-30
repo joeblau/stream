@@ -60,8 +60,8 @@ Reproduce from the repository root after generating the Xcode project:
 cd apple
 xcodegen generate
 xcodebuild test -project Stream.xcodeproj -scheme StreamCoreTests -destination 'platform=macOS' -derivedDataPath build/mac CODE_SIGNING_ALLOWED=NO -skipPackagePluginValidation
-xcodebuild build -project Stream.xcodeproj -scheme StreamMac -destination 'platform=macOS' -derivedDataPath build/mac CODE_SIGNING_ALLOWED=NO -skipPackagePluginValidation
-python3 scripts/validate_desktop_distribution.py build/mac/Build/Products/Debug/StreamMac.app
+xcodebuild build -project Stream.xcodeproj -scheme Studio -destination 'platform=macOS' -derivedDataPath build/mac CODE_SIGNING_ALLOWED=NO -skipPackagePluginValidation
+python3 scripts/validate_desktop_distribution.py build/mac/Build/Products/Debug/Stream.app
 STREAM_CORE_FRAMEWORK_DIR="$PWD/build/mac/Build/Products/Debug" zsh scripts/run_guest_preparation_harness.zsh
 zsh scripts/run_studio_workspace_harness.zsh
 zsh scripts/run_local_shortcut_harness.zsh

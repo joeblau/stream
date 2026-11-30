@@ -87,7 +87,7 @@ does not include captured media, credentials, source/output titles, endpoint
 URLs, device labels or arbitrary error messages. Source/output/audio identifiers
 receive fresh pseudonyms per export; matching events, source PCM clocks and audio counters remain
 correlatable within that export. Unknown state/kind text is replaced with a
-fixed identifier. The live inspector retains its original identifiers and names.
+fixed identifier. The live Settings > Diagnostics view retains its original identifiers and names.
 
 Export retains at most 256 sources, 64 outputs, 256 audio keys per counter/clock collection and
 the last 256 lifecycle events. JSON must fit within 1 MiB or saving fails with

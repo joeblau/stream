@@ -3,7 +3,7 @@
 ## Camera (#172)
 
 Stream ships the source for a public Core Media I/O camera system extension,
-embedded at `StreamMac.app/Contents/Library/SystemExtensions/`. It publishes
+embedded at `Stream.app/Contents/Library/SystemExtensions/`. It publishes
 **Stream Studio Camera** with a stable device UUID and two source formats:
 1280 × 720 and 1920 × 1080, BGRA, 30 fps. Camera clients choose the source
 format. The studio independently chooses its input format and composed Program
@@ -105,7 +105,7 @@ apple/scripts/run_studio_virtual_camera_harness.zsh
 DEVELOPER_DIR=/Applications/Xcode-26.6.0.app/Contents/Developer \
   apple/scripts/run_studio_virtual_camera_harness.zsh
 xcodegen generate --spec apple/project.yml
-xcodebuild -project apple/Stream.xcodeproj -scheme StreamMac \
+xcodebuild -project apple/Stream.xcodeproj -scheme Studio \
   -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO build
 ```
 

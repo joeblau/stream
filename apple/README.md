@@ -1,6 +1,11 @@
 # Stream
 
-For the desktop studio, build the **StreamMac** scheme. See the
+Stream ships as two apps, both shown to users as **Stream**: the desktop studio
+(Xcode target/scheme `Studio`, sources in `StreamMac/`, builds `Stream.app`) and
+the iPhone field camera (target/scheme `Field`, sources in `Stream/`).
+
+For the desktop studio, build the **Studio** scheme, or run `bun studio`
+to build an unsigned Debug copy, install it at `/Applications/Stream.app`, and launch it from there. See the
 [macOS workflow, projects, transfer, and distribution guide](docs/MACOS_STUDIO.md).
 
 The [macOS task inventory](docs/MACOS_TASK_STATUS.json) records the remaining
@@ -57,7 +62,7 @@ cd apple
 xcodegen generate
 xcodebuild \
   -project Stream.xcodeproj \
-  -scheme Stream \
+  -scheme Field \
   -sdk iphoneos \
   -destination 'generic/platform=iOS' \
   CODE_SIGNING_ALLOWED=NO \
@@ -70,11 +75,11 @@ With one paired physical iPhone connected and unlocked, build, install, and
 launch the app with:
 
 ```bash
-bun stream
+bun field
 ```
 
 If more than one iPhone is available, select one explicitly with
-`STREAM_DEVICE_ID=<UDID> bun stream`.
+`STREAM_DEVICE_ID=<UDID> bun field`.
 
 ## Configure a stream
 
@@ -134,7 +139,7 @@ See the repository license.
 
 ### Destination management and preflight
 
-The Destinations inspector and embedded connection settings share a native draft editor. Create, name, duplicate or remove RTMP, RTMPS, SRT caller and experimental WHIP destinations; select the program canvas or an independent output size/frame rate, codec, bitrate and enabled state. Apply Destinations saves metadata in the active desktop project and connection credentials in machine Keychain accounts addressed by stable UUID. Duplicates start disabled. Legacy per-protocol credentials migrate once, preserving the iOS slots. Endpoint URLs (including query tokens), stream keys and SRT passphrases never enter project JSON.
+Settings > Destinations is a native draft editor. Create, name, duplicate or remove RTMP, RTMPS, SRT caller and experimental WHIP destinations; select the program canvas or an independent output size/frame rate, codec, bitrate and enabled state. Apply Destinations saves metadata in the active desktop project and connection credentials in machine Keychain accounts addressed by stable UUID. Duplicates start disabled. Legacy per-protocol credentials migrate once, preserving the iOS slots. Endpoint URLs (including query tokens), stream keys and SRT passphrases never enter project JSON.
 
 Each destination has its own acknowledged connection state and Start/Stop/Retry actions. Bounded video/audio ingress prevents a stalled endpoint from holding up other endpoints or recording. Public Go Live starts enabled destinations, supports partial success, and caps sessions at ten subject to tested uplink/session budgets. Default adaptive publishing reserves one encoder per destination. The explicit **Share compatible H.264/AAC encoders (fixed profiles)** option reuses actual compressed samples across matching RTMP/RTMPS/SRT outputs on one canvas. Shared profiles stay fixed; an individual transport cannot reduce the group's bitrate or frame rate. WHIP, other codecs, unsupported fixed settings and recording remain separate. The estimate and studio's four-encoder budget count active/finalizing owners; sharing does not reduce network bandwidth. See [encoded sharing and native/local transport evidence](docs/ENCODED_SHARING.md). HEVC on RTMP requires an explicitly verified enhanced ingest; WHIP is H.264/Opus and currently cannot set a bearer Authorization header.
 
@@ -159,7 +164,7 @@ Validated on Mac15,8, macOS 27.0.1 (26A434): the native injected harness exercis
 
 ### Clean output on external displays
 
-The Destinations inspector includes External Display Output: select a system-visible external display, clean program video or a saved destination canvas, and fit/letterbox or fill/crop framing. A borderless, mouse-transparent, non-key AppKit window contains only video; all production controls stay in the studio. Built-in screens and the display hosting the studio are excluded. AirPlay works when macOS exposes it as a separate desktop display: enable the separate/extended display through [macOS Displays settings](https://support.apple.com/en-gb/guide/mac-help/mchlb5f905a1/mac), then refresh the picker. Enumeration follows [NSScreen](https://developer.apple.com/documentation/appkit/nsscreen); Stream does not connect to an AirPlay receiver directly.
+Settings > Outputs includes External Display Output: select a system-visible external display, clean program video or a saved destination canvas, and fit/letterbox or fill/crop framing. A borderless, mouse-transparent, non-key AppKit window contains only video; all production controls stay in the studio. Built-in screens and the display hosting the studio are excluded. AirPlay works when macOS exposes it as a separate desktop display: enable the separate/extended display through [macOS Displays settings](https://support.apple.com/en-gb/guide/mac-help/mchlb5f905a1/mac), then refresh the picker. Enumeration follows [NSScreen](https://developer.apple.com/documentation/appkit/nsscreen); Stream does not connect to an AirPlay receiver directly.
 
 This is an independent program subscriber, with a capacity-one compositor queue and one pending presentation image. Conversion runs off-main in sRGB; selecting a destination canvas aspect-fits program pixels onto an opaque black canvas, capped at 4096 pixels per dimension / 60 fps. Presentation uses the main common-mode run loop at the lower of source and display rates, skips missed ticks, and displays the newest image. Display rearrangement updates the window frame without a resubscription; disconnect, studio relocation onto the output display, sleep or studio close stops the feed. Reconnection never starts it automatically. Stopping this optional surface leaves publishing and recording untouched. It produces no encoded file or audio track.
 
@@ -173,9 +178,9 @@ Validated on Mac15,8, macOS 27.0.1 (26A434) using injected display topology: sta
 
 ### Session recovery after interruption
 
-Session Recovery in the main transport bar offers prior-run context for explicit review. Machine-local `SessionRecovery/current.v1.json` and `pending.v1.json` retain project/profile IDs, program and staged scene IDs, staged layer geometry/visibility/order and registered source references, active publishing UUIDs, paused media/page positions, and actual recording session/segment IDs, basenames and marker seconds. They exclude endpoints, keys, headers, bookmarks, paths, raw scene payloads, marker titles and command history. The selected recorder folder's real journals provide segment context; missing/unreadable inventory stays unverified. Writer I/O is serialized off media paths, burst edits coalesce into one newest snapshot, files are atomic and capped at 1 MiB, and an unresolved prior review survives a second interruption. Late prior-runtime checkpoints cannot replace the selected project/profile.
+Machine-local `SessionRecovery/current.v1.json` and `pending.v1.json` retain project/profile IDs, program and staged scene IDs, staged layer geometry/visibility/order and registered source references, active publishing UUIDs, paused media/page positions, and actual recording session/segment IDs, basenames and marker seconds. They exclude endpoints, keys, headers, bookmarks, paths, raw scene payloads, marker titles and command history. The selected recorder folder's real journals provide segment context; missing/unreadable inventory stays unverified. Writer I/O is serialized off media paths, burst edits coalesce into one newest snapshot, files are atomic and capped at 1 MiB, and an unresolved prior review survives a second interruption. Late prior-runtime checkpoints cannot replace the selected project/profile.
 
-Restore Local Context selects/validates the matching project/profile through the workspace, restores available saved scenes and staged numeric edits, and seeks local media while holding autoplay until a new operator Play/Restart. Missing scene/layer/media references require project backup review or relinking. New/deleted layers, source payload edits, text and effects cannot be reconstructed from this deliberately narrow journal. Recording Library inspects actual tracks and can export a finalized copy of recoverable media; recovery never overwrites an original recording. Public streams, recording, cues, macros and destructive commands never auto-start or replay. Provider event APIs are unavailable: local acknowledged connection IDs are known, but remote ended/reconnectable status and event IDs remain unknown unless a future provider integration supplies verified facts.
+Recording Library inspects actual tracks and can export a finalized copy of recoverable media; recovery never overwrites an original recording. Public streams, recording, cues, macros and destructive commands never auto-start or replay. Provider event APIs are unavailable: local acknowledged connection IDs are known, but remote ended/reconnectable status and event IDs remain unknown unless a future provider integration supplies verified facts.
 
 Run `zsh apple/scripts/run_session_recovery_harness.zsh`. On Mac15,8/macOS 27.0.1 (26A434), the shipping native coordinator/store and actual recording-journal reader passed interrupted and second-restart tests, explicit-only restoration, 100-edit burst coalescing, selected-context isolation, conservative recording shutdown, corrupt-document preservation, exact segment/marker identity and timing, credential/title/path redaction, selected-profile inventory and directory-grant lifetime. Five StreamCore tests cover schema limits, duplicate IDs, redaction, review policy, unknown versus ended/reconnectable states and delayed-load autoplay suppression. This injected evidence does not claim a killed GUI-process recovery, physical disk loss or real provider event recovery.
 
