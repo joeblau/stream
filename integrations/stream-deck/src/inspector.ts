@@ -5,8 +5,8 @@ import type { JsonValue } from "@elgato/utils";
 // was reinstalled never hears back and sits at "Connecting…". Any message from
 // an inspector proves it is open, so remember that action and address it
 // directly over the SDK's own Stream Deck connection (not exported by the
-// package; pinned SDK 3.0.1).
-import { connection } from "../node_modules/@elgato/streamdeck/dist/plugin/connection.js";
+// package; pinned SDK 3.0.8).
+import { connection } from "../node_modules/@elgato/streamdeck/dist/connection.js";
 
 type InspectorAction = { readonly id: string; readonly manifestId: string; getSettings(): Promise<JsonValue> };
 let announced: InspectorAction | undefined;
