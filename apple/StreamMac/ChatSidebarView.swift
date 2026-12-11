@@ -105,7 +105,7 @@ struct ChatSidebarView: View {
             Divider()
             messageStream
         }
-        .frame(minWidth: 260, idealWidth: 330)
+        .frame(maxWidth: .infinity)
         .onDisappear { coordinator.retainReadingPosition(nil) }
         .studioSheet(item: $composeRequest) { request in
             if let manager = coordinator.directChat {

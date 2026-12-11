@@ -18,6 +18,15 @@ struct StudioWindowSplit<Sidebar: View, Canvas: View, Inspector: View, Transport
         return controller
     }
 
+    /// The columns always fill the space the window offers. Left to measure
+    /// itself, the split reports the sum of its columns' current widths, so
+    /// dragging a divider shrinks the whole view inside the window instead of
+    /// trading width between two columns.
+    func sizeThatFits(_ proposal: ProposedViewSize, nsViewController: StudioSplitController,
+                      context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions(by: CGSize(width: 1440, height: 900))
+    }
+
     func updateNSViewController(_ controller: StudioSplitController, context: Context) {
         let environment = context.environment
         controller.sidebarHost.rootView = AnyView(sidebar.environment(\.self, environment))
@@ -47,6 +56,9 @@ final class StudioSplitController: NSSplitViewController, NSToolbarDelegate {
     private lazy var scenesItem = NSSplitViewItem(sidebarWithViewController: paneContainer(for: sidebarHost))
     private lazy var inspectorItem = NSSplitViewItem(inspectorWithViewController: paneContainer(for: inspectorHost))
     private var targetVisibility: (scenes: Bool, inspector: Bool)?
+    /// Show and hide animations in flight. Their intermediate states are not
+    /// the user collapsing a column by hand.
+    private var visibilityChanges = 0
     private let studioToolbar = NSToolbar(identifier: "studio.window")
     private enum Item {
         static let scenes = NSToolbarItem.Identifier("studio.scenes")
@@ -87,9 +99,11 @@ final class StudioSplitController: NSSplitViewController, NSToolbarDelegate {
         addSplitViewItem(scenesItem)
         let center = NSSplitViewItem(viewController: paneContainer(for: canvasHost))
         center.minimumThickness = 480
+        center.holdingPriority = NSLayoutConstraint.Priority(249)
         addSplitViewItem(center)
-        inspectorItem.minimumThickness = 260
-        inspectorItem.maximumThickness = 420
+        inspectorHost.sizingOptions = []
+        inspectorItem.minimumThickness = 250
+        inspectorItem.maximumThickness = NSSplitViewItem.unspecifiedDimension
         inspectorItem.preferredThicknessFraction = 0.21
         inspectorItem.canCollapse = true
         inspectorItem.collapseBehavior = .preferResizingSiblingsWithFixedSplitView
@@ -97,6 +111,14 @@ final class StudioSplitController: NSSplitViewController, NSToolbarDelegate {
         studioToolbar.delegate = self
         studioToolbar.displayMode = .iconOnly
         studioToolbar.centeredItemIdentifiers = [Item.transport]
+    }
+
+    override func splitView(_ splitView: NSSplitView, effectiveRect proposedEffectiveRect: NSRect,
+                            forDrawnRect drawnRect: NSRect, ofDividerAt dividerIndex: Int) -> NSRect {
+        let rect = super.splitView(splitView, effectiveRect: proposedEffectiveRect,
+                                   forDrawnRect: drawnRect, ofDividerAt: dividerIndex)
+        guard dividerIndex == 1, !inspectorItem.isCollapsed, !rect.isEmpty else { return rect }
+        return rect.union(drawnRect.insetBy(dx: -4, dy: 0))
     }
 
     override func viewDidAppear() {
@@ -114,17 +136,48 @@ final class StudioSplitController: NSSplitViewController, NSToolbarDelegate {
         let previous = targetVisibility
         guard previous?.scenes != scenes || previous?.inspector != inspector else { return }
         targetVisibility = (scenes, inspector)
+        visibilityChanges += 1
         if previous != nil, !reduceMotion, view.window?.isVisible == true {
-            NSAnimationContext.runAnimationGroup { context in
+            NSAnimationContext.runAnimationGroup({ context in
                 context.duration = 0.25
                 context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
                 if previous?.scenes != scenes { scenesItem.animator().isCollapsed = !scenes }
                 if previous?.inspector != inspector { inspectorItem.animator().isCollapsed = !inspector }
-            }
+            }, completionHandler: { [weak self] in
+                Task { @MainActor in self?.visibilityChanges -= 1 }
+            })
         } else {
             scenesItem.isCollapsed = !scenes
             inspectorItem.isCollapsed = !inspector
+            visibilityChanges -= 1
         }
+        updateToolbar(scenes: scenes, inspector: inspector)
+    }
+
+    /// Dragging a divider to the window's edge collapses its column, and
+    /// dragging back from the edge reopens it. The toolbar button, its tooltip
+    /// and the saved setting follow what is on screen.
+    override func splitViewDidResizeSubviews(_ notification: Notification) {
+        super.splitViewDidResizeSubviews(notification)
+        guard visibilityChanges == 0, let target = targetVisibility, view.window?.isVisible == true,
+              target.scenes == scenesItem.isCollapsed || target.inspector == inspectorItem.isCollapsed else { return }
+        // Leave this layout pass before changing what the window shows.
+        DispatchQueue.main.async { [weak self] in self?.adoptDraggedVisibility() }
+    }
+
+    private func adoptDraggedVisibility() {
+        guard visibilityChanges == 0, let target = targetVisibility, view.window?.isVisible == true else { return }
+        let actual = (scenes: !scenesItem.isCollapsed, inspector: !inspectorItem.isCollapsed)
+        guard actual != target else { return }
+        // Recorded first, so the change that comes back from the window's
+        // state finds the columns already where it wants them.
+        targetVisibility = actual
+        updateToolbar(scenes: actual.scenes, inspector: actual.inspector)
+        if actual.scenes != target.scenes { setScenesVisible(actual.scenes) }
+        if actual.inspector != target.inspector { setInspectorVisible(actual.inspector) }
+    }
+
+    private func updateToolbar(scenes: Bool, inspector: Bool) {
         if view.window?.toolbar === studioToolbar {
             let addIndex = studioToolbar.items.firstIndex { $0.itemIdentifier == Item.add }
             if !scenes, let addIndex {
