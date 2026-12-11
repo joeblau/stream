@@ -81,7 +81,7 @@ healthy encoded media or independent network outputs.
 
 ## Export boundary
 
-**Export Diagnostics…** saves JSON containing configuration geometry, derived
+**Settings > Diagnostics > Diagnostics File > Export…** saves JSON containing configuration geometry, derived
 capabilities, counters, machine/OS information and recent lifecycle events. It
 does not include captured media, credentials, source/output titles, endpoint
 URLs, device labels or arbitrary error messages. Source/output/audio identifiers

@@ -1,18 +1,19 @@
 import AppKit
 import SwiftUI
 
-/// A06 (issue #118): the app-audio source registry UI, embedded in the
-/// Sources inspector tab. Every row is a project-level `SourceDefinition`
-/// whose payload names a running application (by bundle ID) or the
-/// whole-system mix; rows show the live capture status from
-/// `CaptureSourcePool` (capturing / idle / missing / error, keyed by the
-/// source's payload identity) and offer enable/disable, rename, retarget,
-/// and remove.
+/// A06 (issue #118): Sources › Application Audio in Settings — the app-audio
+/// source registry as one grouped-form section. Every source is a
+/// project-level `SourceDefinition` whose payload names a running application
+/// (by bundle ID) or the whole-system mix. Its row is the switch that turns
+/// capture on and off, with the live capture status from `CaptureSourcePool`
+/// (capturing / idle / missing / error, keyed by the source's payload
+/// identity); beneath it sit what it captures (retarget), any capture
+/// problem, and Rename and Remove.
 ///
 /// Unlike screen sources, demand is REGISTRATION-based: an enabled source
 /// captures regardless of which scene is staged or program (gated only by
 /// the W02 pipeline), so its A04 mixer strip and level survive every scene
-/// switch. Levels are mixer-owned (the mixer tab's fader/mute); scene
+/// switch. Levels are mixer-owned (the mixer's fader/mute); scene
 /// `AudioBinding`s never address app-audio channels.
 ///
 /// Registry edits are IMMEDIATE (the C02/S05 semantics): add/rename/
@@ -49,41 +50,66 @@ struct AppAudioSourcesSectionView: View {
         sceneStore.sources.filter { $0.payload.isAppAudio }
     }
 
+    /// A source's own rows sit in from its name, level with the title beside
+    /// the icon.
+    private var subRowInset: CGFloat { StudioSettingsMetrics.rowTile + 10 }
+
     var body: some View {
-        Section {
-            if permissions.status(for: .screenCapture) != .granted {
-                Label(permissions.status(for: .screenCapture) == .unavailable
-                        ? "App audio availability could not be checked." : "App audio capture needs Screen Recording permission.",
-                      systemImage: "exclamationmark.shield.fill")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                if permissions.status(for: .screenCapture) == .unavailable {
-                    Button("Check Again") { Task { await permissions.probeScreenAccess() } }.font(.caption)
-                } else {
-                    Button("Open Screen Recording Settings…") { permissions.openSystemSettings(for: .screenCapture) }
-                        .font(.caption)
-                }
+        if permissions.status(for: .screenCapture) != .granted {
+            Section {
+                permissionRow
             }
+        }
+        SettingsSection("Application Audio", footer: footer) {
             if appAudioSources.isEmpty {
-                Text("No app audio sources yet. Add one to capture an application's sound — or the whole-system mix — independently of any screen scene.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                SettingsEmptyRow("No application audio yet.")
             }
             ForEach(appAudioSources) { source in
-                sourceRow(source)
+                sourceRows(source)
             }
-            if showsDoubleAudioFootnote {
-                Text("A screen source that also captures audio can double with app audio. Turn off audio in that screen source's Privacy options, or mute one of the two in the Mixer tab.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            addRow
+        }
+    }
+
+    /// App audio rides on screen capture, so it needs the Screen Recording
+    /// permission; the row says so and offers the repair.
+    private var permissionRow: some View {
+        let unavailable = permissions.status(for: .screenCapture) == .unavailable
+        return LabeledContent {
+            if unavailable {
+                Button("Check Again") { Task { await permissions.probeScreenAccess() } }
+            } else {
+                Button("Open System Settings…") { permissions.openSystemSettings(for: .screenCapture) }
             }
-            Button {
-                pickerMode = .add
-            } label: {
-                Label("Add App Audio Source…", systemImage: "plus")
-            }
-        } header: {
-            Text("App Audio")
+        } label: {
+            SettingsNotice(unavailable
+                           ? "Stream couldn't check whether application audio can be captured."
+                           : "Capturing application audio needs Screen Recording permission.",
+                           systemImage: "exclamationmark.shield.fill")
+        }
+    }
+
+    /// When capture runs and where the sound goes, then — only while it
+    /// applies — the general double-audio guidance.
+    private var footer: String {
+        var sentences = [
+            "Application audio is captured whenever the preview, a stream or a recording is running, whichever scene is showing. Each source that is turned on has its own channel in the Mixer."
+        ]
+        if showsDoubleAudioFootnote {
+            sentences.append("A screen source that includes app audio can play the same sound twice. Turn off App Audio in that screen source's Privacy settings, or mute one of the two in the Mixer.")
+        }
+        return sentences.joined(separator: " ")
+    }
+
+    /// The row that adds a source. It is always on the page, so it also
+    /// carries the picker sheet and the rename alert every row opens.
+    private var addRow: some View {
+        LabeledContent {
+            Button("Choose…") { pickerMode = .add }
+                .accessibilityLabel("Add Application Audio")
+        } label: {
+            SettingsRowLabel(title: "Add Application Audio",
+                             subtitle: "One app, or everything playing on this Mac.")
         }
         .studioSheet(item: $pickerMode) { mode in
             AppAudioTargetPickerView(monitor: controller.capturePool.runningApps) { name, payload in
@@ -111,46 +137,70 @@ struct AppAudioSourcesSectionView: View {
         }
     }
 
+    private func beginRename(_ source: SourceDefinition) {
+        draftName = source.name
+        renameTarget = source
+    }
+
     // MARK: - Rows
 
-    private func sourceRow(_ source: SourceDefinition) -> some View {
-        HStack(spacing: 6) {
-            targetIcon(for: source)
-                .frame(width: 16, height: 16)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(source.name)
-                    .lineLimit(1)
-                Text(targetDescription(for: source))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+    /// One source: the switch that turns its capture on and off, then what
+    /// it captures, any problem, and the actions on the source itself.
+    @ViewBuilder
+    private func sourceRows(_ source: SourceDefinition) -> some View {
+        Toggle(isOn: enabledBinding(for: source)) {
+            HStack(spacing: 10) {
+                targetIcon(for: source)
+                SettingsRowLabel(title: source.name, subtitle: stateSummary(for: source))
             }
-            Spacer()
-            doubleAudioIndicator(for: source)
-            statusBadge(for: source)
-            enableToggle(for: source)
         }
+        .help("While it is on, this source is captured whichever scene is showing.")
         .contextMenu {
-            Button("Rename…") {
-                draftName = source.name
-                renameTarget = source
-            }
-            Button("Change Target…") {
-                pickerMode = .retarget(source)
-            }
-            .help("Re-pick the application, or switch to the system mix")
+            Button("Rename…") { beginRename(source) }
+            Button("Change Target…") { pickerMode = .retarget(source) }
             Divider()
             Button("Remove Source", role: .destructive) {
                 sceneStore.removeSource(source.id)
             }
         }
+
+        LabeledContent {
+            Button("Change…") { pickerMode = .retarget(source) }
+                .help("Choose a different app, or switch to everything playing on this Mac.")
+                .accessibilityLabel("Change what \(source.name) captures")
+        } label: {
+            SettingsRowLabel(title: "Audio From", subtitle: targetDescription(for: source))
+        }
+        .padding(.leading, subRowInset)
+
+        if let problem = problem(for: source) {
+            SettingsNotice(problem)
+                .padding(.leading, subRowInset)
+        }
+
+        // Double-audio honesty: never let a doubled app pass silently.
+        if let culprit = doubleAudioScreenSource(for: source) {
+            SettingsNotice("The screen source “\(culprit)” captures this app's audio too, so it plays twice. Turn off App Audio in that source's Privacy settings, or mute one of the two in the Mixer.")
+                .padding(.leading, subRowInset)
+        }
+
+        HStack {
+            Spacer()
+            Button("Rename…") { beginRename(source) }
+                .accessibilityLabel("Rename \(source.name)")
+            Button("Remove", role: .destructive) {
+                sceneStore.removeSource(source.id)
+            }
+            .accessibilityLabel("Remove \(source.name)")
+        }
+        .padding(.leading, subRowInset)
     }
 
     /// The enable/disable switch: writes the payload back through
     /// `updateSource`, which re-keys the capture pool — disabling drops the
     /// source out of demand (capture stops), enabling restarts it.
-    private func enableToggle(for source: SourceDefinition) -> some View {
-        Toggle(isOn: Binding(
+    private func enabledBinding(for source: SourceDefinition) -> Binding<Bool> {
+        Binding(
             get: {
                 guard case .appAudio(let payload) = source.payload else { return false }
                 return payload.isEnabled
@@ -162,13 +212,6 @@ struct AppAudioSourcesSectionView: View {
                 updated.payload = .appAudio(payload)
                 sceneStore.updateSource(updated)
             })
-        ) {
-            EmptyView()
-        }
-        .toggleStyle(.switch)
-        .controlSize(.mini)
-        .labelsHidden()
-        .help("Enabled app-audio sources capture independently of any scene")
     }
 
     // MARK: - Status
@@ -194,34 +237,23 @@ struct AppAudioSourcesSectionView: View {
         return .idle
     }
 
-    @ViewBuilder
-    private func statusBadge(for source: SourceDefinition) -> some View {
+    /// The line under a source's name.
+    private func stateSummary(for source: SourceDefinition) -> String {
         switch status(for: source) {
-        case .capturing:
-            Label("Capturing", systemImage: "circle.fill")
-                .labelStyle(.iconOnly)
-                .foregroundStyle(.green)
-                .help("Capturing — mixed on its own channel in the Mixer tab")
-        case .idle:
-            Label("Idle", systemImage: "circle")
-                .labelStyle(.iconOnly)
-                .foregroundStyle(.tertiary)
-                .help("Idle — capture starts with the stream/preview/recording pipeline")
-        case .disabled:
-            Label("Disabled", systemImage: "circle.slash")
-                .labelStyle(.iconOnly)
-                .foregroundStyle(.tertiary)
-                .help("Disabled — enable the source to capture")
-        case .missing(let message):
-            Label("Missing", systemImage: "questionmark.circle.fill")
-                .labelStyle(.iconOnly)
-                .foregroundStyle(.yellow)
-                .help(message)
-        case .error(let message):
-            Label("Error", systemImage: "exclamationmark.triangle.fill")
-                .labelStyle(.iconOnly)
-                .foregroundStyle(.orange)
-                .help(message)
+        case .capturing: return "Capturing"
+        case .idle: return "Idle"
+        case .disabled: return "Off"
+        case .missing: return "Not running"
+        case .error: return "Unavailable"
+        }
+    }
+
+    /// The pool's explanation when the source can't capture: its app isn't
+    /// running (capture resumes when it opens), or capture failed.
+    private func problem(for source: SourceDefinition) -> String? {
+        switch status(for: source) {
+        case .missing(let message), .error(let message): return message
+        case .capturing, .idle, .disabled: return nil
         }
     }
 
@@ -229,19 +261,10 @@ struct AppAudioSourcesSectionView: View {
 
     /// Screen sources capture an app's audio too when their privacy options
     /// allow it. A per-app source whose target matches an app-targeted screen
-    /// source with audio ON would double that app's sound in the mix — badge
-    /// it, never let it pass silently. (The system mix already excludes apps
-    /// that carry their own per-app source, so no indicator is needed there.)
-    @ViewBuilder
-    private func doubleAudioIndicator(for source: SourceDefinition) -> some View {
-        if let culprit = doubleAudioScreenSource(for: source) {
-            Label("Also captured by screen source \"\(culprit)\"", systemImage: "speaker.triangle.fill")
-                .labelStyle(.iconOnly)
-                .foregroundStyle(.purple)
-                .help("Screen source \"\(culprit)\" captures this app's audio too — the mix doubles it. Turn off audio in that source's Privacy options, or mute one of the two in the Mixer tab.")
-        }
-    }
-
+    /// source with audio ON would double that app's sound in the mix — say
+    /// so under the source, never let it pass silently. (The system mix
+    /// already excludes apps that carry their own per-app source, so nothing
+    /// is needed there.)
     private func doubleAudioScreenSource(for source: SourceDefinition) -> String? {
         guard case .appAudio(let payload) = source.payload,
               payload.mode == .application, payload.isEnabled,
@@ -258,7 +281,7 @@ struct AppAudioSourcesSectionView: View {
     }
 
     /// True when any enabled app-audio source coexists with a screen source
-    /// capturing audio — the general double-audio guidance footnote.
+    /// capturing audio — the general double-audio guidance in the footer.
     private var showsDoubleAudioFootnote: Bool {
         let hasEnabledAppAudio = appAudioSources.contains { source in
             guard case .appAudio(let payload) = source.payload else { return false }
@@ -273,6 +296,7 @@ struct AppAudioSourcesSectionView: View {
 
     // MARK: - Descriptions
 
+    /// The app's own icon for a per-app source, a glyph tile otherwise.
     @ViewBuilder
     private func targetIcon(for source: SourceDefinition) -> some View {
         if case .appAudio(let payload) = source.payload,
@@ -281,9 +305,10 @@ struct AppAudioSourcesSectionView: View {
            let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
             Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
                 .resizable()
+                .frame(width: StudioSettingsMetrics.rowTile, height: StudioSettingsMetrics.rowTile)
+                .accessibilityHidden(true)
         } else {
-            Image(systemName: payloadSystemImage(for: source))
-                .foregroundStyle(.secondary)
+            SettingsIconTile(systemImage: payloadSystemImage(for: source), tint: .purple)
         }
     }
 
@@ -299,9 +324,9 @@ struct AppAudioSourcesSectionView: View {
         guard case .appAudio(let payload) = source.payload else { return "" }
         switch payload.mode {
         case .application:
-            return "Application — \(payload.bundleID ?? "not configured")"
+            return payload.appName ?? payload.bundleID ?? "No app chosen."
         case .system:
-            return "System mix — every app except Stream"
+            return "Everything playing on this Mac except Stream and apps that have their own source."
         }
     }
 
@@ -325,8 +350,8 @@ private struct AppAudioTargetPickerView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("Add App Audio Source")
-                .font(.headline)
+            Text("Choose Application Audio")
+                .studioTextStyle(.headline)
                 .padding([.top, .horizontal])
             List {
                 Button {
@@ -336,9 +361,9 @@ private struct AppAudioTargetPickerView: View {
                     Label {
                         VStack(alignment: .leading, spacing: 1) {
                             Text("System Audio")
-                            Text("Every app except StreamMac — apps with their own source are excluded automatically")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                            Text("Everything playing on this Mac except Stream. Apps that have their own source are left out automatically.")
+                                .studioTextStyle(.caption)
+                                .foregroundStyle(.studioSecondary)
                         }
                     } icon: {
                         Image(systemName: "speaker.wave.2.fill")
@@ -357,8 +382,8 @@ private struct AppAudioTargetPickerView: View {
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text(app.name)
                                     Text(app.bundleID)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                        .studioTextStyle(.caption)
+                                        .foregroundStyle(.studioSecondary)
                                 }
                             } icon: {
                                 appIcon(for: app.bundleID)

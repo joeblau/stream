@@ -1,6 +1,6 @@
 # Twitch public ingest discovery
 
-The Twitch account panel now has **Discover Twitch Ingest Servers** and a picker
+The Twitch account panel now has **Find Servers** and a picker
 for the returned endpoints. The fixed public GET is
 `https://ingest.twitch.tv/ingests`; no bearer, client ID or stream key is sent.
 Discovery starts only on an explicit button press. It does not choose an

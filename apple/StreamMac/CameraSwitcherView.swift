@@ -289,18 +289,17 @@ private struct LiveCameraThumbnail: View {
     }
 }
 
-/// C01 (issue #76): the camera-source registry management section, embedded
-/// in the Sources inspector alongside C02's screen sources. Add offers the
-/// system default camera and every connected device (built-in, USB, and
-/// virtual cameras — everything `DeviceMonitor.videoDevices` exposes, with
-/// each device's resolution/frame-rate summary in the subtitle); rows carry
-/// the pool's live capture status and offer rename, retarget (relink to a
-/// different camera through the S05 registry path, so every bound layer
-/// follows), and remove.
+/// C01 (issue #76): Sources › Cameras in Settings — the camera-source
+/// registry as one grouped-form section. Each camera source is a row with
+/// the pool's live capture status, Rename and Remove, and beneath it the
+/// device it uses (changing it relinks through the S05 registry path, so
+/// every bound layer follows). Add offers the system default camera and
+/// every connected device (built-in, USB, and virtual cameras — everything
+/// `DeviceMonitor.videoDevices` exposes).
 ///
-/// C05 (issue #105): the Add picker groups iPhone/iPad devices (Continuity,
-/// Desk View, wired USB) under their own section with an explicit connection
-/// badge, shows setup guidance when none is connected, rows describe a
+/// C05 (issue #105): the Add menu groups iPhone/iPad devices (Continuity,
+/// Desk View, wired USB) under their own heading with an explicit connection
+/// badge, the footer says how to connect one while none is, rows describe a
 /// suspended Continuity feed honestly, and Continuity devices carry the
 /// capability-gated effects menu (Center Stage toggle; Portrait/Studio Light
 /// state pointing at Control Center).
@@ -317,7 +316,7 @@ struct CameraSourcesSectionView: View {
     }
 
     /// C05: connected iPhone/iPad-sourced devices (Continuity, Desk View,
-    /// USB) — the "iPhone & iPad" picker group.
+    /// USB) — the "iPhone & iPad" group of the Add menu.
     private var mobileDevices: [AVCaptureDevice] {
         deviceMonitor.videoDevices.filter { $0.streamCameraKind.isAppleMobileDevice }
     }
@@ -326,113 +325,142 @@ struct CameraSourcesSectionView: View {
         deviceMonitor.videoDevices.filter { !$0.streamCameraKind.isAppleMobileDevice }
     }
 
+    /// A camera's own rows sit in from its name, level with the title beside
+    /// the icon tile.
+    private var subRowInset: CGFloat { StudioSettingsMetrics.rowTile + 10 }
+
     private func addSource(for device: AVCaptureDevice) {
         sceneStore.addSource(SourceDefinition(
             name: device.localizedName,
             payload: .camera(CameraSourcePayload(deviceID: device.uniqueID))))
     }
 
+    private func beginRename(_ source: SourceDefinition) {
+        draftName = source.name
+        renameTarget = source
+    }
+
+    /// Points a source at another camera (nil = the system default). The
+    /// registry relink moves every layer bound to the source with it.
+    private func relink(_ source: SourceDefinition, toDeviceID deviceID: String?) {
+        sceneStore.relinkSource(source.id, to: .camera(CameraSourcePayload(deviceID: deviceID)))
+    }
+
     var body: some View {
-        Section {
+        SettingsSection("Cameras", footer: footer) {
             if cameraSources.isEmpty {
-                Text("No camera sources yet. Add one to capture a specific camera as a reusable source.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                SettingsEmptyRow("No cameras yet.")
             }
             ForEach(cameraSources) { source in
-                sourceRow(source)
+                sourceRows(source)
             }
-            Menu {
-                Button("System Default Camera") {
-                    sceneStore.addSource(SourceDefinition(
-                        name: "Camera", payload: .camera(CameraSourcePayload())))
-                }
-                // C05 (issue #105): iPhone/iPad devices group first with their
-                // connection badge; when none are connected the section says
-                // HOW to add one instead of vanishing.
-                Section("iPhone & iPad") {
-                    if mobileDevices.isEmpty {
-                        Text(ContinuitySetupGuidance.noDeviceDetected)
-                    } else {
-                        ForEach(mobileDevices, id: \.uniqueID) { device in
-                            Button(device.streamSourceDisplayName) {
-                                addSource(for: device)
-                            }
+            LabeledContent("Add Camera") {
+                addMenu
+            }
+            .alert("Rename Source", isPresented: renamePresented) {
+                TextField("Name", text: $draftName)
+                Button("Rename") {
+                    if let renameTarget {
+                        let trimmed = draftName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty {
+                            sceneStore.renameSource(renameTarget.id, to: trimmed)
                         }
                     }
                 }
-                Section("Cameras") {
-                    ForEach(otherDevices, id: \.uniqueID) { device in
+                Button("Cancel", role: .cancel) {}
+            }
+        }
+    }
+
+    /// What a camera source is, then — only while it applies — how to get an
+    /// iPhone, iPad or DSLR to show up in the Add menu.
+    private var footer: String {
+        var sentences = [
+            "Cameras you add here can be used in any scene. A camera captures only while a visible layer uses it, and choosing a different device changes the camera in every layer that uses it."
+        ]
+        // C05 (issue #105): with no iPhone or iPad connected, say HOW to add
+        // one instead of leaving an empty group.
+        if mobileDevices.isEmpty {
+            sentences.append("To use an iPhone or iPad, connect it over USB and tap Trust on the unlocked device, or use Continuity Camera: sign in to the same Apple Account, turn on Wi-Fi and Bluetooth, and turn on Continuity Camera in iPhone Settings › General › AirPlay & Continuity.")
+        }
+        // C08 (issue #162): with no external capture hardware connected, say
+        // HOW a DSLR/mirrorless becomes a camera here — PTP/tether modes
+        // never enumerate, so the menu would otherwise look like the camera
+        // is unsupported.
+        if otherDevices.allSatisfy({ $0.streamCameraKind == .builtIn }) {
+            sentences.append("To use a DSLR or mirrorless camera, switch it to its USB webcam or streaming mode, or connect its HDMI output through a capture card. Tethering and PC remote modes don't appear as cameras on macOS.")
+        }
+        return sentences.joined(separator: " ")
+    }
+
+    // MARK: - Add
+
+    private var addMenu: some View {
+        Menu("Choose…") {
+            Button("System Default Camera") {
+                sceneStore.addSource(SourceDefinition(
+                    name: "Camera", payload: .camera(CameraSourcePayload())))
+            }
+            // C05 (issue #105): iPhone/iPad devices group first with their
+            // connection badge; the group stays when none is connected.
+            Section("iPhone & iPad") {
+                if mobileDevices.isEmpty {
+                    Text("None Connected")
+                } else {
+                    ForEach(mobileDevices, id: \.uniqueID) { device in
                         Button(device.streamSourceDisplayName) {
                             addSource(for: device)
                         }
                     }
-                    // C08 (issue #162): with no external capture hardware
-                    // connected, say HOW a DSLR/mirrorless becomes a camera
-                    // here — PTP/tether modes never enumerate, so the picker
-                    // would otherwise look like the camera is unsupported.
-                    if otherDevices.allSatisfy({ $0.streamCameraKind == .builtIn }) {
-                        Text(ContinuitySetupGuidance.dslrConnectionHint)
-                    }
                 }
-            } label: {
-                Label("Add Camera Source", systemImage: "plus")
             }
-        } header: {
-            Text("Camera Sources")
-        }
-        .alert("Rename Source", isPresented: renamePresented) {
-            TextField("Name", text: $draftName)
-            Button("Rename") {
-                if let renameTarget {
-                    let trimmed = draftName.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty {
-                        sceneStore.renameSource(renameTarget.id, to: trimmed)
+            Section("Cameras") {
+                if otherDevices.isEmpty {
+                    Text("None Connected")
+                }
+                ForEach(otherDevices, id: \.uniqueID) { device in
+                    Button(device.streamSourceDisplayName) {
+                        addSource(for: device)
                     }
                 }
             }
-            Button("Cancel", role: .cancel) {}
         }
+        .fixedSize()
+        .accessibilityLabel("Add Camera")
     }
 
     // MARK: - Rows
 
-    private func sourceRow(_ source: SourceDefinition) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: device(for: source)?.streamCameraKind.iconName ?? "video.fill")
-                .foregroundStyle(.secondary)
-                .frame(width: 16)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(source.name)
-                    .lineLimit(1)
-                Text(deviceDescription(for: source))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+    /// One camera source: its name and state with Rename and Remove, then
+    /// its device, its video effects (iPhone and iPad only) and any capture
+    /// problem as rows of its own.
+    @ViewBuilder
+    private func sourceRows(_ source: SourceDefinition) -> some View {
+        let device = captureDevice(for: source)
+        LabeledContent {
+            HStack(spacing: 8) {
+                Button("Rename…") { beginRename(source) }
+                    .accessibilityLabel("Rename \(source.name)")
+                Button("Remove", role: .destructive) {
+                    sceneStore.removeSource(source.id)
+                }
+                .accessibilityLabel("Remove \(source.name)")
             }
-            Spacer()
-            statusBadge(for: source)
+        } label: {
+            SettingsRowLabel(title: source.name, subtitle: summary(for: source, device: device),
+                             systemImage: device?.streamCameraKind.iconName ?? "video.fill", tint: .blue)
         }
         .contextMenu {
-            Button("Rename…") {
-                draftName = source.name
-                renameTarget = source
-            }
+            Button("Rename…") { beginRename(source) }
             Menu("Change Camera") {
-                Button("System Default Camera") {
-                    sceneStore.relinkSource(source.id, to: .camera(CameraSourcePayload()))
-                }
+                Button("System Default Camera") { relink(source, toDeviceID: nil) }
                 ForEach(deviceMonitor.videoDevices, id: \.uniqueID) { device in
-                    Button(device.streamSourceDisplayName) {
-                        sceneStore.relinkSource(
-                            source.id, to: .camera(CameraSourcePayload(deviceID: device.uniqueID)))
-                    }
+                    Button(device.streamSourceDisplayName) { relink(source, toDeviceID: device.uniqueID) }
                 }
             }
-            .help("Point \"\(source.name)\" at a different camera — every layer using it follows")
             // C05: Continuity-family devices expose the capability-gated
             // effects (Center Stage toggle; Portrait/Studio Light state).
-            if let device = device(for: source), device.streamCameraKind.isAppleMobileDevice {
+            if let device, device.streamCameraKind.isAppleMobileDevice {
                 Divider()
                 ContinuityEffectsMenuContent(device: device)
             }
@@ -441,6 +469,52 @@ struct CameraSourcesSectionView: View {
                 sceneStore.removeSource(source.id)
             }
         }
+
+        devicePicker(for: source, device: device)
+            .padding(.leading, subRowInset)
+
+        if let device, device.streamCameraKind.isAppleMobileDevice {
+            LabeledContent {
+                Menu("Options") {
+                    ContinuityEffectsMenuContent(device: device)
+                }
+                .fixedSize()
+                .accessibilityLabel("Video effects for \(source.name)")
+            } label: {
+                SettingsRowLabel(title: "Video Effects",
+                                 subtitle: "Center Stage, Portrait and Studio Light.")
+            }
+            .padding(.leading, subRowInset)
+        }
+
+        if case .error(let message) = status(for: source) {
+            SettingsNotice(message)
+                .padding(.leading, subRowInset)
+        }
+    }
+
+    /// The camera a source uses. A pinned camera that isn't connected stays
+    /// listed, so the row never shows an empty choice.
+    private func devicePicker(for source: SourceDefinition, device: AVCaptureDevice?) -> some View {
+        let pinnedID = pinnedDeviceID(for: source)
+        return Picker(selection: Binding(
+            get: { pinnedID ?? "" },
+            set: { relink(source, toDeviceID: $0.isEmpty ? nil : $0) }
+        )) {
+            Text("System Default Camera").tag("")
+            ForEach(deviceMonitor.videoDevices, id: \.uniqueID) { device in
+                Text(device.streamSourceDisplayName).tag(device.uniqueID)
+            }
+            if let pinnedID, !deviceMonitor.videoDevices.contains(where: { $0.uniqueID == pinnedID }) {
+                Text(device?.streamSourceDisplayName ?? "Not Connected").tag(pinnedID)
+            }
+        } label: {
+            // C08: virtual cameras and capture cards carry their caveat (the
+            // feed comes from software / from whatever HDMI source is attached).
+            SettingsRowLabel(title: "Device", subtitle: device?.streamCameraKind.hint)
+        }
+        .accessibilityLabel("\(source.name) device")
+        .help("Use a different camera for “\(source.name)”. Every layer that uses it follows.")
     }
 
     // MARK: - Status
@@ -464,58 +538,38 @@ struct CameraSourcesSectionView: View {
         return .idle
     }
 
-    @ViewBuilder
-    private func statusBadge(for source: SourceDefinition) -> some View {
-        switch status(for: source) {
-        case .capturing:
-            Label("Capturing", systemImage: "circle.fill")
-                .labelStyle(.iconOnly)
-                .foregroundStyle(.green)
-                .help("Capturing")
-        case .idle:
-            Label("Idle", systemImage: "circle")
-                .labelStyle(.iconOnly)
-                .foregroundStyle(.tertiary)
-                .help("Idle — capture starts when a visible layer uses this source")
-        case .error(let message):
-            Label("Error", systemImage: "exclamationmark.triangle.fill")
-                .labelStyle(.iconOnly)
-                .foregroundStyle(.orange)
-                .help(message)
-        }
-    }
-
     // MARK: - Descriptions
+
+    /// The device identifier a source pins (nil for the system default).
+    private func pinnedDeviceID(for source: SourceDefinition) -> String? {
+        guard case .camera(let payload) = source.payload else { return nil }
+        return payload.deviceID
+    }
 
     /// The physical device a source pins (nil for the system default or a
     /// device that no longer resolves).
-    private func device(for source: SourceDefinition) -> AVCaptureDevice? {
-        guard case .camera(let payload) = source.payload,
-              let deviceID = payload.deviceID else { return nil }
-        return AVCaptureDevice(uniqueID: deviceID)
+    private func captureDevice(for source: SourceDefinition) -> AVCaptureDevice? {
+        pinnedDeviceID(for: source).flatMap { AVCaptureDevice(uniqueID: $0) }
     }
 
-    private func deviceDescription(for source: SourceDefinition) -> String {
-        guard case .camera(let payload) = source.payload else { return "" }
-        guard let deviceID = payload.deviceID else {
-            return "System default camera"
+    /// The line under a camera's name: its state, then the format it
+    /// delivers. The device itself is named in the row beneath.
+    private func summary(for source: SourceDefinition, device: AVCaptureDevice?) -> String {
+        let state: String
+        switch status(for: source) {
+        case .capturing: state = "Capturing"
+        case .idle: state = "Idle"
+        case .error: state = "Unavailable"
         }
-        guard let device = AVCaptureDevice(uniqueID: deviceID) else {
-            return "Camera not connected"
-        }
-        // C05: explicit identity (badge), and an honest paused state for a
-        // suspended Continuity feed (iPhone locked / paused in Control Center).
-        let identity = device.streamSourceDisplayName
+        // The system default camera resolves only when capture starts.
+        guard pinnedDeviceID(for: source) != nil else { return state }
+        guard let device else { return "Not connected" }
+        // C05: an honest paused state for a suspended Continuity feed (iPhone
+        // locked / paused in Control Center).
         if device.isSuspended {
-            return "\(identity) — feed paused (unlock the iPhone to resume)"
+            return "Feed paused. Unlock the device to resume."
         }
-        // C08: virtual cameras and capture cards carry their caveat (the feed
-        // comes from software / from whatever HDMI source is attached).
-        var description = "\(identity) — \(device.streamFormatSummary)"
-        if let hint = device.streamCameraKind.hint {
-            description += ". \(hint)"
-        }
-        return description
+        return "\(state) · \(device.streamFormatSummary)"
     }
 
     // MARK: - Rename alert

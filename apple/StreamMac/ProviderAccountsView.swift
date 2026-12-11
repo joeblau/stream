@@ -14,6 +14,13 @@ extension EnvironmentValues {
     }
 }
 
+/// A service's account page (Destinations › Accounts and Events › a service,
+/// and Comments › Connect a service): sign in, pick the channel and event,
+/// the service's own tools, the show schedule, repair IDs and public chat.
+///
+/// The view is the whole page: it owns the form, so its resets, pushed pages
+/// and confirmations belong to the page rather than to a row. The host only
+/// supplies the title.
 struct ProviderAccountsView: View {
     @ObservedObject var accounts: ProviderAccountSession
     @ObservedObject var destinations: DestinationSession
@@ -21,7 +28,17 @@ struct ProviderAccountsView: View {
     @ObservedObject private var pending: ProviderPendingCatalog
     private let fixedProvider: ManagedProvider?
     private let navigationPath: Binding<NavigationPath>?
-    private enum AccountPage: Hashable { case schedule, event(EventEditorSelection) }
+    private enum AccountPage: Hashable {
+        case schedule, event(EventEditorSelection)
+
+        var title: String {
+            switch self {
+            case .schedule: return "Schedule Show"
+            case .event(let selection):
+                return selection.event == nil ? "Create YouTube Event" : "Edit Upcoming YouTube Event"
+            }
+        }
+    }
 
     init(accounts: ProviderAccountSession, destinations: DestinationSession, provider: ManagedProvider? = nil, chatProvider: ManagedProvider? = nil,
          navigationPath: Binding<NavigationPath>? = nil) {
@@ -70,6 +87,9 @@ struct ProviderAccountsView: View {
         }
     }
 
+    /// In the settings window the schedule and event editors are pushed
+    /// pages. A host without a navigation stack gets them as sheets, which
+    /// have no title bar, so the sheet carries the title itself.
     private struct AccountNavigation<PageView: View>: ViewModifier {
         let navigationPath: Binding<NavigationPath>?
         @Binding var showSchedule: Bool
@@ -78,13 +98,26 @@ struct ProviderAccountsView: View {
         func body(content: Content) -> some View {
             if navigationPath != nil {
                 content.navigationDestination(for: AccountPage.self) { destination in
-                    page(destination).navigationBarBackButtonHidden()
+                    page(destination).settingsPage(destination.title)
                 }
             } else {
-                content.studioSheet(isPresented: $showSchedule) { page(.schedule) }
-                    .studioSheet(item: $edit) { page(.event($0)) }
+                content.studioSheet(isPresented: $showSchedule) { titled(.schedule) }
+                    .studioSheet(item: $edit) { titled(.event($0)) }
             }
         }
+        private func titled(_ destination: AccountPage) -> some View {
+            VStack(spacing: 0) {
+                Text(destination.title)
+                    .studioTextStyle(.title2, weight: .bold)
+                    .padding(.top, 16)
+                page(destination)
+            }
+            .frame(width: 580, height: 640)
+        }
+    }
+
+    private static var keychainNote: String {
+        "Each service has one account on this Mac, which every project uses. Reauthorizing can choose a different YouTube channel. A project saves which channel and event a destination uses; client IDs, sign-ins and stream keys stay in the Keychain. Signing in with chat access also connects public comments; manage the reader in Settings › Comments."
     }
 
     private var snapshot: ProviderAccountSnapshot { accounts.snapshot(provider) }
@@ -97,96 +130,33 @@ struct ProviderAccountsView: View {
             snapshot.scopes.contains { ["https://www.googleapis.com/auth/youtube", "https://www.googleapis.com/auth/youtube.force-ssl"].contains($0) }
     }
     private var selectedEvents: [ProviderEvent] { snapshot.events.filter { $0.channelID == nil || $0.channelID == channelID } }
+    private var isManualOnly: Bool { [.facebookPages, .linkedinLive].contains(provider) }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if let fixedProvider {
-                Text(fixedProvider.name).font(.title3.bold())
-            } else {
-                Picker("Provider account", selection: $provider) { ForEach(ManagedProvider.allCases) { Text($0.name).tag($0) } }
+        SettingsForm {
+            if fixedProvider == nil {
+                servicePicker
             }
-            showScheduling
-            Text(provider.accountGate).font(.caption).foregroundStyle(.secondary)
-            Link("Account / access repair", destination: provider.repairURL)
-            if [.facebookPages, .linkedinLive].contains(provider) {
-                Text("Native account, scheduling, chat and remote-event controls require an approved connector. Add a Custom RTMPS destination using credentials issued by your eligible account.")
-                    .font(.caption).foregroundStyle(.orange)
-                Button("Add Manual RTMPS Draft") { destinations.createManual(provider) }
+            if isManualOnly {
+                manualSection
             } else {
-                authorization
-                if snapshot.isWorking {
-                    HStack { ProgressView().controlSize(.small); Text(snapshot.action).font(.caption); Button("Cancel") { accounts.cancel(provider) } }
-                }
-                if let prompt = snapshot.devicePrompt {
-                    Text("Twitch device code: \(prompt.userCode)").font(.headline).textSelection(.enabled)
-                    Link("Open Twitch authorization", destination: prompt.verificationURL)
-                    Text("Code expires \(prompt.expiresAt.formatted(date: .omitted, time: .shortened)).").font(.caption)
-                }
-                if let failure = snapshot.localCredentialFailure {
-                    Text(failure).font(.caption).foregroundStyle(.orange)
-                } else if let failure = snapshot.failure { Text(failure.localizedDescription).font(.caption).foregroundStyle(.orange) }
-                if let until = snapshot.retryUntil { Text("API cooldown until \(until.formatted(date: .omitted, time: .standard)).").font(.caption) }
-                if let date = snapshot.verifiedAt { Text("Metadata verified \(date.formatted(date: .omitted, time: .standard)). Remote state can change; refresh before acting.").font(.caption).foregroundStyle(.secondary) }
+                signInSection
+                accountSection
                 if !snapshot.channels.isEmpty {
-                    Picker("Authorized channel", selection: $channelID) {
-                        Text("Choose a channel…").tag("")
-                        ForEach(snapshot.channels) { Text($0.title).tag($0.id) }
-                    }
-                    if provider == .youtube || provider == .restream {
-                        Picker("Provider event", selection: $eventID) {
-                            Text("Choose an event…").tag("")
-                            ForEach(selectedEvents) { Text("\($0.title) · \(snapshot.verifiedAt == nil ? "cached / unverified" : $0.state.rawValue)").tag($0.id) }
-                        }
-                        if let event {
-                            Text("Event ID: \(event.id)").font(.caption).textSelection(.enabled)
-                            if let date = event.scheduledAt { Text("Scheduled \(date.formatted()) · \(TimeZone.current.identifier)").font(.caption) }
-                            if let url = event.publicURL { Link("Open broadcast", destination: url) }
-                            if let url = event.coverURL { Link("Open public event cover", destination: url).font(.caption) }
-                            if provider == .restream {
-                                Text(event.description).font(.caption).textSelection(.enabled)
-                            }
-                            if provider == .youtube {
-                                Text("YouTube latency preference: \((event.latencyPreference ?? .unknown).label)")
-                                    .font(.caption)
-                                Text("Provider setting, not measured delivery latency.").font(.caption2).foregroundStyle(.secondary)
-                                if let thumbnails = event.thumbnails, !thumbnails.isEmpty {
-                                    DisclosureGroup("Public thumbnail links (\(thumbnails.count))") {
-                                        ForEach(thumbnails) { thumbnail in
-                                            HStack {
-                                                Link(thumbnail.size.rawValue.capitalized, destination: thumbnail.url)
-                                                if let width = thumbnail.width, let height = thumbnail.height {
-                                                    Text("\(width) × \(height)").foregroundStyle(.secondary)
-                                                } else { Text("Dimensions unavailable").foregroundStyle(.secondary) }
-                                            }.font(.caption)
-                                        }
-                                        Text("Opens the provider's public image in your browser. Images are not downloaded or saved by Stream.")
-                                            .font(.caption2).foregroundStyle(.secondary)
-                                    }
-                                } else {
-                                    Text("Public thumbnails: unavailable").font(.caption).foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-                    }
-                    if provider == .youtube { youtubeControls }
-                    if provider == .twitch { twitchControls }
-                    if provider == .restream {
-                        Button(importing ? "Discovering relay ingest…" : "Add Account Relay Ingest Draft") { importDestination() }
-                            .disabled(importing || snapshot.isWorking || snapshot.verifiedAt == nil || channel == nil || !accounts.canRequest(.restream))
-                        Text("Authorized channels and upcoming encoder events are available. Create/edit/attach/delete/end events in Restream; Stream cannot infer downstream broadcast state or guarantee every platform accepts scheduling.")
-                            .font(.caption).foregroundStyle(.secondary)
-                        Text("Imports the account's currently selected RTMP relay and key into a disabled manual draft. It does not attach the selected event or choose downstream channels. Restream must grant channels.read and stream.read; older grants without recorded scopes require Forget Authorization, then reconnecting in Settings → Chat. Review the relay and destination profile before enabling. SRT and RTMPS upgrade discovery are unavailable here.")
-                            .font(.caption).foregroundStyle(.secondary)
+                    channelSection
+                    serviceSections
+                }
+                if let importError {
+                    Section {
+                        SettingsNotice(importError)
                     }
                 }
-                if let importError { Text(importError).font(.caption).foregroundStyle(.orange) }
             }
-            Text("Cancelling a provider request stops waiting locally; it cannot undo a remote mutation. Refresh before retrying after an uncertain reply.").font(.caption).foregroundStyle(.secondary)
+            showScheduleSection
             ProviderPendingControls(accounts: accounts, pending: accounts.pending)
             if let manager = accounts.directChat {
-                DisclosureGroup("Shared direct public chat session") { DirectChatControls(manager: manager) }
+                DirectChatControls(manager: manager)
             }
-            Text("One reusable account per provider on this Mac. Reauthorizing can select a different YouTube channel. Projects save routing IDs; all app credentials, refresh tokens and ingest credentials stay in Keychain. Signing in with chat access also connects public comments. Manage the reader in Settings › Comments.")
-                .font(.caption).foregroundStyle(.secondary)
         }
         .onAppear { clientID = snapshot.clientID }
         .onChange(of: snapshot.clientID) { _, value in if clientID.isEmpty { clientID = value } }
@@ -208,126 +178,518 @@ struct ProviderAccountsView: View {
             if let event = deleteEvent { Button("Delete \(event.title)", role: .destructive) { accounts.deleteYouTube(eventID: event.id); eventID = ""; deleteEvent = nil } }
         } message: { Text("This deletes the selected remote event. Local recording and other destinations continue.") }
     }
-    private var showScheduling: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Button("Schedule Show…") { openAccountPage(.schedule) }.disabled(!scheduling.targets.isEmpty || destinations.draft.isEmpty)
-                if scheduling.running { Button("Cancel Scheduling") { scheduling.cancel() } }
-                if !scheduling.targets.isEmpty && !scheduling.running { Button("New Show Plan") { scheduling.newPlan() } }
+
+    // MARK: - Service
+
+    /// Shown only when the host didn't open the page for one service.
+    private var servicePicker: some View {
+        Section {
+            Picker("Service", selection: $provider) {
+                ForEach(ManagedProvider.allCases) { Text($0.name).tag($0) }
             }
-            if !scheduling.targets.isEmpty {
-                Text("\(scheduling.title) · \(scheduling.scheduledAt?.formatted(.iso8601) ?? "") · \(scheduling.timezone)").font(.headline)
-                ForEach(scheduling.targets) { target in
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("\(target.name): \(target.state.label)")
-                        Text(target.detail).font(.caption).foregroundStyle(.secondary)
-                        if target.state == .manualRequired, let provider = target.binding?.provider {
-                            Link("Open \(provider.name) account / access repair", destination: provider.repairURL).font(.caption)
-                        }
-                        if let id = target.eventID {
-                            HStack {
-                                Text("Event ID: \(id)").font(.caption.monospaced()).textSelection(.enabled)
-                                Button("Edit Event…") {
-                                    if let event = accounts.snapshot(.youtube).events.first(where: { $0.id == id }) { openAccountPage(.event(.init(event: event))) }
-                                }.disabled(!accounts.snapshot(.youtube).events.contains(where: { $0.id == id && $0.state == .upcoming }) || !scheduledEventWriteAvailable)
-                            }
-                        }
-                    }
+            .accessibilityLabel("Provider account")
+        }
+    }
+
+    private var helpRow: some View {
+        LabeledContent {
+            Link("Open", destination: provider.repairURL)
+                .accessibilityLabel("Account / access repair")
+        } label: {
+            SettingsRowLabel(title: "Account and Access Help",
+                             subtitle: "Opens \(provider.name)’s page for setting up or repairing access.")
+        }
+    }
+
+    // MARK: - Services Stream can't sign in to
+
+    private var manualSection: some View {
+        SettingsSection("Account", footer: provider.accountGate + " " + Self.keychainNote) {
+            SettingsNotice("Stream can’t sign in to \(provider.name), so its account, scheduling, chat and event controls aren’t available here. Add a custom RTMPS destination with the server and stream key your eligible account issues.",
+                           kind: .info)
+            LabeledContent {
+                Button("Add Destination") { destinations.createManual(provider) }
+                    .accessibilityLabel("Add Manual RTMPS Draft")
+            } label: {
+                SettingsRowLabel(title: "Manual RTMPS Destination",
+                                 subtitle: "Adds a destination that is off. Finish it under Your Destinations.")
+            }
+            helpRow
+        }
+    }
+
+    // MARK: - Sign in
+
+    private var signInSection: some View {
+        SettingsSection("Sign In", footer: signInFooter) {
+            if provider == .restream {
+                SettingsNotice("Connect your own Restream app in Settings › Comments › Restream, then refresh here. Stream doesn’t include a Restream application secret.",
+                               kind: .info)
+                SettingsRowLabel(title: "Authorization", subtitle: authorizationStatus)
+            } else {
+                TextField("Client ID", text: $clientID,
+                          prompt: Text(provider == .youtube ? "Google Desktop client ID" : "Twitch public application client ID"))
+                    .autocorrectionDisabled()
+                    .accessibilityLabel(provider == .youtube ? "Google Desktop client ID" : "Twitch public application client ID")
+                if provider == .twitch {
+                    twitchPermissionToggles
                 }
-                Text("A new plan can create another event. Review unconfirmed operations in the provider first. Show selections do not change destination bindings or start outputs.").font(.caption).foregroundStyle(.secondary)
+                LabeledContent {
+                    Button(snapshot.hasCredential ? "Reauthorize Account…" : "Connect Account…") { authorize() }
+                        .disabled(clientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || snapshot.isWorking)
+                } label: {
+                    SettingsRowLabel(title: "Authorization", subtitle: authorizationStatus)
+                }
+            }
+            progressRows
+            if let failure = snapshot.localCredentialFailure {
+                SettingsNotice(failure)
+            } else if let failure = snapshot.failure {
+                SettingsNotice(failure.localizedDescription)
+            }
+            if let until = snapshot.retryUntil {
+                SettingsNotice("The service asked Stream to wait until \(until.formatted(date: .omitted, time: .standard)).",
+                               kind: .info)
             }
         }
     }
-    @ViewBuilder private var authorization: some View {
-        if provider == .restream {
-            Text("Connect your own Restream app in Settings → Chat, then refresh here. No Restream application secret is bundled with Stream.").font(.caption)
-        } else {
-            TextField(provider == .youtube ? "Google Desktop client ID" : "Twitch public application client ID", text: $clientID)
-                .autocorrectionDisabled()
-            if provider == .twitch {
-                Toggle("Request public chat reading", isOn: $readChat)
-                Toggle("Request public chat posting", isOn: $writeChat)
-                Toggle("Request targeted chat deletion", isOn: $moderateChat)
-                Toggle("Request chat timeouts and bans", isOn: $banChat)
-                Text("Optional scopes apply only after Twitch grants reauthorization; existing grants are shown below.").font(.caption)
-            }
-            Button(snapshot.hasCredential ? "Reauthorize Account…" : "Connect Account…") {
-                let scopes = provider == .twitch ? [(readChat, "user:read:chat"), (writeChat, "user:write:chat"), (moderateChat, "moderator:manage:chat_messages"), (banChat, "moderator:manage:banned_users")].compactMap { $0.0 ? $0.1 : nil } : []
-                accounts.authorize(provider, clientID: clientID, additionalScopes: scopes)
-            }
-                .disabled(clientID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || snapshot.isWorking)
+
+    private var signInFooter: String {
+        var text = provider.accountGate
+        if provider == .twitch {
+            text += " The optional chat permissions apply only after Twitch grants them when you reauthorize; what is already granted is listed under Account."
         }
-        HStack {
-            Button("Refresh Channels / Events") { accounts.refresh(provider) }.disabled(snapshot.isWorking || !accounts.canRequest(provider))
-            Button("Forget Authorization", role: .destructive) { accounts.forget(provider) }.disabled(snapshot.isWorking)
-        }
-        if snapshot.hasCredential && provider != .restream {
-            Text(snapshot.scopes.isEmpty ? "Granted scopes unavailable; write controls remain gated." : "Granted: " + snapshot.scopes.joined(separator: ", "))
-                .font(.caption2).foregroundStyle(.secondary)
-        }
-        if snapshot.hasCredential && snapshot.verifiedAt == nil { Text("Authorization stored · access has not been verified by this panel.").font(.caption).foregroundStyle(.secondary) }
+        return text + " Cancelling a request only stops Stream from waiting; it can’t undo a change the service already made. Refresh before you retry after an unclear reply."
     }
-    private var youtubeControls: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Button("Create YouTube Event…") { openAccountPage(.event(.init(event: nil))) }
-                    .disabled(!pending.canCreate)
-                if let event, event.state == .upcoming {
-                    Button("Edit…") { openAccountPage(.event(.init(event: event))) }
-                    Button("Choose Thumbnail…") { chooseThumbnail(event) }
-                    Button("Delete…", role: .destructive) { deleteEvent = event }
+
+    private var authorizationStatus: String {
+        guard snapshot.hasCredential else { return "Not connected." }
+        guard let date = snapshot.verifiedAt else {
+            return "Authorization saved. Access hasn’t been checked on this page yet."
+        }
+        return "Authorization saved. Access checked at \(date.formatted(date: .omitted, time: .standard))."
+    }
+
+    /// Twitch grants each chat permission separately; these choose which
+    /// ones the next authorization asks for.
+    @ViewBuilder
+    private var twitchPermissionToggles: some View {
+        Toggle("Request Public Chat Reading", isOn: $readChat)
+        Toggle("Request Public Chat Posting", isOn: $writeChat)
+        Toggle("Request Targeted Chat Deletion", isOn: $moderateChat)
+        Toggle("Request Chat Timeouts and Bans", isOn: $banChat)
+    }
+
+    private func authorize() {
+        let scopes = provider == .twitch ? [(readChat, "user:read:chat"), (writeChat, "user:write:chat"), (moderateChat, "moderator:manage:chat_messages"), (banChat, "moderator:manage:banned_users")].compactMap { $0.0 ? $0.1 : nil } : []
+        accounts.authorize(provider, clientID: clientID, additionalScopes: scopes)
+    }
+
+    /// A request in flight, and the code Twitch asks you to enter.
+    @ViewBuilder
+    private var progressRows: some View {
+        if snapshot.isWorking {
+            LabeledContent {
+                Button("Cancel") { accounts.cancel(provider) }
+            } label: {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(snapshot.action)
                 }
-            }.disabled(snapshot.isWorking || snapshot.verifiedAt == nil || channel == nil || !canManageYouTube || !accounts.canRequest(.youtube))
-            if let event, let channel {
-                Button("Verify Selected Event") { accounts.refreshLive(.init(provider: .youtube, channelID: channel.id, eventID: event.id)) }
-                    .disabled(snapshot.isWorking || !accounts.canRequest(.youtube))
+            }
+        }
+        if let prompt = snapshot.devicePrompt {
+            LabeledContent {
+                Link("Open Twitch", destination: prompt.verificationURL)
+                    .accessibilityLabel("Open Twitch authorization")
+            } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Twitch Device Code")
+                    Text(prompt.userCode)
+                        .font(.body.monospaced())
+                        .textSelection(.enabled)
+                    Text("Code expires \(prompt.expiresAt.formatted(date: .omitted, time: .shortened)).")
+                        .studioTextStyle(.callout)
+                        .foregroundStyle(.studioSecondary)
+                }
+            }
+        }
+    }
+
+    // MARK: - Account
+
+    private var accountSection: some View {
+        SettingsSection("Account", footer: Self.keychainNote) {
+            LabeledContent {
+                Button("Refresh") { accounts.refresh(provider) }
+                    .disabled(snapshot.isWorking || !accounts.canRequest(provider))
+                    .accessibilityLabel("Refresh Channels / Events")
+            } label: {
+                SettingsRowLabel(title: "Channels and Events", subtitle: refreshStatus)
+            }
+            if snapshot.hasCredential && provider != .restream {
+                SettingsRowLabel(title: "Granted Permissions",
+                                 subtitle: snapshot.scopes.isEmpty
+                                     ? "Not available, so controls that change things at the service stay off."
+                                     : snapshot.scopes.joined(separator: ", "))
+            }
+            helpRow
+            HStack {
+                Spacer()
+                Button("Forget Authorization", role: .destructive) { accounts.forget(provider) }
+                    .disabled(snapshot.isWorking)
+            }
+        }
+    }
+
+    private var refreshStatus: String {
+        guard let date = snapshot.verifiedAt else { return "Not checked yet." }
+        return "Checked at \(date.formatted(date: .omitted, time: .standard)). The service can change at any time; refresh before you act."
+    }
+
+    // MARK: - Channel and event
+
+    private var channelSection: some View {
+        SettingsSection(provider == .twitch ? "Channel" : "Channel and Event") {
+            Picker("Channel", selection: $channelID) {
+                Text("Choose a Channel").tag("")
+                ForEach(snapshot.channels) { Text($0.title).tag($0.id) }
+            }
+            .accessibilityLabel("Authorized channel")
+            if provider == .youtube || provider == .restream {
+                Picker("Event", selection: $eventID) {
+                    Text("Choose an Event").tag("")
+                    ForEach(selectedEvents) { Text("\($0.title) · \(snapshot.verifiedAt == nil ? "saved copy, not checked" : $0.state.rawValue)").tag($0.id) }
+                }
+                .accessibilityLabel("Provider event")
+                if let event {
+                    eventRows(event)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func eventRows(_ event: ProviderEvent) -> some View {
+        LabeledContent("Event ID") {
+            Text(event.id)
+                .font(.callout.monospaced())
+                .foregroundStyle(.studioSecondary)
+                .textSelection(.enabled)
+        }
+        if let date = event.scheduledAt {
+            SettingsValueRow("Scheduled", value: "\(date.formatted()) · \(TimeZone.current.identifier)")
+        }
+        if let url = event.publicURL {
+            LabeledContent("Broadcast Page") {
+                Link("Open", destination: url)
+                    .accessibilityLabel("Open broadcast")
+            }
+        }
+        if let url = event.coverURL {
+            LabeledContent("Public Event Cover") {
+                Link("Open", destination: url)
+                    .accessibilityLabel("Open public event cover")
+            }
+        }
+        if provider == .restream, !event.description.isEmpty {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Description")
+                Text(event.description)
+                    .studioTextStyle(.callout)
+                    .foregroundStyle(.studioSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+        }
+        if provider == .youtube {
+            LabeledContent {
+                Text((event.latencyPreference ?? .unknown).label)
+                    .foregroundStyle(.studioSecondary)
+            } label: {
+                SettingsRowLabel(title: "Latency Preference",
+                                 subtitle: "YouTube’s setting, not a measurement of delivery delay.")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var serviceSections: some View {
+        switch provider {
+        case .youtube: youtubeSections
+        case .twitch: twitchSections
+        case .restream: restreamSection
+        default: EmptyView()
+        }
+    }
+
+    // MARK: - YouTube
+
+    @ViewBuilder
+    private var youtubeSections: some View {
+        youtubeEventSection
+        if let event {
+            thumbnailSection(event)
+        }
+        if let channel {
+            YouTubeStreamControls(accounts: accounts, pending: accounts.pending, channelID: channel.id, event: event)
+        }
+        youtubeDestinationSection
+    }
+
+    private var youtubeEventSection: some View {
+        let unavailable = snapshot.isWorking || snapshot.verifiedAt == nil || channel == nil || !canManageYouTube || !accounts.canRequest(.youtube)
+        return SettingsSection("Manage Events",
+                               footer: "New events start private, with automatic start and stop off. On an upcoming event you can change the privacy, or upload a JPEG or PNG thumbnail of up to 2 MiB. To start an event early, use YouTube Studio.") {
+            SettingsDrillInRow("Create YouTube Event") { openAccountPage(.event(.init(event: nil))) }
+                .disabled(unavailable || !pending.canCreate)
+            if let event, event.state == .upcoming {
+                upcomingEventRows(event, unavailable: unavailable)
             }
             if let receipt = accounts.lastThumbnailReceipt, receipt.eventID == eventID {
-                Text("YouTube acknowledged thumbnail upload \(receipt.time.formatted(date: .omitted, time: .standard)).").font(.caption)
+                SettingsNotice("YouTube acknowledged the thumbnail upload at \(receipt.time.formatted(date: .omitted, time: .standard)).",
+                               kind: .success)
             }
-            if let channel {
-                YouTubeStreamControls(accounts: accounts, pending: accounts.pending, channelID: channel.id, event: event)
+            if let event, let channel {
+                LabeledContent {
+                    Button("Verify") { accounts.refreshLive(.init(provider: .youtube, channelID: channel.id, eventID: event.id)) }
+                        .disabled(snapshot.isWorking || !accounts.canRequest(.youtube))
+                        .accessibilityLabel("Verify Selected Event")
+                } label: {
+                    SettingsRowLabel(title: "Selected Event", subtitle: "Reads the event’s current state from YouTube.")
+                }
             }
-            Button(importing ? "Importing…" : "Add Bound Event Ingest Draft") { importDestination() }
-                .disabled(importing || snapshot.isWorking || snapshot.verifiedAt == nil || channel == nil || event == nil || event?.state == .ended)
-            Text("New events start private with automatic start/stop disabled. Create/select a stream, review its binding, then import the bound event's ingest as a disabled draft. Edit upcoming privacy or deliberately upload a JPEG/PNG thumbnail up to 2 MiB here. Early start uses YouTube Studio. Starting ingest can publish if an existing event has automatic start enabled; review its provider settings.")
-                .font(.caption).foregroundStyle(.secondary)
         }
     }
-    private var twitchControls: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Button(twitchIngest.isWorking ? "Discovering Twitch ingest…" : "Discover Twitch Ingest Servers") {
-                    twitchIngestID = nil
-                    twitchIngest.load(for: "twitch:\(channelID)")
-                }.disabled(importing || twitchIngest.isWorking || twitchIngest.retryUntil != nil)
-                if twitchIngest.isWorking { Button("Cancel Discovery") { twitchIngest.cancel() } }
+
+    @ViewBuilder
+    private func upcomingEventRows(_ event: ProviderEvent, unavailable: Bool) -> some View {
+        SettingsDrillInRow("Edit Event") { openAccountPage(.event(.init(event: event))) }
+            .disabled(unavailable)
+        LabeledContent {
+            Button("Choose…") { chooseThumbnail(event) }
+                .disabled(unavailable)
+                .accessibilityLabel("Choose Thumbnail…")
+        } label: {
+            SettingsRowLabel(title: "Thumbnail", subtitle: "Asks before anything is uploaded.")
+        }
+        LabeledContent {
+            Button("Delete…", role: .destructive) { deleteEvent = event }
+                .disabled(unavailable)
+        } label: {
+            SettingsRowLabel(title: "Delete Event", subtitle: "Deletes the upcoming event at YouTube.")
+        }
+    }
+
+    private func thumbnailSection(_ event: ProviderEvent) -> some View {
+        SettingsSection("Public Thumbnails",
+                        footer: "Opens YouTube’s public image in your browser. Stream doesn’t download or save the images.") {
+            if let thumbnails = event.thumbnails, !thumbnails.isEmpty {
+                ForEach(thumbnails) { thumbnail in
+                    LabeledContent {
+                        Link("Open", destination: thumbnail.url)
+                            .accessibilityLabel("Open \(thumbnail.size.rawValue.capitalized) thumbnail")
+                    } label: {
+                        SettingsRowLabel(title: thumbnail.size.rawValue.capitalized, subtitle: dimensions(of: thumbnail))
+                    }
+                }
+            } else {
+                SettingsEmptyRow("No public thumbnails are available.")
             }
+        }
+    }
+
+    private func dimensions(of thumbnail: YouTubeThumbnail) -> String {
+        guard let width = thumbnail.width, let height = thumbnail.height else { return "Dimensions unavailable." }
+        return "\(width) × \(height)"
+    }
+
+    private var youtubeDestinationSection: some View {
+        SettingsSection("Destination",
+                        footer: "Create or choose a stream and review its binding first. The destination is added turned off. If the event has automatic start on at YouTube, starting to send can publish it, so review the event’s settings at YouTube.") {
+            LabeledContent {
+                Button(importing ? "Importing…" : "Add Destination") { importDestination() }
+                    .disabled(importing || snapshot.isWorking || snapshot.verifiedAt == nil || channel == nil || event == nil || event?.state == .ended)
+                    .accessibilityLabel(importing ? "Importing…" : "Add Bound Event Ingest Draft")
+            } label: {
+                SettingsRowLabel(title: "Selected Event’s Ingest",
+                                 subtitle: "Adds the server and stream key of the event’s bound stream as a new destination.")
+            }
+        }
+    }
+
+    // MARK: - Twitch
+
+    @ViewBuilder
+    private var twitchSections: some View {
+        SettingsSection("Ingest Server",
+                        footer: "Twitch’s server list is public; Stream doesn’t measure latency or availability. Choose a server from the list, or enter the one Twitch shows in your broadcaster settings. Adding the destination needs the permission to read your stream key. The destination is added turned off.") {
+            twitchDiscoveryRow
             if !twitchIngest.endpoints.isEmpty {
-                Picker("Returned Twitch ingest", selection: $twitchIngestID) {
-                    Text("Choose an ingest…").tag(nil as Int?)
+                Picker("Server", selection: $twitchIngestID) {
+                    Text("Choose a Server").tag(nil as Int?)
                     ForEach(twitchIngest.endpoints) { Text($0.name).tag(Optional($0.id)) }
-                }.disabled(importing).onChange(of: twitchIngestID) { _, id in
+                }
+                .disabled(importing)
+                .accessibilityLabel("Returned Twitch ingest")
+                .onChange(of: twitchIngestID) { _, id in
                     if let id, let endpoint = twitchIngest.endpoint(id: id, for: "twitch:\(channelID)") { twitchEndpoint = endpoint }
                 }
-                Text("Public endpoint list; no latency or availability is measured. Select a returned endpoint or enter one issued by Twitch below.").font(.caption)
             }
-            if let failure = twitchIngest.failure { Text(failure.localizedDescription).font(.caption).foregroundStyle(.orange) }
-            if let until = twitchIngest.retryUntil { Text("Ingest discovery cooldown until \(until.formatted(date: .omitted, time: .standard)).").font(.caption) }
-            TextField("Twitch ingest endpoint from your broadcaster settings", text: $twitchEndpoint)
+            if let failure = twitchIngest.failure {
+                SettingsNotice(failure.localizedDescription)
+            }
+            if let until = twitchIngest.retryUntil {
+                SettingsNotice("You can look for servers again at \(until.formatted(date: .omitted, time: .standard)).",
+                               kind: .info)
+            }
+            TextField("Server URL", text: $twitchEndpoint, prompt: Text("From your Twitch broadcaster settings"))
                 .disabled(importing)
+                .accessibilityLabel("Twitch ingest endpoint from your broadcaster settings")
                 .onChange(of: twitchEndpoint) { _, value in
                     if let id = twitchIngestID, twitchIngest.endpoints.first(where: { $0.id == id })?.endpoint != value { twitchIngestID = nil }
                 }
-            Button(importing ? "Importing…" : "Add Twitch Ingest Draft") { importDestination() }
-                .disabled(importing || snapshot.isWorking || snapshot.verifiedAt == nil || channel == nil || twitchEndpoint.isEmpty || !snapshot.scopes.contains("channel:read:stream_key"))
-            TextField("Twitch channel title", text: $twitchTitle)
-            Button("Update Channel Title") {
-                if let channel { accounts.setTwitchTitle(channelID: channel.id, title: twitchTitle) }
-            }.disabled(snapshot.isWorking || channel == nil || twitchTitle.isEmpty || !snapshot.scopes.contains("channel:manage:broadcast"))
-            Text("Twitch channel schedules are not live-event grants. Scheduling and remote event completion are unavailable; disconnecting ingest stops local delivery. No direct Twitch chat connection is granted by these scopes.").font(.caption).foregroundStyle(.secondary)
+            LabeledContent {
+                Button(importing ? "Importing…" : "Add Destination") { importDestination() }
+                    .disabled(importing || snapshot.isWorking || snapshot.verifiedAt == nil || channel == nil || twitchEndpoint.isEmpty || !snapshot.scopes.contains("channel:read:stream_key"))
+                    .accessibilityLabel(importing ? "Importing…" : "Add Twitch Ingest Draft")
+            } label: {
+                SettingsRowLabel(title: "Twitch Destination",
+                                 subtitle: "Adds this server and your channel’s stream key as a new destination.")
+            }
+        }
+        SettingsSection("Channel Title",
+                        footer: "Changing the title needs the permission to manage your broadcast. Twitch channel schedules aren’t live events, so Stream can’t schedule or end anything at Twitch; disconnecting only stops sending from this Mac. None of these permissions connects Twitch chat.") {
+            TextField("Title", text: $twitchTitle)
+                .accessibilityLabel("Twitch channel title")
+            HStack {
+                Spacer()
+                Button("Update Channel Title") {
+                    if let channel { accounts.setTwitchTitle(channelID: channel.id, title: twitchTitle) }
+                }
+                .disabled(snapshot.isWorking || channel == nil || twitchTitle.isEmpty || !snapshot.scopes.contains("channel:manage:broadcast"))
+            }
         }
     }
+
+    @ViewBuilder
+    private var twitchDiscoveryRow: some View {
+        if twitchIngest.isWorking {
+            LabeledContent {
+                Button("Cancel") { twitchIngest.cancel() }
+                    .accessibilityLabel("Cancel Discovery")
+            } label: {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Finding Twitch servers…")
+                }
+            }
+        } else {
+            LabeledContent {
+                Button("Find Servers") {
+                    twitchIngestID = nil
+                    twitchIngest.load(for: "twitch:\(channelID)")
+                }
+                .disabled(importing || twitchIngest.retryUntil != nil)
+                .accessibilityLabel("Discover Twitch Ingest Servers")
+            } label: {
+                SettingsRowLabel(title: "Twitch Servers", subtitle: "Reads Twitch’s public list of ingest servers.")
+            }
+        }
+    }
+
+    // MARK: - Restream
+
+    private var restreamSection: some View {
+        SettingsSection("Relay Destination",
+                        footer: "This doesn’t attach the selected event or choose downstream channels. Create, edit, attach, delete and end events at Restream; Stream can’t see what happens downstream or guarantee that every platform accepts scheduling. Restream must grant channels.read and stream.read. An older authorization without recorded permissions needs Forget Authorization, then connecting again in Settings › Comments › Restream. Review the relay and the destination’s profile before you turn it on. SRT and RTMPS aren’t available here.") {
+            LabeledContent {
+                Button(importing ? "Finding Relay…" : "Add Destination") { importDestination() }
+                    .disabled(importing || snapshot.isWorking || snapshot.verifiedAt == nil || channel == nil || !accounts.canRequest(.restream))
+                    .accessibilityLabel(importing ? "Discovering relay ingest…" : "Add Account Relay Ingest Draft")
+            } label: {
+                SettingsRowLabel(title: "Restream Relay",
+                                 subtitle: "Adds the account’s current RTMP relay and key as a new destination that is off.")
+            }
+        }
+    }
+
+    // MARK: - Show schedule
+
+    private var showScheduleSection: some View {
+        SettingsSection("Show Schedule", footer: showScheduleFooter) {
+            SettingsDrillInRow("Schedule Show") { openAccountPage(.schedule) }
+                .disabled(!scheduling.targets.isEmpty || destinations.draft.isEmpty)
+            if scheduling.running {
+                LabeledContent {
+                    Button("Cancel") { scheduling.cancel() }
+                        .accessibilityLabel("Cancel Scheduling")
+                } label: {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Scheduling…")
+                    }
+                }
+            }
+            if !scheduling.targets.isEmpty {
+                LabeledContent {
+                    if !scheduling.running {
+                        Button("New Show Plan") { scheduling.newPlan() }
+                    }
+                } label: {
+                    SettingsRowLabel(title: scheduling.title,
+                                     subtitle: "\(scheduling.scheduledAt?.formatted(.iso8601) ?? "") · \(scheduling.timezone)")
+                }
+                ForEach(scheduling.targets) { target in
+                    scheduleRows(target)
+                }
+            }
+        }
+    }
+
+    private var showScheduleFooter: String {
+        if !scheduling.targets.isEmpty {
+            return "A new plan can create another event. Review unconfirmed operations at the service first. A show plan doesn’t change which account a destination uses, and it doesn’t start any output."
+        }
+        if destinations.draft.isEmpty {
+            return "Add a destination before you schedule a show."
+        }
+        return "Schedules one show across your destinations. Stream creates the YouTube events; other services are scheduled at their own sites."
+    }
+
+    /// One destination of the current plan: its outcome, where to finish a
+    /// manual one, and the event Stream created for it.
+    @ViewBuilder
+    private func scheduleRows(_ target: ProviderShowSchedulingCoordinator.Target) -> some View {
+        LabeledContent {
+            Text(target.state.label)
+                .foregroundStyle(.studioSecondary)
+        } label: {
+            SettingsRowLabel(title: target.name, subtitle: target.detail.isEmpty ? nil : target.detail)
+        }
+        if target.state == .manualRequired, let provider = target.binding?.provider {
+            LabeledContent("\(provider.name) Account and Access Help") {
+                Link("Open", destination: provider.repairURL)
+                    .accessibilityLabel("Open \(provider.name) account / access repair")
+            }
+            .padding(.leading, 16)
+        }
+        if let id = target.eventID {
+            LabeledContent("Event ID") {
+                Text(id)
+                    .font(.callout.monospaced())
+                    .foregroundStyle(.studioSecondary)
+                    .textSelection(.enabled)
+            }
+            .padding(.leading, 16)
+            SettingsDrillInRow("Edit Event") {
+                if let event = accounts.snapshot(.youtube).events.first(where: { $0.id == id }) { openAccountPage(.event(.init(event: event))) }
+            }
+            .disabled(!accounts.snapshot(.youtube).events.contains(where: { $0.id == id && $0.state == .upcoming }) || !scheduledEventWriteAvailable)
+            .padding(.leading, 16)
+        }
+    }
+
     private func chooseThumbnail(_ event: ProviderEvent) {
         guard let channel else { return }
         let panel = NSOpenPanel(); panel.allowedContentTypes = [.jpeg, .png]
@@ -391,25 +753,31 @@ private struct EventEditorSelection: Identifiable, Hashable {
     let id = UUID()
     let event: ProviderEvent?
 }
+
+/// Create a YouTube event, or edit an upcoming one. The host supplies the
+/// title; Cancel and Save both leave the page.
 private struct YouTubeEventEditor: View {
     let selection: EventEditorSelection
     var save: (YouTubeEventDraft) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var draft = YouTubeEventDraft()
     @State private var timezone = TimeZone.current.identifier
-    private var zone: TimeZone { TimeZone(identifier: timezone) ?? .current }
+
     var body: some View {
-        Form {
-            Text(selection.event == nil ? "Create YouTube Event" : "Edit Upcoming YouTube Event").font(.title2)
-            ProviderEventDraftFields(draft: $draft, timezone: $timezone)
-            Text("Saving applies this privacy selection. Automatic start/stop and other content settings are preserved.").font(.caption)
-            Text("A scheduled time does not authorize Stream to publish automatically. Stream sends one request; after an uncertain error, refresh before creating again.").font(.caption).foregroundStyle(.secondary)
-            HStack {
-                Button("Cancel") { dismiss() }
-                Spacer()
-                Button("Save to YouTube") { save(draft); dismiss() }.disabled((try? draft.validate()) == nil)
+        SettingsForm {
+            SettingsSection("Event",
+                            footer: "Saving applies this privacy choice. Automatic start and stop and the event’s other settings are kept. A scheduled time doesn’t let Stream publish by itself. Stream sends one request; after an unclear error, refresh before you create the event again.") {
+                ProviderEventDraftFields(draft: $draft, timezone: $timezone)
             }
-        }.padding(20).frame(width: 540)
+            Section {
+                HStack {
+                    Spacer()
+                    Button("Cancel") { dismiss() }
+                    Button("Save to YouTube") { save(draft); dismiss() }
+                        .disabled((try? draft.validate()) == nil)
+                }
+            }
+        }
         .onAppear {
             if let event = selection.event {
                 draft = .init(title: event.title, description: event.description,
@@ -421,6 +789,8 @@ private struct YouTubeEventEditor: View {
 }
 
 /// API values stay labeled independently of the local publisher acknowledgment.
+/// A self-contained block rather than form rows: it is also shown on its own,
+/// outside a form.
 struct ProviderBroadcastStatus: View {
     @ObservedObject var accounts: ProviderAccountSession
     let binding: ProviderDestinationBinding
@@ -444,12 +814,19 @@ struct ProviderBroadcastStatus: View {
         let reading = accounts.viewerReading(binding, now: time)
         let fresh = accounts.event(binding, at: time) != nil
         let state = fresh ? event?.state.rawValue ?? "unknown" : "unknown"
-        return VStack(alignment: .leading, spacing: 3) {
+        return VStack(alignment: .leading, spacing: 4) {
             Text("Remote event: \(state) · Viewers: \(reading.count.map(String.init) ?? "unavailable")")
-                .font(.caption2).foregroundStyle(.secondary)
+                .studioTextStyle(.callout).foregroundStyle(.studioSecondary)
             if let date = reading.readAt {
                 Text("Viewer reading: \(date.formatted(date: .omitted, time: .standard)) · \(reading.freshness.rawValue)")
-                    .font(.caption2).foregroundStyle(.secondary)
+                    .studioTextStyle(.callout).foregroundStyle(.studioSecondary)
+            }
+            if let event {
+                Text(fresh ? "Remote state read \(event.verifiedAt.formatted(date: .omitted, time: .standard))" : "Remote state read \(event.verifiedAt.formatted(date: .omitted, time: .standard)) · stale; refresh to verify.")
+                    .studioTextStyle(.callout).foregroundStyle(fresh ? Color.secondary : Color.orange)
+            }
+            if let failure = snapshot.failure {
+                SettingsNotice(failure.localizedDescription)
             }
             HStack {
                 Button("Refresh Remote State") { accounts.refreshLive(binding) }.disabled(snapshot.isWorking || !accounts.canRequest(binding.provider))
@@ -457,34 +834,45 @@ struct ProviderBroadcastStatus: View {
                     Link(binding.provider == .twitch ? "Open Channel" : "Open Broadcast", destination: url)
                     Button("Copy Link") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(url.absoluteString, forType: .string) }
                 }
-            }.font(.caption)
-            if let event {
-                Text(fresh ? "Remote state read \(event.verifiedAt.formatted(date: .omitted, time: .standard))" : "Remote state read \(event.verifiedAt.formatted(date: .omitted, time: .standard)) · stale; refresh to verify.")
-                    .font(.caption2).foregroundStyle(fresh ? Color.secondary : Color.orange)
             }
-            if let failure = snapshot.failure { Text(failure.localizedDescription).font(.caption2).foregroundStyle(.orange) }
         }
     }
 }
 
+/// The fields a scheduled event is made of, as form rows.
 private struct ProviderEventDraftFields: View {
     @Binding var draft: YouTubeEventDraft
     @Binding var timezone: String
     private var zone: TimeZone { TimeZone(identifier: timezone) ?? .current }
     var body: some View {
-        Group {
-            TextField("Title (1–100 characters)", text: $draft.title)
-            TextEditor(text: $draft.description).frame(minHeight: 100).overlay(alignment: .topLeading) {
-                if draft.description.isEmpty { Text("Description (up to 5,000 characters)").foregroundStyle(.secondary).allowsHitTesting(false) }
-            }
-            Picker("Timezone", selection: $timezone) { ForEach(TimeZone.knownTimeZoneIdentifiers, id: \.self) { Text($0).tag($0) } }
-            DatePicker("Scheduled start", selection: $draft.scheduledAt, in: Date()...).environment(\.timeZone, zone)
-            Text("\(draft.scheduledAt.formatted(.iso8601)) · provider receives an absolute instant.").font(.caption).foregroundStyle(.secondary)
-            Picker("Privacy", selection: $draft.privacy) { ForEach(YouTubeEventDraft.Privacy.allCases, id: \.self) { Text($0.rawValue.capitalized).tag($0) } }
+        TextField("Title", text: $draft.title, prompt: Text("1–100 characters"))
+            .accessibilityLabel("Title (1–100 characters)")
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Description")
+            TextEditor(text: $draft.description)
+                .frame(minHeight: 72)
+                .accessibilityLabel("Description (up to 5,000 characters)")
+            Text("Up to 5,000 characters.")
+                .studioTextStyle(.callout)
+                .foregroundStyle(.studioSecondary)
         }
+        Picker("Timezone", selection: $timezone) { ForEach(TimeZone.knownTimeZoneIdentifiers, id: \.self) { Text($0).tag($0) } }
+        DatePicker("Scheduled Start", selection: $draft.scheduledAt, in: Date()...)
+            .environment(\.timeZone, zone)
+            .accessibilityLabel("Scheduled start")
+        LabeledContent {
+            Text(draft.scheduledAt.formatted(.iso8601))
+                .monospacedDigit()
+                .foregroundStyle(.studioSecondary)
+        } label: {
+            SettingsRowLabel(title: "Exact Start", subtitle: "The service receives this exact moment.")
+        }
+        Picker("Privacy", selection: $draft.privacy) { ForEach(YouTubeEventDraft.Privacy.allCases, id: \.self) { Text($0.rawValue.capitalized).tag($0) } }
     }
 }
 
+/// Schedule one show across several destinations. The host supplies the
+/// title; Cancel and Schedule both leave the page.
 struct ProviderShowSchedulingEditor: View {
     @ObservedObject var coordinator: ProviderShowSchedulingCoordinator
     let destinations: [StreamDestination]
@@ -492,27 +880,40 @@ struct ProviderShowSchedulingEditor: View {
     @State private var timezone = TimeZone.current.identifier
     @State private var selected: Set<UUID> = []
     @Environment(\.dismiss) private var dismiss
+
     var body: some View {
-        ScrollView {
-            Form {
-                Text("Schedule Show").font(.title2)
+        SettingsForm {
+            SettingsSection("Show") {
                 ProviderEventDraftFields(draft: $draft, timezone: $timezone)
-                Text("Destinations").font(.headline)
-                ForEach(destinations.prefix(64)) { destination in
-                    Toggle(isOn: Binding(get: { selected.contains(destination.id) }, set: { if $0 { selected.insert(destination.id) } else { selected.remove(destination.id) } })) {
-                        Text("\(destination.name) · \(destination.providerBinding?.provider.name ?? "Manual / custom")")
-                    }
+            }
+            SettingsSection("Destinations",
+                            footer: "Stream creates one event for each YouTube channel you own that doesn’t already have an event selected. Other destinations have to be scheduled at their own service. Existing event IDs are kept. Upload a thumbnail or edit an event from the service’s account page afterwards. Scheduling doesn’t connect an ingest, publish, or start any output.") {
+                if destinations.isEmpty {
+                    SettingsEmptyRow("No destinations yet.")
                 }
-                Text("Creates one event per owned YouTube channel without an existing event selection. Other destinations require external scheduling. Existing event IDs are preserved. Thumbnail upload and event editing remain in the provider account after creation. This does not bind ingest, publish, or start any output.").font(.caption)
+                ForEach(destinations.prefix(64)) { destination in
+                    destinationToggle(destination)
+                }
+            }
+            Section {
                 HStack {
-                    Button("Cancel") { dismiss() }
                     Spacer()
+                    Button("Cancel") { dismiss() }
                     Button("Schedule Selected Destinations") {
                         coordinator.schedule(draft, timezone: timezone, destinations: destinations.filter { selected.contains($0.id) })
                         dismiss()
-                    }.disabled(selected.isEmpty || (try? draft.validate()) == nil || !coordinator.targets.isEmpty)
+                    }
+                    .disabled(selected.isEmpty || (try? draft.validate()) == nil || !coordinator.targets.isEmpty)
                 }
-            }.padding(20)
-        }.frame(idealWidth: 580, idealHeight: 640)
+            }
+        }
+    }
+
+    private func destinationToggle(_ destination: StreamDestination) -> some View {
+        let service = destination.providerBinding?.provider.name
+        return Toggle(isOn: Binding(get: { selected.contains(destination.id) }, set: { if $0 { selected.insert(destination.id) } else { selected.remove(destination.id) } })) {
+            SettingsRowLabel(title: destination.name, subtitle: service ?? "Manual or custom")
+        }
+        .accessibilityLabel("\(destination.name) · \(service ?? "Manual / custom")")
     }
 }

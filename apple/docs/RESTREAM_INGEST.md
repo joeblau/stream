@@ -2,7 +2,7 @@
 
 Issue #133 now includes the existing native Restream account's selected relay
 endpoint rather than requiring every Restream destination to be pasted manually.
-In **Destinations → Provider Accounts and Events → Restream**, refresh channels,
+In **Settings › Destinations › Destination Options › Accounts and Events › Restream**, refresh channels,
 select a channel belonging to this account, then choose **Add Account Relay
 Ingest Draft**. This reads and imports the account-wide relay; it does not attach
 the selected event, enable downstream channels, or change remote metadata.
@@ -22,7 +22,7 @@ scoped access token and opaque broker credential. Native clients store this
 broker grant in device-bound Keychain entries; the server retains the provider
 refresh token and confidential application secret. Legacy direct-native grants
 remain preserved and inactive. Configure the trusted broker URL and authorize
-again in **Settings → Chat**; without that service, authorization and ingest
+again in **Settings → Comments → Restream**; without that service, authorization and ingest
 discovery stay unavailable. Unknown scope metadata cannot authorize stream-key
 retrieval. See [broker contract and deployment gates](RESTREAM_AUTH_BROKER.md).
 

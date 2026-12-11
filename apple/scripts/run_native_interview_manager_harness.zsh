@@ -75,6 +75,7 @@ import StreamCore
     @State private var hasCompletedFirstRun = true
     @State private var showBackups = false
     @State private var showStarterScenes = false
+    @State private var pluginInstallError: String?
     private var sceneStore: SceneStore { workspace.runtime.sceneStore }
     private var previewProgram: PreviewProgramModel { workspace.runtime.previewProgram }
     private var streamController: StreamController { workspace.runtime.controller }

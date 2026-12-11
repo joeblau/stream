@@ -3,16 +3,17 @@ import SwiftUI
 import StreamCore
 import UniformTypeIdentifiers
 
-/// P03 (issue #80): the asset library panel — the inventory UI for every
-/// user-picked file/folder the project references. Rows show kind, name,
-/// storage mode, metadata (size/duration/dimensions), usage count, and the
-/// availability badge; context actions cover reveal, rename, relink (moved
-/// file), replace (new content, same identity), and remove.
+/// P03 (issue #80): the Assets settings group — the inventory of every
+/// user-picked file and folder the project references. Each file is a row
+/// with its kind, name, storage mode, metadata (size/duration/dimensions),
+/// usage count and availability; its actions (reveal, rename, relink a moved
+/// file, replace the content under the same identity, remove) sit in the
+/// row's action menu and in its context menu.
 ///
 /// Missing assets never fail silently and never block anything: a moved
-/// file, a revoked grant, or a disconnected external disk shows as an amber
-/// badge with an inline "Relink…" repair — the rest of the library (and the
-/// program output) is unaffected.
+/// file, a revoked grant, or a disconnected external disk shows as a warning
+/// on that row with a "Relink…" repair beside it — the rest of the library
+/// (and the program output) is unaffected.
 ///
 /// `StreamMacApp` injects the dispatcher's shared asset library. Registry
 /// operations bypass scene undo and Preview/Program staging; runtime asset
@@ -29,35 +30,15 @@ struct AssetLibraryPanelView: View {
     @State private var draftName = ""
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            header
-            if store.assets.isEmpty {
-                Text("No assets yet. Import files as project copies (Stream owns the bytes) or linked references (the original stays where it is).")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            let missing = store.missingAssets
-            if !missing.isEmpty {
-                missingSummary(missing)
-            }
-            ForEach(store.assets) { asset in
-                AssetRowView(asset: asset,
-                             availability: store.availability(of: asset.id),
-                             usageSites: store.usageSites(of: asset.id),
-                             onRelink: { relinkTarget = asset },
-                             onReplace: { replaceTarget = asset },
-                             onRename: {
-                                 draftName = asset.name
-                                 renameTarget = asset
-                             },
-                             onReveal: { reveal(asset) },
-                             onRemove: { removalTarget = asset })
+        SettingsForm {
+            SettingsPaneHeader(.assets)
+            librarySection
+            addSection
+            if !store.assets.isEmpty {
+                availabilitySection
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        // File imports (copy or link — the mode button that opened it).
+        // File imports (copy or link — the row that opened the picker).
         .fileImporter(isPresented: fileImportPresented,
                       allowedContentTypes: [.item],
                       allowsMultipleSelection: true) { result in
@@ -84,7 +65,7 @@ struct AssetLibraryPanelView: View {
             Task { await store.replace(replaceTarget.id, with: url) }
             self.replaceTarget = nil
         }
-        .alert("Rename Asset", isPresented: renamePresented) {
+        .alert(renameTitle, isPresented: renamePresented) {
             TextField("Name", text: $draftName)
             Button("Rename") {
                 if let renameTarget {
@@ -93,7 +74,7 @@ struct AssetLibraryPanelView: View {
             }
             Button("Cancel", role: .cancel) {}
         }
-        .alert("Remove Asset", isPresented: removalPresented) {
+        .alert(removalTitle, isPresented: removalPresented) {
             Button("Remove", role: .destructive) {
                 if let removalTarget {
                     store.remove(removalTarget.id)
@@ -102,55 +83,87 @@ struct AssetLibraryPanelView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             if let removalTarget {
-                let sites = store.usageSites(of: removalTarget.id)
-                if removalTarget.storage == .projectCopy {
-                    Text("\"\(removalTarget.name)\" is used by \(sites.count) site(s) — those will show a missing state. The project's copy of the file is deleted.")
-                } else {
-                    Text("\"\(removalTarget.name)\" is used by \(sites.count) site(s) — those will show a missing state. The original file is left untouched.")
-                }
+                Text(removalMessage(for: removalTarget))
             }
         }
     }
 
-    private var header: some View {
-        HStack(spacing: 6) {
-            Label("Asset Library", systemImage: "shippingbox")
-                .font(.callout.weight(.semibold))
-                .foregroundStyle(.secondary)
-            Spacer()
-            Menu {
-                Button("Import Copy…") { importMode = .copy }
-                Button("Import Link…") { importMode = .link }
-                Divider()
-                Button("Link Folder…") { folderImportPresented = true }
-            } label: {
-                Image(systemName: "plus")
+    // MARK: - Library
+
+    private var librarySection: some View {
+        let missing = store.missingAssets.count
+        return SettingsSection("Library", footer: libraryFooter) {
+            if missing > 0 {
+                SettingsNotice(missing == 1
+                               ? "1 file can't be found. Relink it below to repair it."
+                               : "\(missing) files can't be found. Relink each one below to repair it.")
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .frame(width: 20)
-            .help("Import files — copy into the project or link to the original")
-            Button {
-                store.refreshAvailability()
-            } label: {
-                Image(systemName: "arrow.clockwise")
+            if store.assets.isEmpty {
+                SettingsEmptyRow("No files yet.")
             }
-            .buttonStyle(.borderless)
-            .help("Re-check availability")
+            ForEach(store.assets) { asset in
+                AssetRowView(asset: asset,
+                             availability: store.availability(of: asset.id),
+                             usageSites: store.usageSites(of: asset.id),
+                             onRelink: { relinkTarget = asset },
+                             onReplace: { replaceTarget = asset },
+                             onRename: {
+                                 draftName = asset.name
+                                 renameTarget = asset
+                             },
+                             onReveal: { reveal(asset) },
+                             onRemove: { removalTarget = asset })
+            }
         }
     }
 
-    private func missingSummary(_ missing: [LibraryAsset]) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
-            Text("\(missing.count) asset(s) need repair — use Relink on the row below.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+    private var libraryFooter: String {
+        if store.assets.isEmpty {
+            return "The images, videos, sounds and other files you add appear here, with where each one is stored and how many places use it."
         }
-        .padding(6)
-        .background(.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+        return "Use a file's action menu, or Control-click it, to show it in Finder, rename it or remove it. Relink points a file at its new location. Replace Content swaps in a different file everywhere the old one is used."
+    }
+
+    // MARK: - Adding files
+
+    private var addSection: some View {
+        SettingsSection("Add Files", footer: "You can choose several files at once.") {
+            LabeledContent {
+                Button("Choose Files…") { importMode = .copy }
+                    .help("Import files as copies inside the project")
+                    .accessibilityLabel("Choose files to copy into the project")
+            } label: {
+                SettingsRowLabel(title: "Copy Into the Project",
+                                 subtitle: "Stream keeps its own copy, so the file stays available if the original moves or is deleted.")
+            }
+            LabeledContent {
+                Button("Choose Files…") { importMode = .link }
+                    .help("Import files as links to the originals")
+                    .accessibilityLabel("Choose files to link to")
+            } label: {
+                SettingsRowLabel(title: "Link to the Original",
+                                 subtitle: "The file stays where it is, and Stream reads it from there.")
+            }
+            LabeledContent {
+                Button("Choose Folder…") { folderImportPresented = true }
+                    .help("Link a folder and everything in it")
+            } label: {
+                SettingsRowLabel(title: "Link a Folder",
+                                 subtitle: "Stream reads the folder's contents from where they are. Folders are always linked, never copied.")
+            }
+        }
+    }
+
+    private var availabilitySection: some View {
+        Section {
+            LabeledContent {
+                Button("Check Now") { store.refreshAvailability() }
+                    .help("Check again whether every file can be found")
+            } label: {
+                SettingsRowLabel(title: "Check for Missing Files",
+                                 subtitle: "Stream also checks when a disk connects or disconnects, and when you return to the app.")
+            }
+        }
     }
 
     private func reveal(_ asset: LibraryAsset) {
@@ -158,6 +171,32 @@ struct AssetLibraryPanelView: View {
         // reveal call; Finder only needs the path.
         guard let access = store.access(for: asset.id), access.isAccessible else { return }
         NSWorkspace.shared.activateFileViewerSelecting([access.url])
+    }
+
+    // MARK: - Alert copy
+
+    private var renameTitle: String {
+        guard let renameTarget else { return "Rename" }
+        return "Rename “\(renameTarget.name)”"
+    }
+
+    private var removalTitle: String {
+        guard let removalTarget else { return "Remove From the Library?" }
+        return "Remove “\(removalTarget.name)” From the Library?"
+    }
+
+    private func removalMessage(for asset: LibraryAsset) -> String {
+        let places = store.usageSites(of: asset.id).count
+        let usage: String
+        switch places {
+        case 0: usage = "Nothing in the project uses it."
+        case 1: usage = "It is used in 1 place, which will show it as missing."
+        default: usage = "It is used in \(places) places, which will show it as missing."
+        }
+        let file = asset.storage == .projectCopy
+            ? "The project's copy of the file is deleted."
+            : "The original file is left untouched."
+        return "\(usage) \(file)"
     }
 
     // MARK: - Presentation bindings
@@ -188,8 +227,9 @@ struct AssetLibraryPanelView: View {
     }
 }
 
-/// One asset row: kind badge, name/file, storage + metadata summary, usage
-/// count, and the availability badge with an inline repair affordance.
+/// One asset: a row with its kind, name, file and storage summary, its
+/// availability and its action menu, followed — only while the file is
+/// missing — by a row that says what happened and offers the repair.
 private struct AssetRowView: View {
     let asset: LibraryAsset
     let availability: AssetAvailability
@@ -201,64 +241,90 @@ private struct AssetRowView: View {
     let onRemove: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 6) {
-                Image(systemName: asset.kind.systemImage)
-                    .foregroundStyle(.secondary)
-                    .frame(width: 16)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(asset.name)
-                        .font(.callout)
-                        .lineLimit(1)
-                    Text(asset.fileName)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+        Group {
+            LabeledContent {
+                HStack(spacing: 10) {
+                    availabilityBadge
+                    actionMenu
                 }
-                Spacer()
-                availabilityBadge
+            } label: {
+                SettingsRowLabel(title: asset.name, subtitle: summary,
+                                 systemImage: asset.kind.systemImage, tint: kindTint)
             }
-            HStack(spacing: 8) {
-                Text(asset.storage.displayName)
-                if let size = asset.metadata.byteSize {
-                    Text(Self.formatBytes(size))
-                }
-                if let duration = asset.metadata.durationSeconds {
-                    Text(Self.formatDuration(duration))
-                }
-                if let width = asset.metadata.pixelWidth,
-                   let height = asset.metadata.pixelHeight {
-                    Text("\(width)×\(height)")
-                }
-                Spacer()
-                Text(usageSites.isEmpty ? "Unused" : "Used by \(usageSites.count)")
-                    .foregroundStyle(usageSites.isEmpty ? .tertiary : .secondary)
-            }
-            .font(.caption2)
-            .foregroundStyle(.secondary)
             if case .missing(let reason) = availability {
-                HStack(spacing: 6) {
-                    Text(repairHint(for: reason))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer()
+                LabeledContent {
                     Button("Relink…", action: onRelink)
-                        .controlSize(.small)
+                        .accessibilityLabel("Relink \(asset.name)")
+                } label: {
+                    SettingsNotice(repairHint(for: reason), systemImage: repairImage(for: reason))
                 }
+                .padding(.leading, 32)
             }
         }
-        .padding(.vertical, 2)
-        .contextMenu {
-            Button("Reveal in Finder", action: onReveal)
-                .disabled(!availability.isAvailable)
-            Button("Rename…", action: onRename)
-            Divider()
-            Button("Relink…", action: onRelink)
-            Button("Replace Content…", action: onReplace)
-            Divider()
-            Button("Remove from Library", role: .destructive, action: onRemove)
+        .contextMenu { actions }
+    }
+
+    /// The file, where it lives, what it is and how much it is used, on one
+    /// line under the name.
+    private var summary: String {
+        var parts = [asset.fileName, asset.storage.displayName]
+        if let size = asset.metadata.byteSize {
+            parts.append(Self.formatBytes(size))
         }
+        if let duration = asset.metadata.durationSeconds {
+            parts.append(Self.formatDuration(duration))
+        }
+        if let width = asset.metadata.pixelWidth,
+           let height = asset.metadata.pixelHeight {
+            parts.append("\(width)×\(height)")
+        }
+        parts.append(usage)
+        return parts.joined(separator: " · ")
+    }
+
+    private var usage: String {
+        switch usageSites.count {
+        case 0: "Not used"
+        case 1: "Used in 1 place"
+        default: "Used in \(usageSites.count) places"
+        }
+    }
+
+    private var kindTint: Color {
+        switch asset.kind {
+        case .video: .pink
+        case .audio: .orange
+        case .image: .blue
+        case .folder: .teal
+        case .document, .other: .gray
+        }
+    }
+
+    /// Reveal, rename, relink, replace and remove: the same actions in the
+    /// row's menu and in its context menu.
+    @ViewBuilder
+    private var actions: some View {
+        Button("Show in Finder", action: onReveal)
+            .disabled(!availability.isAvailable)
+        Button("Rename…", action: onRename)
+        Divider()
+        Button("Relink…", action: onRelink)
+        Button("Replace Content…", action: onReplace)
+        Divider()
+        Button("Remove From Library…", role: .destructive, action: onRemove)
+    }
+
+    private var actionMenu: some View {
+        Menu {
+            actions
+        } label: {
+            Image(systemName: "ellipsis.circle")
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("Show in Finder, rename, relink, replace or remove this file")
+        .accessibilityLabel("Actions for \(asset.name)")
     }
 
     @ViewBuilder
@@ -268,14 +334,24 @@ private struct AssetRowView: View {
             ProgressView()
                 .controlSize(.small)
                 .help("Checking availability…")
+                .accessibilityLabel("Checking availability")
         case .available:
             Image(systemName: "checkmark.circle.fill")
                 .foregroundStyle(.green)
                 .help("Available")
+                .accessibilityLabel("Available")
         case .missing(let reason):
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
-                .help("Missing: \(reason.displayName)")
+            HStack(spacing: 4) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .accessibilityHidden(true)
+                Text(reason.displayName)
+                    .foregroundStyle(.studioSecondary)
+                    .lineLimit(1)
+            }
+            .help("Missing: \(reason.displayName)")
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Missing: \(reason.displayName)")
         }
     }
 
@@ -286,15 +362,23 @@ private struct AssetRowView: View {
         case .notLinked:
             return "No file is linked. Relink to the original file to grant access."
         case .bookmarkUnresolvable:
-            return "The saved link no longer resolves. Relink to the file's current location."
+            return "The saved link no longer leads to a file. Relink to the file's current location."
         case .fileMovedOrDeleted:
             return "The file moved or was deleted (last at \(asset.lastKnownPath)). Relink to its new location."
         case .externalVolumeDisconnected:
-            return "The file is on a disk that isn't connected (last at \(asset.lastKnownPath)). Reconnect the disk or relink."
+            return "The file is on a disk that isn't connected (last at \(asset.lastKnownPath)). Reconnect the disk, or relink."
         case .accessRevoked:
-            return "macOS revoked access to this file. Relink to grant access again."
+            return "macOS no longer lets Stream open this file. Relink to grant access again."
         case .projectCopyMissing:
-            return "The project's copy is missing from the container. Relink to the original file to restore it."
+            return "The project's copy is missing. Relink to the original file to restore it."
+        }
+    }
+
+    private func repairImage(for reason: AssetMissingReason) -> String {
+        switch reason {
+        case .externalVolumeDisconnected: "externaldrive.badge.xmark"
+        case .accessRevoked: "lock.fill"
+        case .notLinked, .bookmarkUnresolvable, .fileMovedOrDeleted, .projectCopyMissing: "questionmark.folder.fill"
         }
     }
 

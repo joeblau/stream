@@ -43,6 +43,8 @@ struct PTZMotionButton: NSViewRepresentable {
     override init(frame: NSRect) {
         super.init(frame: frame)
         setButtonType(.momentaryPushIn)
+        // AppKit buttons do not inherit SwiftUI's disabled focus effect.
+        focusRingType = .none
         target = self; action = #selector(activateNative)
     }
     required init?(coder: NSCoder) { nil }

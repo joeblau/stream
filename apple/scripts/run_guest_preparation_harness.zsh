@@ -37,6 +37,7 @@ SWIFT
 swiftc -j2 -swift-version 6 -parse-as-library -F "$GUEST_CORE_DIR" -framework StreamCore \
     StreamMac/LayerGraph.swift StreamMac/SecondaryCanvasLayout.swift StreamMac/LayerStyle.swift StreamMac/SourceEffects.swift \
     StreamMac/TextLayer.swift StreamMac/GuestSlots.swift StreamMac/GuestPreparationView.swift \
+    StreamMac/StudioAccessibility.swift StreamMac/StudioSettingsComponents.swift \
     StreamMac/SceneModel.swift StreamMac/SceneMigration.swift StreamMac/SceneDocumentMigration.swift \
     StreamMac/LayerMotion.swift "$GUEST_DIR/SceneTransition.swift" "$GUEST_DIR/MediaValues.swift" \
     "$GUEST_DIR/WebValues.swift" "$GUEST_DIR/CompositionStores.swift" "$GUEST_DIR/StorageFixture.swift" \

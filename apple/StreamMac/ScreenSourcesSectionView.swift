@@ -1,11 +1,12 @@
 import SwiftUI
 
-/// C02 (issue #77): the screen-source registry UI, embedded in the Sources
-/// inspector tab. Every row is a project-level `SourceDefinition` whose
-/// payload pins a display, window, or application; rows show the live capture
+/// C02 (issue #77): Sources › Screen Sharing in Settings — the screen-source
+/// registry. Every source is a project-level `SourceDefinition` whose payload
+/// pins a display, window, or application, and gets a grouped-form section of
+/// its own, titled with its name: what it captures with the live capture
 /// status from `CaptureSourcePool` (capturing / idle / error, keyed by the
-/// source's payload identity) and offer rename, retarget (re-pick the pinned
-/// content), and remove.
+/// source's payload identity), its privacy, its region and zoom, then Rename
+/// and Remove. A last section adds a source.
 ///
 /// Registry edits are IMMEDIATE (S05 semantics): `SceneStore.addSource /
 /// renameSource / updateSource / removeSource` write the project registry
@@ -15,21 +16,21 @@ import SwiftUI
 /// Removing a source leaves bound layers rendering their inline payload
 /// (they become unbound), so removal never changes what the canvas shows.
 ///
-/// C03 (issue #78): rows also carry a privacy indicator (shown whenever the
-/// source's EFFECTIVE options — per-source over the global defaults — hide
-/// the cursor, app audio, or any apps/windows) and a "Privacy…" editor that
-/// writes the payload back through `updateSource`, re-keying the capture so
-/// exclusions apply by capture restart, never mid-frame.
+/// C03 (issue #78): the Privacy row says what the source's EFFECTIVE options
+/// — per-source over the global defaults — hide (the cursor, app audio, or
+/// any apps/windows), and opens the editor that writes the payload back
+/// through `updateSource`, re-keying the capture so exclusions apply by
+/// capture restart, never mid-frame.
 ///
-/// C04 (issue #104): rows likewise carry a crop indicator (region, zoom, or
-/// app tracking configured) and a "Region & Zoom…" editor for the capture
+/// C04 (issue #104): the Region & Zoom row likewise says what is configured
+/// (region, zoom, or app tracking) and opens the editor for the capture
 /// region, follow-cursor zoom, and opt-in active-app tracking.
 struct ScreenSourcesSectionView: View {
     @EnvironmentObject private var sceneStore: SceneStore
     @EnvironmentObject private var controller: StreamController
     /// C03: the applied global privacy defaults the per-source options
-    /// resolve against (drives the privacy indicator and the editor's
-    /// "Default" labels).
+    /// resolve against (drives the Privacy row and the editor's "Default"
+    /// labels).
     @EnvironmentObject private var session: SettingsSession
 
     /// Picker sheet mode: registering a new source vs. retargeting an
@@ -59,22 +60,27 @@ struct ScreenSourcesSectionView: View {
     }
 
     var body: some View {
-        Section {
+        ForEach(screenSources) { source in
+            SettingsSection(source.name) {
+                sourceRows(source)
+            }
+        }
+        SettingsSection(footer: "A screen source captures one display, window or app, and any scene can use it. It captures only while a visible layer uses it.") {
             if screenSources.isEmpty {
-                Text("No screen sources yet. Add one to capture a specific display, window, or application as a reusable source.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                SettingsEmptyRow("No screen sources yet.")
             }
-            ForEach(screenSources) { source in
-                sourceRow(source)
-            }
-            Button {
-                pickerMode = .add
-            } label: {
-                Label("Add Screen Source…", systemImage: "plus")
-            }
-        } header: {
-            Text("Screen Sources")
+            addRow
+        }
+    }
+
+    /// The row that adds a source. It is always on the page, so it also
+    /// carries the sheets and the rename alert every row opens.
+    private var addRow: some View {
+        LabeledContent {
+            Button("Choose…") { pickerMode = .add }
+                .accessibilityLabel("Add Screen Source")
+        } label: {
+            SettingsRowLabel(title: "Add Screen Source", subtitle: "A display, a window or an app.")
         }
         .studioSheet(item: $pickerMode) { mode in
             ScreenSourcePickerView { name, payload in
@@ -117,107 +123,68 @@ struct ScreenSourcesSectionView: View {
         }
     }
 
+    private func beginRename(_ source: SourceDefinition) {
+        draftName = source.name
+        renameTarget = source
+    }
+
     // MARK: - Rows
 
-    private func sourceRow(_ source: SourceDefinition) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: targetImage(for: source))
-                .foregroundStyle(.secondary)
-                .frame(width: 16)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(source.name)
-                    .lineLimit(1)
-                Text(targetDescription(for: source))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            Spacer()
-            regionIndicator(for: source)
-            privacyIndicator(for: source)
-            statusBadge(for: source)
+    /// One source's section: what it captures, then its privacy, its region
+    /// and zoom, and the actions on the source itself.
+    @ViewBuilder
+    private func sourceRows(_ source: SourceDefinition) -> some View {
+        LabeledContent {
+            Button("Change…") { pickerMode = .retarget(source) }
+                .help("Choose a different display, window or app for this source.")
+                .accessibilityLabel("Change what \(source.name) captures")
+        } label: {
+            SettingsRowLabel(title: targetTitle(for: source), subtitle: stateSummary(for: source),
+                             systemImage: targetImage(for: source), tint: .indigo)
         }
         .contextMenu {
-            Button("Rename…") {
-                draftName = source.name
-                renameTarget = source
-            }
-            Button("Change Target…") {
-                pickerMode = .retarget(source)
-            }
-            .help("Re-pick the display, window, or application this source captures")
-            Button("Privacy…") {
-                privacyTarget = source
-            }
-            .help("Cursor, audio, and app/window exclusions for this source")
-            Button("Region & Zoom…") {
-                regionTarget = source
-            }
-            .help("Capture region, follow-cursor zoom, and active-app tracking for this source")
+            Button("Rename…") { beginRename(source) }
+            Button("Change Target…") { pickerMode = .retarget(source) }
+            Button("Privacy…") { privacyTarget = source }
+            Button("Region & Zoom…") { regionTarget = source }
             Divider()
             Button("Remove Source", role: .destructive) {
                 sceneStore.removeSource(source.id)
             }
         }
+
+        if case .error(let message) = status(for: source) {
+            SettingsNotice(message)
+        }
+
+        LabeledContent {
+            Button("Edit…") { privacyTarget = source }
+                .help("The cursor, app audio, and the apps and windows this source leaves out.")
+                .accessibilityLabel("Edit privacy for \(source.name)")
+        } label: {
+            SettingsRowLabel(title: "Privacy", subtitle: privacySummary(for: source))
+        }
+
+        LabeledContent {
+            Button("Edit…") { regionTarget = source }
+                .help("The capture region, zoom that follows the cursor, and following the frontmost app.")
+                .accessibilityLabel("Edit region and zoom for \(source.name)")
+        } label: {
+            SettingsRowLabel(title: "Region & Zoom", subtitle: regionSummary(for: source))
+        }
+
+        HStack {
+            Spacer()
+            Button("Rename…") { beginRename(source) }
+                .accessibilityLabel("Rename \(source.name)")
+            Button("Remove", role: .destructive) {
+                sceneStore.removeSource(source.id)
+            }
+            .accessibilityLabel("Remove \(source.name)")
+        }
     }
 
     // MARK: - Status
-
-    /// C04: a crop icon when this source carries a region, zoom, or app
-    /// tracking configuration, so a cropped/followed capture is always
-    /// visible in the row, never silently applied.
-    @ViewBuilder
-    private func regionIndicator(for source: SourceDefinition) -> some View {
-        if case .screen(let payload) = source.payload, payload.hasRegionDynamics {
-            Label(regionSummary(payload), systemImage: "crop")
-                .labelStyle(.iconOnly)
-                .foregroundStyle(.purple)
-                .help(regionSummary(payload))
-        }
-    }
-
-    private func regionSummary(_ payload: ScreenSourcePayload) -> String {
-        var parts: [String] = []
-        if payload.region != nil { parts.append("region") }
-        if payload.zoom.isEnabled {
-            parts.append("zoom ×\(String(format: "%.2g", payload.zoom.zoomFactor))")
-        }
-        if payload.appTracking.isEnabled {
-            let count = payload.appTracking.allowedBundleIDs.count
-            parts.append("follows \(count) app\(count == 1 ? "" : "s")")
-        }
-        return "Capture: " + parts.joined(separator: ", ")
-    }
-
-    /// C03: a shield icon when this source's EFFECTIVE privacy (per-source
-    /// options over the global defaults) hides anything — cursor, app audio,
-    /// or excluded apps/windows — so an active exclusion is always visible
-    /// in the row, never silently applied.
-    @ViewBuilder
-    private func privacyIndicator(for source: SourceDefinition) -> some View {
-        if case .screen(let payload) = source.payload {
-            let effective = payload.effectivePrivacy(defaults: session.activeSettings)
-            if effective.isActive {
-                Label(privacySummary(effective), systemImage: "eye.slash.fill")
-                    .labelStyle(.iconOnly)
-                    .foregroundStyle(.blue)
-                    .help(privacySummary(effective))
-            }
-        }
-    }
-
-    private func privacySummary(_ privacy: EffectiveCapturePrivacy) -> String {
-        var parts: [String] = []
-        if !privacy.showsCursor { parts.append("cursor hidden") }
-        if !privacy.capturesAudio { parts.append("app audio excluded") }
-        if !privacy.excludedBundleIDs.isEmpty {
-            parts.append("\(privacy.excludedBundleIDs.count) app\(privacy.excludedBundleIDs.count == 1 ? "" : "s") excluded")
-        }
-        if !privacy.excludedWindows.isEmpty {
-            parts.append("\(privacy.excludedWindows.count) window\(privacy.excludedWindows.count == 1 ? "" : "s") excluded")
-        }
-        return "Privacy: " + parts.joined(separator: ", ")
-    }
 
     private enum SourceStatus {
         case capturing, idle, error(String)
@@ -238,28 +205,68 @@ struct ScreenSourcesSectionView: View {
         return .idle
     }
 
-    @ViewBuilder
-    private func statusBadge(for source: SourceDefinition) -> some View {
+    /// The line under what the source captures: its state, plus how a
+    /// display that isn't pinned yet gets chosen.
+    private func stateSummary(for source: SourceDefinition) -> String {
+        let state: String
         switch status(for: source) {
-        case .capturing:
-            Label("Capturing", systemImage: "circle.fill")
-                .labelStyle(.iconOnly)
-                .foregroundStyle(.green)
-                .help("Capturing")
-        case .idle:
-            Label("Idle", systemImage: "circle")
-                .labelStyle(.iconOnly)
-                .foregroundStyle(.tertiary)
-                .help("Idle — capture starts when a visible layer uses this source")
-        case .error(let message):
-            Label("Error", systemImage: "exclamationmark.triangle.fill")
-                .labelStyle(.iconOnly)
-                .foregroundStyle(.orange)
-                .help(message)
+        case .capturing: state = "Capturing"
+        case .idle: state = "Idle"
+        case .error: state = "Unavailable"
         }
+        if case .screen(let payload) = source.payload,
+           payload.target == .display, payload.targetIdentifier == nil {
+            return "\(state). macOS asks which display to share when the source is first used."
+        }
+        return state
     }
 
     // MARK: - Descriptions
+
+    /// C03: what this source's EFFECTIVE privacy (per-source options over the
+    /// global defaults) hides — cursor, app audio, or excluded apps/windows —
+    /// so an active exclusion is always visible in the section, never
+    /// silently applied.
+    private func privacySummary(for source: SourceDefinition) -> String {
+        guard case .screen(let payload) = source.payload else { return "" }
+        let privacy = payload.effectivePrivacy(defaults: session.activeSettings)
+        guard privacy.isActive else { return "Nothing is hidden." }
+        var parts: [String] = []
+        if !privacy.showsCursor { parts.append("cursor hidden") }
+        if !privacy.capturesAudio { parts.append("app audio excluded") }
+        if !privacy.excludedBundleIDs.isEmpty {
+            parts.append("\(privacy.excludedBundleIDs.count) app\(privacy.excludedBundleIDs.count == 1 ? "" : "s") excluded")
+        }
+        if !privacy.excludedWindows.isEmpty {
+            parts.append("\(privacy.excludedWindows.count) window\(privacy.excludedWindows.count == 1 ? "" : "s") excluded")
+        }
+        return sentence(parts)
+    }
+
+    /// C04: the region, zoom, or app tracking this source carries, so a
+    /// cropped/followed capture is always visible in the section, never
+    /// silently applied.
+    private func regionSummary(for source: SourceDefinition) -> String {
+        guard case .screen(let payload) = source.payload else { return "" }
+        guard payload.hasRegionDynamics else { return "Not cropped or zoomed." }
+        var parts: [String] = []
+        if payload.region != nil { parts.append("custom region") }
+        if payload.zoom.isEnabled {
+            parts.append("zoom ×\(String(format: "%.2g", payload.zoom.zoomFactor))")
+        }
+        if payload.appTracking.isEnabled {
+            let count = payload.appTracking.allowedBundleIDs.count
+            parts.append("follows \(count) app\(count == 1 ? "" : "s")")
+        }
+        return sentence(parts)
+    }
+
+    /// Joins the parts of a summary into one sentence: "Cursor hidden, 2 apps
+    /// excluded."
+    private func sentence(_ parts: [String]) -> String {
+        let text = parts.joined(separator: ", ")
+        return text.prefix(1).uppercased() + String(text.dropFirst()) + "."
+    }
 
     private func targetImage(for source: SourceDefinition) -> String {
         guard case .screen(let payload) = source.payload else { return "display" }
@@ -270,17 +277,12 @@ struct ScreenSourcesSectionView: View {
         }
     }
 
-    private func targetDescription(for source: SourceDefinition) -> String {
+    private func targetTitle(for source: SourceDefinition) -> String {
         guard case .screen(let payload) = source.payload else { return "" }
         switch payload.target {
-        case .display:
-            return payload.targetIdentifier == nil
-                ? "Display — chosen by the system picker"
-                : "Display \(payload.targetIdentifier ?? "")"
-        case .window:
-            return "Window"
-        case .application:
-            return "Application"
+        case .display: return "Display"
+        case .window: return "Window"
+        case .application: return "Application"
         }
     }
 

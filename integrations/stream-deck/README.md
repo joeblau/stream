@@ -13,7 +13,7 @@ Requirements: macOS 14 or later, Stream Deck 7.1 or later, and a Stream Studio b
 
 How it connects: the plugin asks Stream over loopback (`127.0.0.1:32145`) to pair. Stream sends a one-time code only to the running, Elgato-signed Stream Deck app, as `streamdeck://plugins/message/com.joeblau.stream-studio/pair?code=…`, without bringing Stream Deck forward. Stream Deck routes it to the plugin, which returns the code on the same connection and receives its token. Another local process that asks never sees the code, and the token never appears in a URL or log. Stream keeps the token in its Keychain and reuses one **Stream Deck** client; the plugin keeps it only in memory and pairs again after it restarts.
 
-To disconnect Stream Deck, turn off **Connect Stream Deck automatically** in Stream Settings › Controllers. That revokes its client and refuses new pairing requests. Revoking the **Stream Deck** client while the switch is on only resets it: the plugin pairs again.
+To disconnect Stream Deck, turn off **Connect Stream Deck Automatically** in Stream Settings › Controllers. That revokes its client and refuses new pairing requests. Revoking the **Stream Deck** client (Settings › Controllers › Paired Clients) while the switch is on only resets it: the plugin pairs again.
 
 ## Commands and feedback
 

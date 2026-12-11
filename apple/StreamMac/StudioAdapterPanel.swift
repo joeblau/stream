@@ -1,7 +1,23 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-struct StudioAdapterPanel: View {
+/// Controllers, first page: the row that opens the adapters.
+struct StudioAdapterLink: View {
+    @ObservedObject var manager: StudioAdapterManager
+
+    var body: some View {
+        Section {
+            SettingsLink("Adapters", subtitle: "Other apps that control the studio through a paired client.",
+                         systemImage: "puzzlepiece.extension.fill", tint: .green,
+                         detail: manager.document.adapters.isEmpty ? nil : String(manager.document.adapters.count),
+                         value: StudioControllerPage.adapters)
+        }
+    }
+}
+
+/// Controllers › Adapters: the registered adapters, and registering another
+/// from its manifest file.
+struct StudioAdaptersPage: View {
     @ObservedObject var manager: StudioAdapterManager
     @ObservedObject var server: StudioLocalControlServer
     @ObservedObject private var pairingStore: StudioControlPairingStore
@@ -9,55 +25,92 @@ struct StudioAdapterPanel: View {
     @State private var manifest: StudioAdapterManifest?
     @State private var clientID: UUID?
     @State private var error: String?
+
     init(manager: StudioAdapterManager, server: StudioLocalControlServer) {
         self.manager = manager; self.server = server; pairingStore = server.pairingStore
     }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label("Optional Adapters", systemImage: "puzzlepiece.extension").font(.headline)
-            Text("External control processes connect through paired Local Control. Source/output media transports are not available in this version.")
-                .font(.caption).foregroundStyle(.secondary)
-            if let error = manager.persistenceError { Text(error).foregroundStyle(.orange).font(.caption) }
-            ForEach(manager.document.adapters) { adapter in
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        VStack(alignment: .leading) {
-                            Text(adapter.manifest.name)
-                            Text("\(adapter.manifest.vendor) · \(adapter.manifest.adapterVersion) · \(manager.status(adapter, server: server))")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Toggle("Enabled", isOn: Binding(get: { adapter.enabled }, set: { enabled in perform { try manager.setEnabled(adapter.id, enabled) } }))
-                            .labelsHidden().accessibilityLabel("Enable \(adapter.manifest.name)")
-                        Button("Remove and Revoke") { perform { try manager.remove(adapter.id) } }
-                    }
-                    Text("Approved commands: \(adapter.manifest.control?.allowedCommandIDs.joined(separator: ", ") ?? "None")")
-                        .font(.caption.monospaced()).textSelection(.enabled)
+        SettingsForm {
+            SettingsSection("Registered Adapters",
+                            footer: "An adapter is a separate process that controls the studio through a paired client. Adapters can't carry source or output media in this version.") {
+                if let error = manager.persistenceError {
+                    SettingsNotice(error)
                 }
-                .padding(10).background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+                if manager.document.adapters.isEmpty {
+                    SettingsEmptyRow("No adapters are registered.")
+                }
+                ForEach(manager.document.adapters) { adapter in
+                    Toggle(isOn: Binding(get: { adapter.enabled },
+                                         set: { enabled in perform { try manager.setEnabled(adapter.id, enabled) } })) {
+                        SettingsRowLabel(title: adapter.manifest.name,
+                                         subtitle: "\(adapter.manifest.vendor) · \(adapter.manifest.adapterVersion) · \(manager.status(adapter, server: server))")
+                    }
+                    .accessibilityLabel("Enable \(adapter.manifest.name)")
+                    LabeledContent {
+                        Button("Remove and Revoke", role: .destructive) { perform { try manager.remove(adapter.id) } }
+                            .accessibilityLabel("Remove and revoke \(adapter.manifest.name)")
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Approved Commands")
+                            Text(adapter.manifest.control?.allowedCommandIDs.joined(separator: ", ") ?? "None")
+                                .font(.callout.monospaced())
+                                .foregroundStyle(.studioSecondary)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(.leading, 16)
+                }
             }
-            if manager.document.adapters.isEmpty { Text("No optional adapters registered.").foregroundStyle(.secondary) }
-            Button("Register Adapter Manifest…") { importing = true }
             if let manifest {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Register \(manifest.name)").font(.headline)
-                    Text("This manifest requests \(manifest.control?.allowedCommandIDs.count ?? 0) explicit commands. Pair a dedicated client first, then select it. New registrations start disabled.")
-                        .font(.caption)
-                    Text(manifest.control?.allowedCommandIDs.joined(separator: ", ") ?? "State inspection only")
-                        .font(.caption.monospaced()).textSelection(.enabled)
-                    Picker("Dedicated paired client", selection: $clientID) {
-                        Text("Select a paired client").tag(Optional<UUID>.none)
+                SettingsSection("Register \(manifest.name)",
+                                footer: "Pair a client for this adapter alone, then choose it here. A new adapter starts turned off.") {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(manifest.control?.allowedCommandIDs.isEmpty == false
+                             ? "Asks to Run \(manifest.control?.allowedCommandIDs.count ?? 0) Commands"
+                             : "Reads Studio State Only")
+                        if let commands = manifest.control?.allowedCommandIDs, !commands.isEmpty {
+                            Text(commands.joined(separator: ", "))
+                                .font(.callout.monospaced())
+                                .foregroundStyle(.studioSecondary)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    Picker("Paired Client", selection: $clientID) {
+                        Text("Choose a Client").tag(Optional<UUID>.none)
                         ForEach(pairingStore.clients) { client in Text(client.name).tag(Optional(client.id)) }
                     }
+                    .accessibilityLabel("Dedicated paired client")
                     HStack {
-                        Button("Register Disabled") {
-                            if let clientID { perform { try manager.register(manifest, clientID: clientID); self.manifest = nil; self.clientID = nil } }
-                        }.disabled(clientID == nil)
+                        Spacer()
                         Button("Cancel") { self.manifest = nil; clientID = nil }
+                        Button("Register") {
+                            if let clientID {
+                                perform { try manager.register(manifest, clientID: clientID); self.manifest = nil; self.clientID = nil }
+                            }
+                        }
+                        .disabled(clientID == nil)
+                        .accessibilityLabel("Register disabled")
                     }
-                }.padding(10).background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+                }
+            } else {
+                Section {
+                    LabeledContent {
+                        Button("Choose File…") { importing = true }
+                            .accessibilityLabel("Register adapter manifest")
+                    } label: {
+                        SettingsRowLabel(title: "Register an Adapter", subtitle: "Choose the adapter's manifest file.")
+                    }
+                }
             }
-            if let error { Text(error).foregroundStyle(.orange).font(.caption).accessibilityLabel("Adapter error: \(error)") }
+            if let error {
+                Section {
+                    SettingsNotice(error)
+                        .accessibilityLabel("Adapter error: \(error)")
+                }
+            }
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.json]) { result in
             perform {
@@ -72,6 +125,7 @@ struct StudioAdapterPanel: View {
             }
         }
     }
+
     private func perform(_ action: () throws -> Void) {
         do { try action(); error = nil } catch { self.error = error.localizedDescription }
     }

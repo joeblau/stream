@@ -1,15 +1,13 @@
 import SwiftUI
 import StreamCore
 
-/// E06 (issue #165): the PTZ camera section for the Sources inspector —
-/// network target configuration, a pan/tilt/zoom pad with speed controls,
-/// recallable presets, and the explicit opt-in scene→preset recall links.
+/// E06 (issue #165): Sources › PTZ Controls in Settings — network PTZ camera
+/// configuration and control as grouped-form sections. Each camera gets a
+/// section titled with its name (connection, the pan/tilt pad, zoom and the
+/// speed controls) and a second one for its recallable presets and the
+/// explicit opt-in scene→preset recall link. A last section adds a camera.
 ///
-/// INTEGRATION HOOK (orchestrator): `MainWindowView.swift` is owned by the
-/// E01 agent, so the one-line insertion is left to the merge owner:
-/// add `PTZControlSectionView()` to the inspector `Form` next to
-/// `SceneBehaviorSectionView()` (~line 532). The view reads the shared
-/// `StudioCommandDispatcher` from the environment (already injected there)
+/// The view reads the shared `StudioCommandDispatcher` from the environment
 /// and observes `dispatcher.ptzStore` / `dispatcher.ptz` directly — no other
 /// wiring, no new environment objects required.
 ///
@@ -21,29 +19,48 @@ struct PTZControlSectionView: View {
     @State private var isAddingTarget = false
 
     var body: some View {
-        Section("PTZ Cameras") {
-            PTZTargetListContent(
-                store: dispatcher.ptzStore,
-                controller: dispatcher.ptz,
-                stagedSceneID: dispatcher.state.stagedSceneID,
-                dispatcher: dispatcher)
-            Button("Add Network Camera…") { isAddingTarget = true }
-        }
-        .onDisappear {
-            // The controls are gone — stop every camera with outstanding
-            // motion (the issue's stop-on-focus-loss requirement).
-            dispatcher.ptz.endInteractiveControl()
-        }
-        .studioSheet(isPresented: $isAddingTarget) {
-            PTZTargetEditorSheet { target in
-                dispatcher.execute(.ptzAddTarget(target))
+        PTZTargetListContent(
+            store: dispatcher.ptzStore,
+            controller: dispatcher.ptz,
+            stagedSceneID: dispatcher.state.stagedSceneID,
+            dispatcher: dispatcher)
+        SettingsSection(footer: "Stream controls network cameras that use VISCA over IP. Pan, tilt and zoom on USB cameras isn't available.") {
+            PTZEmptyRow(store: dispatcher.ptzStore)
+            LabeledContent {
+                Button("Add…") { isAddingTarget = true }
+                    .accessibilityLabel("Add Network Camera")
+            } label: {
+                SettingsRowLabel(title: "Add Network Camera",
+                                 subtitle: "A pan, tilt and zoom camera on your network.")
+            }
+            .onDisappear {
+                // The controls are gone — stop every camera with outstanding
+                // motion (the issue's stop-on-focus-loss requirement).
+                dispatcher.ptz.endInteractiveControl()
+            }
+            .studioSheet(isPresented: $isAddingTarget) {
+                PTZTargetEditorSheet { target in
+                    dispatcher.execute(.ptzAddTarget(target))
+                }
             }
         }
     }
 }
 
-/// The section's content, split out so `@ObservedObject` can subscribe to
-/// the store/controller directly (the section view itself only observes the
+/// The placeholder row while no camera is configured, split out so
+/// `@ObservedObject` can subscribe to the store directly.
+private struct PTZEmptyRow: View {
+    @ObservedObject var store: PTZPresetStore
+
+    var body: some View {
+        if store.targets.isEmpty {
+            SettingsEmptyRow("No PTZ cameras yet.")
+        }
+    }
+}
+
+/// The cameras' sections, split out so `@ObservedObject` can subscribe to
+/// the store/controller directly (the page view itself only observes the
 /// dispatcher from the environment).
 private struct PTZTargetListContent: View {
     @ObservedObject var store: PTZPresetStore
@@ -52,11 +69,6 @@ private struct PTZTargetListContent: View {
     let dispatcher: StudioCommandDispatcher
 
     var body: some View {
-        if store.targets.isEmpty {
-            Text("No PTZ cameras configured. VISCA-over-IP targets only — UVC PTZ is unavailable in the sandboxed app (see the compatibility notes in StreamCore/PTZ.swift).")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
         ForEach(store.targets) { target in
             PTZTargetControlView(target: target,
                                  store: store,
@@ -67,8 +79,9 @@ private struct PTZTargetListContent: View {
     }
 }
 
-/// One target: connection status, the movement pad, zoom, presets, and the
-/// staged scene's recall link.
+/// One camera: a section with its connection, the movement pad, zoom and the
+/// speeds, then a section with its presets and the staged scene's recall
+/// link.
 private struct PTZTargetControlView: View {
     let target: PTZTarget
     @ObservedObject var store: PTZPresetStore
@@ -89,21 +102,25 @@ private struct PTZTargetControlView: View {
     }
 
     var body: some View {
-        DisclosureGroup {
-            connectionLine
-            movementPad
-            zoomRow
-            speedSliders
-            presetGrid
-            sceneRecallRow
-        } label: {
-            HStack {
-                Text(target.name)
-                Spacer()
-                Text(connectionLabel)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+        SettingsSection(target.name,
+                        footer: "Hold an arrow or a zoom button to move the camera, and release it to stop.") {
+            connectionRow
+            if case .failed(let reason) = controller.connectionStates[target.id] {
+                SettingsNotice(reason)
             }
+            LabeledContent("Pan and Tilt") {
+                movementPad
+            }
+            LabeledContent("Zoom") {
+                zoomRow
+            }
+            speedSliders
+        }
+        SettingsSection("\(target.name) Presets",
+                        footer: "Click an empty slot to save the camera's current position in it, with the name you typed. Click a saved preset to move the camera to it, or Control-click it to remove it.") {
+            TextField("New Preset Name", text: $presetName, prompt: Text("Optional"))
+            presetGrid
+            sceneRecallRows
         }
     }
 
@@ -118,20 +135,22 @@ private struct PTZTargetControlView: View {
         }
     }
 
-    @ViewBuilder
-    private var connectionLine: some View {
-        Text("\(target.kind.displayName) · \(target.host):\(target.port) · VISCA address \(target.cameraAddress)")
-            .font(.caption)
-            .foregroundStyle(.secondary)
-        if case .failed(let reason) = controller.connectionStates[target.id] {
-            Text(reason)
-                .font(.caption)
-                .foregroundStyle(.orange)
+    /// Where the camera is and whether Stream can reach it, with Remove.
+    private var connectionRow: some View {
+        LabeledContent {
+            Button("Remove", role: .destructive) {
+                dispatcher.execute(.ptzRemoveTarget(target.id))
+            }
+            .accessibilityLabel("Remove \(target.name)")
+        } label: {
+            SettingsRowLabel(title: "\(target.host):\(target.port)",
+                             subtitle: "\(connectionLabel) · \(target.kind.displayName) · VISCA address \(target.cameraAddress)",
+                             systemImage: "video.fill", tint: .gray)
         }
-        Button("Remove Camera", role: .destructive) {
-            dispatcher.execute(.ptzRemoveTarget(target.id))
+        .onDisappear {
+            // This camera's controls are gone — stop outstanding motion.
+            controller.endInteractiveControl()
         }
-        .font(.caption)
     }
 
     // MARK: Movement pad (press to drive, release to stop)
@@ -190,44 +209,37 @@ private struct PTZTargetControlView: View {
         return result.error == nil ? controller.motionLease(for: target.id) : nil
     }
 
+    /// How fast the pad and the zoom buttons drive the camera. Whole steps,
+    /// as the camera takes them.
+    @ViewBuilder
     private var speedSliders: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Slider(value: $panSpeed, in: 1...Double(VISCAPacket.maxPanSpeed)) {
-                Text("Pan Speed")
-            }
-            Slider(value: $tiltSpeed, in: 1...Double(VISCAPacket.maxTiltSpeed)) {
-                Text("Tilt Speed")
-            }
-            Slider(value: $zoomSpeed, in: 0...Double(VISCAPacket.maxZoomSpeed)) {
-                Text("Zoom Speed")
-            }
-        }
-        .controlSize(.small)
+        SettingsSliderRow(title: "Pan Speed", accessibilityLabel: "\(target.name) pan speed",
+                          value: $panSpeed, range: 1...Double(VISCAPacket.maxPanSpeed), step: 1,
+                          valueText: String(Int(panSpeed)), accessibilityValue: String(Int(panSpeed)))
+        SettingsSliderRow(title: "Tilt Speed", accessibilityLabel: "\(target.name) tilt speed",
+                          value: $tiltSpeed, range: 1...Double(VISCAPacket.maxTiltSpeed), step: 1,
+                          valueText: String(Int(tiltSpeed)), accessibilityValue: String(Int(tiltSpeed)))
+        SettingsSliderRow(title: "Zoom Speed", accessibilityLabel: "\(target.name) zoom speed",
+                          value: $zoomSpeed, range: 0...Double(VISCAPacket.maxZoomSpeed), step: 1,
+                          valueText: String(Int(zoomSpeed)), accessibilityValue: String(Int(zoomSpeed)))
     }
 
     // MARK: Presets
 
+    /// The camera's eight preset slots: a saved one recalls, an empty one
+    /// stores the current position.
     private var presetGrid: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("Presets")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 44))], spacing: 4) {
-                ForEach(0..<8, id: \.self) { slot in
-                    presetButton(UInt8(slot))
-                }
-            }
-            HStack {
-                TextField("Preset name", text: $presetName)
-                    .textFieldStyle(.roundedBorder)
-                    .controlSize(.small)
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 88), spacing: 6)], spacing: 6) {
+            ForEach(0..<8, id: \.self) { slot in
+                presetButton(UInt8(slot))
             }
         }
     }
 
     private func presetButton(_ number: UInt8) -> some View {
         let preset = store.preset(number: number, forTargetID: target.id)
-        return Button(preset.map { "\($0.number): \($0.name)" } ?? "\(number)") {
+        let title: String = preset.map { "\($0.number): \($0.name)" } ?? "\(number)"
+        return Button {
             if preset != nil {
                 dispatcher.execute(.ptzRecallPreset(target.id, number: number))
             } else {
@@ -236,13 +248,16 @@ private struct PTZTargetControlView: View {
                                                    number: number,
                                                    name: name.isEmpty ? nil : name))
             }
+        } label: {
+            Text(title)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity)
         }
-        .controlSize(.small)
         .modifier(StudioGlassButtonStyle(prominent: false))
         .tint(preset == nil ? nil : .accentColor)
         .help(preset == nil
-              ? "Store the camera's current position into slot \(number)"
-              : "Recall slot \(number)")
+              ? "Save the camera's current position in slot \(number)."
+              : "Move the camera to preset \(number).")
         .contextMenu {
             if preset != nil {
                 Button("Remove Preset", role: .destructive) {
@@ -255,21 +270,24 @@ private struct PTZTargetControlView: View {
     // MARK: Scene-linked recall (explicit opt-in, fires on Take to program)
 
     @ViewBuilder
-    private var sceneRecallRow: some View {
+    private var sceneRecallRows: some View {
         if let stagedSceneID, !presets.isEmpty {
             let link = recallLink
-            Toggle("Recall Preset When Scene Goes Live",
-                   isOn: Binding(
-                    get: { link?.recallOnProgramEntry ?? false },
-                    set: { armed in
-                        let preset = link?.presetNumber ?? presets[0].number
-                        dispatcher.execute(.ptzSetSceneRecall(PTZSceneRecallLink(
-                            id: link?.id ?? UUID(),
-                            sceneID: stagedSceneID.rawValue,
-                            targetID: target.id,
-                            presetNumber: preset,
-                            recallOnProgramEntry: armed)))
-                    }))
+            Toggle(isOn: Binding(
+                get: { link?.recallOnProgramEntry ?? false },
+                set: { armed in
+                    let preset = link?.presetNumber ?? presets[0].number
+                    dispatcher.execute(.ptzSetSceneRecall(PTZSceneRecallLink(
+                        id: link?.id ?? UUID(),
+                        sceneID: stagedSceneID.rawValue,
+                        targetID: target.id,
+                        presetNumber: preset,
+                        recallOnProgramEntry: armed)))
+                })
+            ) {
+                SettingsRowLabel(title: "Recall Preset When Scene Goes Live",
+                                 subtitle: "For the scene staged in Preview. The camera moves only when you take that scene to Program, never while you preview it.")
+            }
             if let link {
                 Picker("Preset", selection: Binding(
                     get: { link.presetNumber },
@@ -282,11 +300,8 @@ private struct PTZTargetControlView: View {
                             Text("\(preset.number): \(preset.name)").tag(preset.number)
                         }
                     }
-                    .controlSize(.small)
                     .disabled(!link.recallOnProgramEntry)
-                Text("Fires only when this scene becomes PROGRAM via Take — previewing never moves the camera.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .padding(.leading, 16)
             }
         }
     }
@@ -307,19 +322,21 @@ private struct PTZTargetEditorSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Add Network PTZ Camera").font(.headline)
-            TextField("Name (e.g. Stage Left)", text: $name)
-            TextField("Host (IP or hostname)", text: $host)
+            Text("Add Network Camera")
+                .studioTextStyle(.headline)
+            TextField("Name", text: $name, prompt: Text("Name, such as Stage Left"))
+            TextField("Address", text: $host, prompt: Text("IP address or hostname"))
             Picker("Protocol", selection: $kind) {
                 ForEach(PTZProtocolKind.allCases, id: \.self) { kind in
                     Text(kind.displayName).tag(kind)
                 }
             }
-            TextField("Port (default \(kind.defaultPort))", text: $portText)
+            TextField("Port", text: $portText, prompt: Text("Port (\(String(kind.defaultPort)) if left empty)"))
             Stepper("VISCA Address: \(cameraAddress)", value: $cameraAddress, in: 1...7)
-            Text("Raw serial-format VISCA frames, one command per datagram/write. Speeds clamp to pan 1–24, tilt 1–20; presets are VISCA slots 0–89.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            Text("Stream sends serial-format VISCA commands, one per packet, without the Sony VISCA over IP header. Pan speed runs from 1 to 24 and tilt speed from 1 to 20. Presets use VISCA slots 0 to 89.")
+                .studioTextStyle(.callout)
+                .foregroundStyle(.studioSecondary)
+                .fixedSize(horizontal: false, vertical: true)
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }

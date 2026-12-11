@@ -2,12 +2,16 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// A03 (issue #98): the embedded sound panel — soundboard pads, music
-/// playlists, and the staged scene's bound sounds — hosted in the inspector's
-/// Sound tab. Every action routes through the W05 dispatcher: structural
-/// edits write the persisted soundboard document (immediate, autosaved),
-/// transport fires the ONE shared playback instance per pad/playlist, and
-/// scene-sound bindings stage/Take/undo like any scene content.
+/// A03 (issue #98): the Sound settings group — soundboard pads, the staged
+/// scene's bound sounds, and music playlists. Every action routes through
+/// the W05 dispatcher: structural edits write the persisted soundboard
+/// document (immediate, autosaved), transport fires the ONE shared playback
+/// instance per pad/playlist, and scene-sound bindings stage/Take/undo like
+/// any scene content.
+///
+/// The page is a settings form: the pad grid is one row of the Soundboard
+/// section, each scene sound and each playlist is a short run of rows, and
+/// the playlists come last because their track lists are the long part.
 ///
 /// Missing files never fail silently: a pad/track/binding whose clip can't be
 /// opened shows the engine's error and offers relink (a new bookmark — the
@@ -29,15 +33,21 @@ struct SoundboardPanelView: View {
     @State private var relinkBinding: SceneSoundBinding?
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                padsSection
-                Divider()
-                playlistsSection
-                Divider()
-                sceneSoundsSection
+        SettingsForm {
+            SettingsPaneHeader(.sound)
+            padsSection
+            sceneSoundsSection
+            musicSection
+            ForEach(soundboardStore.playlists) { playlist in
+                PlaylistSectionsView(playlist: playlist,
+                                     state: soundboard.playlistStates[playlist.id]
+                                         ?? SoundboardController.PlaylistPlaybackState(),
+                                     onAddTracks: { addTracksPlaylist = playlist },
+                                     onRename: {
+                                         draftName = playlist.name
+                                         renamePlaylist = playlist
+                                     })
             }
-            .padding(12)
         }
         .fileImporter(isPresented: $addPadPresented,
                       allowedContentTypes: [.audio]) { result in
@@ -106,52 +116,59 @@ struct SoundboardPanelView: View {
     // MARK: - Soundboard pads
 
     private var padsSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Label("Soundboard", systemImage: "square.grid.3x3.fill")
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button {
-                    dispatcher.execute(.stopAllSoundEffects)
-                } label: {
-                    Image(systemName: "stop.octagon.fill")
-                        .foregroundStyle(.red)
-                }
-                .buttonStyle(.borderless)
-                .help("Stop all sound effects (pads and scene stingers)")
-                Button {
-                    addPadPresented = true
-                } label: {
-                    Image(systemName: "plus")
-                }
-                .buttonStyle(.borderless)
-                .help("Add an audio file as a soundboard pad")
-            }
+        SettingsSection("Soundboard", footer: padsFooter) {
             if soundboardStore.pads.isEmpty {
-                Text("No pads. Add an audio file — tap a pad to fire it into the program mix.")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
+                SettingsEmptyRow("No pads yet.")
+            } else {
+                padGrid
             }
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 76), spacing: 8)], spacing: 8) {
-                ForEach(soundboardStore.pads) { pad in
-                    PadButtonView(pad: pad,
-                                  isPlaying: soundboard.playingPadIDs.contains(pad.id),
-                                  status: soundboard.padStatuses[pad.id],
-                                  onTrigger: { dispatcher.execute(.triggerSoundPad(pad.id)) },
-                                  onEdit: { editingPad = pad })
-                    .contextMenu {
-                        Button("Edit Pad…") { editingPad = pad }
-                        Button("Stop") { dispatcher.execute(.stopSoundPad(pad.id)) }
-                        Button("Relink Audio File…") { relinkPad = pad }
-                        Divider()
-                        Button("Remove Pad", role: .destructive) {
-                            dispatcher.execute(.removeSoundPad(pad.id))
-                        }
+            LabeledContent {
+                Button("Choose File…") { addPadPresented = true }
+                    .help("Add an audio file as a soundboard pad")
+                    .accessibilityLabel("Add a pad from an audio file")
+            } label: {
+                SettingsRowLabel(title: "Add a Pad", subtitle: "Choose the audio file the pad plays.")
+            }
+            LabeledContent {
+                Button("Stop All") { dispatcher.execute(.stopAllSoundEffects) }
+                    .help("Stop all sound effects (pads and scene stingers)")
+                    .accessibilityLabel("Stop all sound effects")
+            } label: {
+                SettingsRowLabel(title: "Stop All Sound Effects",
+                                 subtitle: "Silences every pad and every scene stinger that is playing. Music and ambient beds keep playing.")
+            }
+        }
+    }
+
+    private var padsFooter: String {
+        if soundboardStore.pads.isEmpty {
+            return "A pad plays its sound into the program mix each time you click it. Add your first pad from an audio file."
+        }
+        return "Click a pad to play it into the program mix. Control-click a pad to edit it, stop it, relink its audio file or remove it."
+    }
+
+    /// The pads, as the content of one form row. The editor popover hangs off
+    /// the grid, where the pad being edited is.
+    private var padGrid: some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 92), spacing: 8)], spacing: 8) {
+            ForEach(soundboardStore.pads) { pad in
+                PadButtonView(pad: pad,
+                              isPlaying: soundboard.playingPadIDs.contains(pad.id),
+                              status: soundboard.padStatuses[pad.id],
+                              onTrigger: { dispatcher.execute(.triggerSoundPad(pad.id)) },
+                              onEdit: { editingPad = pad })
+                .contextMenu {
+                    Button("Edit Pad…") { editingPad = pad }
+                    Button("Stop") { dispatcher.execute(.stopSoundPad(pad.id)) }
+                    Button("Relink Audio File…") { relinkPad = pad }
+                    Divider()
+                    Button("Remove Pad", role: .destructive) {
+                        dispatcher.execute(.removeSoundPad(pad.id))
                     }
                 }
             }
         }
+        .padding(.vertical, 4)
         .studioPopover(item: $editingPad) { pad in
             PadEditorView(pad: pad,
                           onRelink: {
@@ -161,79 +178,75 @@ struct SoundboardPanelView: View {
         }
     }
 
-    // MARK: - Music playlists
-
-    private var playlistsSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Label("Music", systemImage: "music.note.list")
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button {
-                    let playlist = MusicPlaylist(name: "Playlist \(soundboardStore.playlists.count + 1)")
-                    dispatcher.execute(.addMusicPlaylist(playlist))
-                } label: {
-                    Image(systemName: "plus")
-                }
-                .buttonStyle(.borderless)
-                .help("Add a music playlist (one mix channel per playlist)")
-            }
-            if soundboardStore.playlists.isEmpty {
-                Text("No playlists. Add one, then drop audio files into its track list.")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-            }
-            ForEach(soundboardStore.playlists) { playlist in
-                PlaylistRowView(playlist: playlist,
-                                state: soundboard.playlistStates[playlist.id]
-                                    ?? SoundboardController.PlaylistPlaybackState(),
-                                onAddTracks: { addTracksPlaylist = playlist },
-                                onRename: {
-                                    draftName = playlist.name
-                                    renamePlaylist = playlist
-                                })
-            }
-        }
-    }
-
     // MARK: - Scene sounds
 
+    @ViewBuilder
     private var sceneSoundsSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label("Scene Sounds", systemImage: "rectangle.on.rectangle.badge.play")
-                .font(.callout.weight(.semibold))
-                .foregroundStyle(.secondary)
-            if let scene = previewProgram.stagedScene {
-                Text("Staged scene: \(scene.name) — sounds fire when the scene enters or leaves PROGRAM (Take).")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
+        if let scene = previewProgram.stagedScene {
+            SettingsSection("Scene Sounds",
+                            footer: "These sounds belong to “\(scene.name)”, the scene staged in Preview. An enter or exit stinger plays once when the scene goes to Program or leaves it, and an ambient bed loops while the scene is on Program. Changes reach Program when you take the scene.") {
+                if scene.soundBindings.isEmpty {
+                    SettingsEmptyRow("No sounds on this scene yet.")
+                }
                 ForEach(scene.soundBindings) { binding in
                     SceneSoundRowView(binding: binding,
                                       errorMessage: soundboard.sceneSoundErrors[binding.id],
                                       onRelink: { relinkBinding = binding })
                 }
-                HStack(spacing: 8) {
-                    Picker("Rule", selection: $newSceneSoundRule) {
-                        ForEach(SceneSoundRule.allCases, id: \.self) { rule in
-                            Text(rule.displayName).tag(rule)
+                LabeledContent {
+                    HStack(spacing: 8) {
+                        Picker("Rule", selection: $newSceneSoundRule) {
+                            ForEach(SceneSoundRule.allCases, id: \.self) { rule in
+                                Text(rule.displayName).tag(rule)
+                            }
                         }
+                        .pickerStyle(.menu)
+                        .labelsHidden()
+                        .fixedSize()
+                        .accessibilityLabel("Rule for the new scene sound")
+                        Button("Choose File…") { addSceneSoundPresented = true }
+                            .accessibilityLabel("Add a scene sound from an audio file")
                     }
-                    .pickerStyle(.menu)
-                    .labelsHidden()
-                    Button {
-                        addSceneSoundPresented = true
-                    } label: {
-                        Label("Add Sound…", systemImage: "plus")
-                    }
-                    .controlSize(.small)
+                } label: {
+                    SettingsRowLabel(title: "Add a Sound",
+                                     subtitle: "Choose when it plays, then choose its audio file.")
                 }
-            } else {
-                Text("No scene is staged in preview.")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
+            }
+        } else {
+            SettingsSection("Scene Sounds",
+                            footer: "Stage a scene in Preview to give it sounds that play when it goes to Program or leaves it.") {
+                SettingsEmptyRow("No scene is staged in Preview.")
             }
         }
+    }
+
+    // MARK: - Music playlists
+
+    /// Opens the music part of the page; each playlist follows as its own
+    /// pair of sections.
+    private var musicSection: some View {
+        SettingsSection("Music", footer: musicFooter) {
+            if soundboardStore.playlists.isEmpty {
+                SettingsEmptyRow("No playlists yet.")
+            }
+            LabeledContent {
+                Button("Add Playlist") {
+                    let playlist = MusicPlaylist(name: "Playlist \(soundboardStore.playlists.count + 1)")
+                    dispatcher.execute(.addMusicPlaylist(playlist))
+                }
+                .help("Add a music playlist (one mix channel per playlist)")
+            } label: {
+                SettingsRowLabel(title: "New Playlist",
+                                 subtitle: "Add a playlist, then choose the audio files it plays.")
+            }
+        }
+    }
+
+    private var musicFooter: String {
+        if soundboardStore.playlists.isEmpty {
+            return "A playlist plays a list of audio files into the program mix, one after another. Each playlist has its own mixer channel."
+        }
+        return "Each playlist has its own mixer channel, whichever track is playing."
     }
 
     // MARK: - Helpers
@@ -268,6 +281,11 @@ struct SoundboardPanelView: View {
     }
 }
 
+/// A program gain as the percentage a volume row shows (1 = 100%).
+private func soundVolumeText(_ volume: Double) -> String {
+    "\(Int((volume * 100).rounded()))%"
+}
+
 // MARK: - Pad button + editor
 
 /// One soundboard pad: colored button with icon + name, lit while playing,
@@ -288,9 +306,9 @@ private struct PadButtonView: View {
         Button(action: onTrigger) {
             VStack(spacing: 4) {
                 Image(systemName: pad.systemImage)
-                    .font(.title3)
+                    .studioTextStyle(.title3)
                 Text(pad.name)
-                    .font(.caption2.weight(.medium))
+                    .studioTextStyle(.caption, weight: .medium)
                     .lineLimit(2)
                     .multilineTextAlignment(.center)
             }
@@ -310,7 +328,7 @@ private struct PadButtonView: View {
         }
         .buttonStyle(.plain)
         .help(status?.phase == .error
-              ? (status?.errorMessage ?? "Playback error — relink the audio file")
+              ? (status?.errorMessage ?? "This pad can't play its audio file. Relink the file.")
               : "\(pad.name) — \(pad.triggerPolicy.displayName)\(pad.loops ? ", loops" : "")")
     }
 }
@@ -343,16 +361,17 @@ private struct PadEditorView: View {
                             Circle()
                                 .fill(Color(red: components.red, green: components.green,
                                             blue: components.blue))
-                                .frame(width: 16, height: 16)
+                                .frame(width: 20, height: 20)
                                 .overlay {
                                     if hex == pad.colorHex {
                                         Image(systemName: "checkmark")
-                                            .font(.system(size: 8, weight: .bold))
+                                            .studioTextStyle(.caption2, weight: .bold)
                                             .foregroundStyle(.white)
                                     }
                                 }
                         }
                         .buttonStyle(.plain)
+                        .help(colorName(hex))
                         .accessibilityLabel("\(pad.name) pad color: \(colorName(hex))")
                         .accessibilityValue(hex == pad.colorHex ? "Selected" : "Not selected")
                     }
@@ -376,10 +395,15 @@ private struct PadEditorView: View {
                     .accessibilityLabel("\(pad.name) pad volume")
                     .accessibilityValue(StudioGainAccessibility.value(pad.volume))
             }
-            Button("Relink Audio File…", action: onRelink)
+            LabeledContent {
+                Button("Relink…", action: onRelink)
+                    .accessibilityLabel("Relink Audio File")
+            } label: {
+                SettingsRowLabel(title: "Audio File", subtitle: pad.fileName ?? "No file linked.")
+            }
         }
         .formStyle(.grouped)
-        .frame(width: 300)
+        .frame(width: 320)
         .padding(8)
     }
 
@@ -409,13 +433,14 @@ private struct PadEditorView: View {
     }
 }
 
-// MARK: - Playlist row
+// MARK: - Playlist sections
 
-/// One music playlist: transport (previous/play-pause/stop/next), the current
-/// track with position, repeat/shuffle, per-playlist volume, and the
-/// disclosure track list. One mix channel per playlist — track changes never
-/// re-key it.
-private struct PlaylistRowView: View {
+/// One music playlist, as two sections. The first is named after the
+/// playlist: the current track with transport (previous/play-pause/stop/
+/// next), volume, repeat, shuffle, and renaming or removing the playlist.
+/// The second is its track list. One mix channel per playlist — track
+/// changes never re-key it.
+private struct PlaylistSectionsView: View {
     @EnvironmentObject private var dispatcher: StudioCommandDispatcher
 
     let playlist: MusicPlaylist
@@ -427,115 +452,154 @@ private struct PlaylistRowView: View {
         playlist.tracks.indices.contains(state.trackIndex) ? playlist.tracks[state.trackIndex] : nil
     }
 
+    private var trackCount: String {
+        switch playlist.tracks.count {
+        case 0: "This playlist has no tracks yet."
+        case 1: "This playlist has 1 track."
+        default: "This playlist has \(playlist.tracks.count) tracks."
+        }
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                Button {
-                    dispatcher.execute(.playlistPrevious(playlist.id))
-                } label: {
-                    Image(systemName: "backward.fill")
-                }
-                .buttonStyle(.borderless)
-                .help("Previous track")
-                .accessibilityLabel("Previous track in \(playlist.name)")
-                Button {
-                    dispatcher.execute(state.isPlaying
-                                       ? .playlistPause(playlist.id)
-                                       : .playlistPlay(playlist.id))
-                } label: {
-                    Image(systemName: state.isPlaying ? "pause.fill" : "play.fill")
-                }
-                .buttonStyle(.borderless)
-                .help(state.isPlaying ? "Pause" : "Play")
-                .accessibilityLabel("\(state.isPlaying ? "Pause" : "Play") playlist \(playlist.name)")
-                Button {
-                    dispatcher.execute(.playlistStop(playlist.id))
-                } label: {
-                    Image(systemName: "stop.fill")
-                }
-                .buttonStyle(.borderless)
-                .help("Stop — rewind to the start of the track")
-                .accessibilityLabel("Stop playlist \(playlist.name) and rewind track")
-                Button {
-                    dispatcher.execute(.playlistNext(playlist.id))
-                } label: {
-                    Image(systemName: "forward.fill")
-                }
-                .buttonStyle(.borderless)
-                .help("Next track")
-                .accessibilityLabel("Next track in \(playlist.name)")
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(playlist.name)
-                        .font(.callout)
-                        .lineLimit(1)
-                    Text(currentTrack.map { "\($0.name)  \(format(state.positionSeconds)) / \(format(state.durationSeconds))" }
-                            ?? "No track")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer()
+        SettingsSection(playlist.name) {
+            Group {
+                transportRow
                 if state.phase == .error {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                        .help(state.errorMessage ?? "Playback error — relink the track below")
+                    SettingsNotice(state.errorMessage ?? "A track can't be played. Relink it in the track list below.",
+                                   kind: .error)
                 }
-            }
-            HStack(spacing: 8) {
-                Slider(value: volumeBinding, in: 0...2)
-                    .accessibilityLabel("\(playlist.name) playlist volume")
-                    .accessibilityValue(StudioGainAccessibility.value(playlist.volume))
-                    .frame(maxWidth: 140)
+                SettingsSliderRow(title: "Volume",
+                                  accessibilityLabel: "\(playlist.name) playlist volume",
+                                  value: volumeBinding, range: 0...2, step: 0.01,
+                                  valueText: soundVolumeText(playlist.volume),
+                                  accessibilityValue: StudioGainAccessibility.value(playlist.volume))
                 Picker("Repeat", selection: repeatBinding) {
                     ForEach(PlaylistRepeatMode.allCases, id: \.self) { mode in
                         Text(mode.displayName).tag(mode)
                     }
                 }
-                .pickerStyle(.menu)
-                .labelsHidden()
-                .frame(maxWidth: 120)
                 Toggle("Shuffle", isOn: shuffleBinding)
-                    .controlSize(.small)
+                LabeledContent {
+                    HStack(spacing: 8) {
+                        Button("Rename…", action: onRename)
+                            .accessibilityLabel("Rename playlist \(playlist.name)")
+                        Button("Remove", role: .destructive) {
+                            dispatcher.execute(.removeMusicPlaylist(playlist.id))
+                        }
+                        .accessibilityLabel("Remove playlist \(playlist.name)")
+                    }
+                } label: {
+                    SettingsRowLabel(title: "Playlist", subtitle: trackCount)
+                }
             }
-            DisclosureGroup("Tracks (\(playlist.tracks.count))") {
+            .contextMenu { playlistMenu }
+        }
+        SettingsSection("Tracks in \(playlist.name)") {
+            Group {
+                if playlist.tracks.isEmpty {
+                    SettingsEmptyRow("No tracks yet.")
+                }
                 ForEach(Array(playlist.tracks.enumerated()), id: \.element.id) { index, track in
-                    HStack(spacing: 6) {
-                        if index == state.trackIndex, state.phase != .idle {
-                            Image(systemName: state.isPlaying ? "play.circle.fill" : "circle.fill")
-                                .foregroundStyle(state.isPlaying ? .green : .secondary)
-                                .font(.caption2)
-                        }
-                        Text(track.name)
-                            .font(.caption)
-                            .lineLimit(1)
-                        Spacer()
-                        Button {
-                            relink(track)
-                        } label: {
-                            Image(systemName: "link.badge.plus")
-                        }
-                        .buttonStyle(.borderless)
-                        .help("Relink this track's audio file")
-                        Button {
-                            updatePlaylist { $0.tracks.removeAll { $0.id == track.id } }
-                        } label: {
-                            Image(systemName: "minus.circle")
-                        }
-                        .buttonStyle(.borderless)
-                        .help("Remove from playlist")
+                    trackRow(track, isCurrent: index == state.trackIndex && state.phase != .idle)
+                }
+                LabeledContent {
+                    Button("Choose Files…", action: onAddTracks)
+                        .accessibilityLabel("Add tracks to \(playlist.name)")
+                } label: {
+                    SettingsRowLabel(title: "Add Tracks", subtitle: "You can choose several audio files at once.")
+                }
+            }
+            .contextMenu { playlistMenu }
+        }
+    }
+
+    /// The same two actions wherever the playlist is Control-clicked.
+    @ViewBuilder
+    private var playlistMenu: some View {
+        Button("Rename Playlist…", action: onRename)
+        Divider()
+        Button("Remove Playlist", role: .destructive) {
+            dispatcher.execute(.removeMusicPlaylist(playlist.id))
+        }
+    }
+
+    /// The current track and its position, with the transport at the
+    /// trailing edge.
+    private var transportRow: some View {
+        LabeledContent {
+            HStack(spacing: 6) {
+                transportButton("backward.fill", help: "Previous track",
+                                label: "Previous track in \(playlist.name)") {
+                    dispatcher.execute(.playlistPrevious(playlist.id))
+                }
+                transportButton(state.isPlaying ? "pause.fill" : "play.fill",
+                                help: state.isPlaying ? "Pause" : "Play",
+                                label: "\(state.isPlaying ? "Pause" : "Play") playlist \(playlist.name)") {
+                    dispatcher.execute(state.isPlaying
+                                       ? .playlistPause(playlist.id)
+                                       : .playlistPlay(playlist.id))
+                }
+                transportButton("stop.fill", help: "Stop and return to the start of the track",
+                                label: "Stop playlist \(playlist.name) and rewind track") {
+                    dispatcher.execute(.playlistStop(playlist.id))
+                }
+                transportButton("forward.fill", help: "Next track",
+                                label: "Next track in \(playlist.name)") {
+                    dispatcher.execute(.playlistNext(playlist.id))
+                }
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(currentTrack?.name ?? "No Track")
+                    .lineLimit(1)
+                if currentTrack != nil {
+                    Text("\(format(state.positionSeconds)) / \(format(state.durationSeconds))")
+                        .studioTextStyle(.callout).monospacedDigit()
+                        .foregroundStyle(.studioSecondary)
+                }
+            }
+        }
+    }
+
+    private func transportButton(_ systemImage: String, help: String, label: String,
+                                 action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: systemImage)
+                .frame(width: 18)
+        }
+        .help(help)
+        .accessibilityLabel(label)
+    }
+
+    /// One track: a marker while it is the current one, its name, and its
+    /// relink and remove buttons.
+    private func trackRow(_ track: MusicTrack, isCurrent: Bool) -> some View {
+        LabeledContent {
+            HStack(spacing: 8) {
+                Button("Relink…") { relink(track) }
+                    .help("Relink this track's audio file")
+                    .accessibilityLabel("Relink \(track.name)")
+                Button("Remove", role: .destructive) {
+                    updatePlaylist { $0.tracks.removeAll { $0.id == track.id } }
+                }
+                .help("Remove from playlist")
+                .accessibilityLabel("Remove \(track.name) from \(playlist.name)")
+            }
+        } label: {
+            HStack(spacing: 8) {
+                Group {
+                    if isCurrent {
+                        Image(systemName: state.isPlaying ? "play.circle.fill" : "circle.fill")
+                            .foregroundStyle(state.isPlaying ? Color.green : Color.secondary)
+                            .accessibilityLabel(state.isPlaying ? "Playing" : "Current track")
+                    } else {
+                        Color.clear
+                            .accessibilityHidden(true)
                     }
                 }
-                Button("Add Tracks…", action: onAddTracks)
-                    .controlSize(.small)
-            }
-            .font(.caption)
-            .foregroundStyle(.secondary)
-        }
-        .contextMenu {
-            Button("Rename…", action: onRename)
-            Divider()
-            Button("Remove Playlist", role: .destructive) {
-                dispatcher.execute(.removeMusicPlaylist(playlist.id))
+                .frame(width: 16, height: 16)
+                Text(track.name)
+                    .lineLimit(1)
             }
         }
     }
@@ -583,11 +647,12 @@ private struct PlaylistRowView: View {
     }
 }
 
-// MARK: - Scene sound row
+// MARK: - Scene sound rows
 
-/// One scene-sound binding on the staged scene: rule picker, clip name,
-/// per-binding volume, error state with relink, and remove. Edits write the
-/// whole binding list through `.setSceneSoundBindings` (scene content).
+/// One scene-sound binding on the staged scene, as a short run of rows: its
+/// name with Remove, when it plays, its volume, any playback error, and its
+/// audio file with Relink. Edits write the whole binding list through
+/// `.setSceneSoundBindings` (scene content).
 private struct SceneSoundRowView: View {
     @EnvironmentObject private var dispatcher: StudioCommandDispatcher
     @EnvironmentObject private var previewProgram: PreviewProgramModel
@@ -597,51 +662,40 @@ private struct SceneSoundRowView: View {
     let onRelink: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 6) {
-                Picker("Rule", selection: ruleBinding) {
-                    ForEach(SceneSoundRule.allCases, id: \.self) { rule in
-                        Text(rule.displayName).tag(rule)
-                    }
-                }
-                .pickerStyle(.menu)
-                .labelsHidden()
-                .frame(maxWidth: 170)
-                Text(binding.name)
-                    .font(.callout)
-                    .lineLimit(1)
-                Spacer()
-                if let errorMessage {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                        .help(errorMessage)
-                }
-                Button(action: onRelink) {
-                    Image(systemName: "link.badge.plus")
-                }
-                .buttonStyle(.borderless)
-                .help("Relink this sound's audio file")
-                .accessibilityLabel("Relink scene sound \(binding.name)")
-                Button {
-                    updateBindings { $0.removeAll { $0.id == binding.id } }
-                } label: {
-                    Image(systemName: "minus.circle")
-                }
-                .buttonStyle(.borderless)
-                .help("Remove this scene sound")
-                .accessibilityLabel("Remove scene sound \(binding.name)")
+        LabeledContent {
+            Button("Remove", role: .destructive) {
+                updateBindings { $0.removeAll { $0.id == binding.id } }
             }
-            HStack(spacing: 8) {
-                Text(binding.fileName ?? "No file linked")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Slider(value: volumeBinding, in: 0...2)
-                    .accessibilityLabel("\(binding.name) scene sound volume")
-                    .accessibilityValue(StudioGainAccessibility.value(binding.volume))
-                    .frame(maxWidth: 120)
+            .help("Remove this scene sound")
+            .accessibilityLabel("Remove scene sound \(binding.name)")
+        } label: {
+            Text(binding.name)
+        }
+        Picker("Plays", selection: ruleBinding) {
+            ForEach(SceneSoundRule.allCases, id: \.self) { rule in
+                Text(rule.displayName).tag(rule)
             }
         }
+        .accessibilityLabel("Rule for \(binding.name)")
+        .padding(.leading, 16)
+        SettingsSliderRow(title: "Volume",
+                          accessibilityLabel: "\(binding.name) scene sound volume",
+                          value: volumeBinding, range: 0...2, step: 0.01,
+                          valueText: soundVolumeText(binding.volume),
+                          accessibilityValue: StudioGainAccessibility.value(binding.volume))
+            .padding(.leading, 16)
+        if let errorMessage {
+            SettingsNotice(errorMessage, kind: .error)
+                .padding(.leading, 16)
+        }
+        LabeledContent {
+            Button("Relink…", action: onRelink)
+                .help("Relink this sound's audio file")
+                .accessibilityLabel("Relink scene sound \(binding.name)")
+        } label: {
+            SettingsRowLabel(title: "Audio File", subtitle: binding.fileName ?? "No file linked.")
+        }
+        .padding(.leading, 16)
     }
 
     private var ruleBinding: Binding<SceneSoundRule> {

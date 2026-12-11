@@ -286,96 +286,120 @@ extension StudioDiagnosticSnapshot {
     }
 }
 
+/// The pages Diagnostics pushes onto the settings stack.
+enum StudioDiagnosticsPage: Hashable {
+    case health
+
+    var title: String { "Health Details" }
+}
+
+/// Diagnostics as sections of a settings form: the stream's link, the
+/// program compositor, the running session, and the detailed report.
 struct StudioDiagnosticsView: View {
+    @ObservedObject var stream: StreamController
     @EnvironmentObject private var workspace: StudioWorkspace
-    @State private var exportError: String?
-    @State private var showDetail = false
-    private var snapshot: StudioDiagnosticSnapshot { workspace.runtime.diagnostics.snapshot }
+
     var body: some View {
-        StudioDiagnosticsContent(monitor: workspace.runtime.diagnostics, workspace: workspace,
-            exportError: $exportError, showDetail: $showDetail)
+        StudioStreamStatsSection(stream: stream)
+        StudioDiagnosticsSections(monitor: workspace.runtime.diagnostics, workspace: workspace)
     }
 }
 
-private struct StudioDiagnosticsContent: View {
+/// The same uplink numbers as the studio window's stats strip, as rows.
+/// Polls at about 1 Hz while a streaming session is active.
+private struct StudioStreamStatsSection: View {
+    @ObservedObject var stream: StreamController
+    @State private var stats: LiveStats?
+
+    var body: some View {
+        SettingsSection("Stream") {
+            LabeledContent("Connection") {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(StatsHUDView.healthTint(stats: stats, state: stream.streamState))
+                        .frame(width: 8, height: 8)
+                        .accessibilityHidden(true)
+                    Text(stats?.linkHealth.label ?? StatsHUDView.sessionLabel(for: stream.streamState))
+                        .foregroundStyle(.studioSecondary)
+                }
+            }
+            .task(id: stream.streamState) {
+                guard stream.streamState.isActive else {
+                    stats = nil
+                    return
+                }
+                while !Task.isCancelled {
+                    stats = await stream.statsSnapshot()
+                    try? await Task.sleep(for: .seconds(1))
+                }
+            }
+            SettingsValueRow("Bitrate", value: stats?.bitRateLabel ?? "—", monospacedDigits: true)
+            SettingsValueRow("Frame Rate",
+                             value: stats.map { "\($0.achievedFrameRate) of \($0.frameRate) fps" } ?? "—",
+                             monospacedDigits: true)
+            if let stats, stats.droppedFrames > 0 {
+                SettingsValueRow("Dropped Frames", value: stats.droppedLabel, monospacedDigits: true)
+            }
+            if let notice = stream.previewResourceNotice {
+                SettingsNotice(notice, kind: .warning)
+            }
+        }
+    }
+}
+
+private struct StudioDiagnosticsSections: View {
     @ObservedObject var monitor: StudioDiagnosticsMonitor
     let workspace: StudioWorkspace
-    @Binding var exportError: String?
-    @Binding var showDetail: Bool
+    @State private var exportError: String?
     private var snapshot: StudioDiagnosticSnapshot { monitor.snapshot }
+
     var body: some View {
-        HStack(spacing: 14) {
-            VStack(alignment: .leading) {
-                Text(String(format: "Program %.1f / %d fps · Render %.2f ms", snapshot.program.achievedFPS, snapshot.targetFPS, snapshot.program.meanRenderMilliseconds))
-                Text("Queues \(snapshot.program.subscriberQueueDepth) · Shed \(snapshot.program.subscriberDrops) · Late ticks \(snapshot.program.missedDeadlines) · Render failures \(snapshot.program.failed)")
-            }
-            if let start = snapshot.liveSessionStartedAt {
-                Text(start, style: .timer).accessibilityLabel("Live session elapsed time")
-            }
-            if workspace.runtime.recorder.state.isActive {
-                Text("Rec \(LiveStats.uptimeLabel(seconds: Int(snapshot.recordingElapsedSeconds)))")
-                    .accessibilityLabel("Recording elapsed \(Int(snapshot.recordingElapsedSeconds)) seconds")
-            }
-            Spacer()
-            Button("Health Details") { showDetail.toggle() }
-                .studioPopover(isPresented: $showDetail) { details }
-            Button("Export Diagnostics…") { export() }
-                .help("Save bounded performance and session metadata with anonymous source/output IDs; credentials, media and source titles are excluded.")
-            if let exportError { Text(exportError).foregroundStyle(.orange) }
+        SettingsSection("Program",
+                        footer: "Program is the picture the studio composes. Late and dropped frames should stay at zero.") {
+            SettingsValueRow("Frame Rate",
+                             value: String(format: "%.1f of %d fps", snapshot.program.achievedFPS, snapshot.targetFPS),
+                             monospacedDigits: true)
+            SettingsValueRow("Render Time",
+                             value: String(format: "%.2f ms", snapshot.program.meanRenderMilliseconds),
+                             monospacedDigits: true)
+            SettingsValueRow("Late Frames", value: "\(snapshot.program.missedDeadlines)", monospacedDigits: true)
+            SettingsValueRow("Dropped Frames", value: "\(snapshot.program.subscriberDrops)", monospacedDigits: true)
+            SettingsValueRow("Queued Frames", value: "\(snapshot.program.subscriberQueueDepth)", monospacedDigits: true)
+            SettingsValueRow("Render Failures", value: "\(snapshot.program.failed)", monospacedDigits: true)
         }
-        .font(.caption.monospacedDigit())
-        .padding(.horizontal, 12).padding(.vertical, 6)
+        if snapshot.liveSessionStartedAt != nil || workspace.runtime.recorder.state.isActive {
+            SettingsSection("Session") {
+                if let start = snapshot.liveSessionStartedAt {
+                    LabeledContent("Live For") {
+                        Text(start, style: .timer)
+                            .monospacedDigit()
+                            .foregroundStyle(.studioSecondary)
+                            .accessibilityLabel("Live session elapsed time")
+                    }
+                }
+                if workspace.runtime.recorder.state.isActive {
+                    LabeledContent("Recording For") {
+                        Text(LiveStats.uptimeLabel(seconds: Int(snapshot.recordingElapsedSeconds)))
+                            .monospacedDigit()
+                            .foregroundStyle(.studioSecondary)
+                            .accessibilityLabel("Recording elapsed \(Int(snapshot.recordingElapsedSeconds)) seconds")
+                    }
+                }
+            }
+        }
+        SettingsSection("Report") {
+            SettingsLink("Health Details", subtitle: "Processor, memory, encoders and the audio and video clocks.",
+                         systemImage: "stethoscope", tint: .teal, value: StudioDiagnosticsPage.health)
+            LabeledContent {
+                Button("Export…") { export() }
+            } label: {
+                SettingsRowLabel(title: "Diagnostics File",
+                                 subtitle: "Performance and session data. Credentials, media and source names are left out.")
+            }
+            if let exportError { SettingsNotice(exportError, kind: .error) }
+        }
     }
-    private var details: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
-                Text("Studio Health").font(.headline)
-                Text(String(format: "CPU %.1f%% · Peak memory %.0f MB · Encoder sessions %d (reserved / active)", snapshot.cpuPercent, Double(snapshot.peakMemoryBytes) / 1_000_000, snapshot.estimatedEncoderSessions))
-                if let age = snapshot.resourceSampleAgeMilliseconds {
-                    Text("Resource sample age \(String(format: "%.0f ms", age)) · CPU \(snapshot.resourceCPUCapacityPercent.map { String(format: "%.1f%% of logical machine capacity", $0) } ?? "measuring") · Main actor delay \(snapshot.mainActorDelayMilliseconds.map { String(format: "%.1f ms", $0) } ?? "unavailable")")
-                    Text("Current resident \(snapshot.currentResidentBytes.map { String(format: "%.1f MB", Double($0) / 1_000_000) } ?? "unavailable") · Physical footprint \(snapshot.physicalFootprintBytes.map { String(format: "%.1f MB", Double($0) / 1_000_000) } ?? "unavailable") · Metal allocated \(snapshot.metalAllocatedBytes.map { String(format: "%.1f MB", Double($0) / 1_000_000) } ?? "unavailable")")
-                    Text("Optional preview budget: \(snapshot.resourcePreviewLevel) · Unified memory \(snapshot.metalUnifiedMemory.map { $0 ? "yes" : "no" } ?? "unavailable") · Metal working set \(snapshot.metalRecommendedWorkingSetBytes.map { String(format: "%.0f MB", Double($0) / 1_000_000) } ?? "unavailable") · Counter sets \(snapshot.metalCounterSetCount.map(String.init) ?? "unavailable")")
-                } else { Text("Runtime resource sample unavailable") }
-                Text("Encoder count includes recording reservations (Program, secondary, ISO, preflight and overlapping finalization) plus active publishers; it is not measured hardware utilization.")
-                    .foregroundStyle(.secondary)
-                Text("Hardware canvas ceiling \(snapshot.hardwareCanvasCeiling), \(snapshot.hardwareFPSCeiling) fps · Thermal state \(snapshot.thermalState)")
-                if let milliseconds = snapshot.programKernel.meanMilliseconds {
-                    Text(String(format: "Core Image Metal kernel mean %.3f ms · Max %.3f ms · Samples %d", milliseconds, snapshot.programKernel.maximumMilliseconds, snapshot.programKernel.samples))
-                } else { Text("Core Image Metal kernel time unavailable") }
-                Text("Sampled completed Core Image tasks; kernel time is not process-wide GPU utilization.").foregroundStyle(.secondary)
-                AVClockDiagnosticRow(title: "Program compositor / mixed audio fanout", clock: snapshot.programClock)
-                if snapshot.secondaryClock.videoSamples > 0 {
-                    AVClockDiagnosticRow(title: "Secondary compositor / mixed audio fanout", clock: snapshot.secondaryClock)
-                }
-                Text("A−V projects timestamp clocks to the same host observation time. Rate skew measures their relative advancement; positive means audio advances faster. Callback delivery changes can affect these observations. This is not measured lip sync, device oscillator drift or receiver playout.")
-                    .foregroundStyle(.secondary)
-                ForEach(snapshot.outputs, id: \.id) { output in
-                    let name = UUID(uuidString: output.id).flatMap { workspace.runtime.controller.destinationOutputs.names[$0] } ?? "Output"
-                    Text("\(name): \(output.state) · \(output.achievedFPS.map(String.init) ?? "—") fps · \(output.bitrate.map { "\($0 / 1000) kbps" } ?? "—")")
-                    Text("Video queue \(output.videoQueueDepth), shed \(output.videoMailboxDrops) · Socket \(output.socketQueueBytes.map(String.init) ?? "unavailable") bytes · Congestion drops \(output.encoderCongestionDrops.map(String.init) ?? "unavailable")")
-                    AVClockDiagnosticRow(title: "\(name) \(output.sharedEncodedClock == nil ? "normalized raw encoder ingress" : "encoded publisher ingress")", clock: output.encoderInputClock ?? .unsupported)
-                    AVClockDiagnosticRow(title: "\(name) shared H.264/AAC encoded callbacks", clock: output.sharedEncodedClock ?? .unsupported)
-                }
-                ForEach(snapshot.sources, id: \.id) { source in
-                    let name = workspace.runtime.sceneStore.sources.first { $0.id.description == source.id }?.name ?? source.kind
-                    Text("\(name): \(source.state) · Capture delivery \(source.deliveryFPS.map { String(format: "%.1f fps", $0) } ?? "—")")
-                    AVClockDiagnosticRow(title: "\(name) capture callbacks", clock: source.captureClock)
-                }
-                ForEach(snapshot.sourceAudioClocks.keys.sorted(), id: \.self) { label in
-                    AVClockDiagnosticRow(title: "\(label) original PCM / Program video", clock: snapshot.sourceAudioClocks[label] ?? .unsupported)
-                }
-                Text("Capture delivery counts new camera/screen frames. A static screen may deliver zero while Program keeps its output cadence.")
-                    .foregroundStyle(.secondary)
-                Text("Audio underrun frames \(snapshot.audioUnderruns.values.reduce(0, +)) · Audio tap drops \(snapshot.audioTapDrops.values.reduce(0, +))")
-                if let difference = snapshot.recordingAVEndDifferenceSeconds {
-                    Text(String(format: "Recording track endpoint difference %.3f ms", difference * 1000))
-                }
-                Text("Track endpoint difference measures last written timestamps; it is not a clock drift or perceptual sync measurement.")
-                    .foregroundStyle(.secondary)
-                Text("Recorder shed video \(snapshot.recordingDroppedVideo), audio \(snapshot.recordingDroppedAudio) · File \(snapshot.recordingBytes) bytes · Available \(snapshot.recordingAvailableBytes.map(String.init) ?? "unknown") bytes")
-            }.padding(16)
-        }.frame(width: 540, height: 440)
-    }
+
     private func export() {
         exportError = nil
         let panel = NSSavePanel(); panel.allowedContentTypes = [.json]
@@ -384,6 +408,90 @@ private struct StudioDiagnosticsContent: View {
         do {
             try snapshot.redactedExportData().write(to: url, options: .atomic)
         } catch { exportError = error.localizedDescription }
+    }
+}
+
+/// A page Diagnostics pushes.
+struct StudioDiagnosticsPageView: View {
+    let page: StudioDiagnosticsPage
+    @EnvironmentObject private var workspace: StudioWorkspace
+
+    var body: some View {
+        switch page {
+        case .health: StudioHealthDetails(monitor: workspace.runtime.diagnostics, workspace: workspace)
+        }
+    }
+}
+
+/// Every measurement the monitor holds, grouped by what it measures. The
+/// footers say what each number is and is not.
+private struct StudioHealthDetails: View {
+    @ObservedObject var monitor: StudioDiagnosticsMonitor
+    let workspace: StudioWorkspace
+    private var snapshot: StudioDiagnosticSnapshot { monitor.snapshot }
+
+    var body: some View {
+        SettingsForm {
+            SettingsSection("This Mac",
+                            footer: "The encoder count includes recording reservations (Program, secondary, ISO, preflight and overlapping finalization) plus active publishers; it is not measured hardware utilization.") {
+                Text(String(format: "CPU %.1f%% · Peak memory %.0f MB · Encoder sessions %d (reserved / active)", snapshot.cpuPercent, Double(snapshot.peakMemoryBytes) / 1_000_000, snapshot.estimatedEncoderSessions))
+                if let age = snapshot.resourceSampleAgeMilliseconds {
+                    Text("Resource sample age \(String(format: "%.0f ms", age)) · CPU \(snapshot.resourceCPUCapacityPercent.map { String(format: "%.1f%% of logical machine capacity", $0) } ?? "measuring") · Main actor delay \(snapshot.mainActorDelayMilliseconds.map { String(format: "%.1f ms", $0) } ?? "unavailable")")
+                    Text("Current resident \(snapshot.currentResidentBytes.map { String(format: "%.1f MB", Double($0) / 1_000_000) } ?? "unavailable") · Physical footprint \(snapshot.physicalFootprintBytes.map { String(format: "%.1f MB", Double($0) / 1_000_000) } ?? "unavailable") · Metal allocated \(snapshot.metalAllocatedBytes.map { String(format: "%.1f MB", Double($0) / 1_000_000) } ?? "unavailable")")
+                    Text("Optional preview budget: \(snapshot.resourcePreviewLevel) · Unified memory \(snapshot.metalUnifiedMemory.map { $0 ? "yes" : "no" } ?? "unavailable") · Metal working set \(snapshot.metalRecommendedWorkingSetBytes.map { String(format: "%.0f MB", Double($0) / 1_000_000) } ?? "unavailable") · Counter sets \(snapshot.metalCounterSetCount.map(String.init) ?? "unavailable")")
+                } else {
+                    Text("Runtime resource sample unavailable")
+                }
+                Text("Hardware canvas ceiling \(snapshot.hardwareCanvasCeiling), \(snapshot.hardwareFPSCeiling) fps · Thermal state \(snapshot.thermalState)")
+            }
+            SettingsSection("Compositor",
+                            footer: "Sampled completed Core Image tasks; kernel time is not process-wide GPU utilization. A−V projects timestamp clocks to the same host observation time. Rate skew measures their relative advancement; positive means audio advances faster. Callback delivery changes can affect these observations. This is not measured lip sync, device oscillator drift or receiver playout.") {
+                if let milliseconds = snapshot.programKernel.meanMilliseconds {
+                    Text(String(format: "Core Image Metal kernel mean %.3f ms · Max %.3f ms · Samples %d", milliseconds, snapshot.programKernel.maximumMilliseconds, snapshot.programKernel.samples))
+                } else {
+                    Text("Core Image Metal kernel time unavailable")
+                }
+                AVClockDiagnosticRow(title: "Program compositor / mixed audio fanout", clock: snapshot.programClock)
+                if snapshot.secondaryClock.videoSamples > 0 {
+                    AVClockDiagnosticRow(title: "Secondary compositor / mixed audio fanout", clock: snapshot.secondaryClock)
+                }
+            }
+            if !snapshot.outputs.isEmpty {
+                SettingsSection("Outputs") {
+                    ForEach(snapshot.outputs, id: \.id) { output in
+                        let name = UUID(uuidString: output.id).flatMap { workspace.runtime.controller.destinationOutputs.names[$0] } ?? "Output"
+                        Text("\(name): \(output.state) · \(output.achievedFPS.map(String.init) ?? "—") fps · \(output.bitrate.map { "\($0 / 1000) kbps" } ?? "—")")
+                        Text("Video queue \(output.videoQueueDepth), shed \(output.videoMailboxDrops) · Socket \(output.socketQueueBytes.map(String.init) ?? "unavailable") bytes · Congestion drops \(output.encoderCongestionDrops.map(String.init) ?? "unavailable")")
+                        AVClockDiagnosticRow(title: "\(name) \(output.sharedEncodedClock == nil ? "normalized raw encoder ingress" : "encoded publisher ingress")", clock: output.encoderInputClock ?? .unsupported)
+                        AVClockDiagnosticRow(title: "\(name) shared H.264/AAC encoded callbacks", clock: output.sharedEncodedClock ?? .unsupported)
+                    }
+                }
+            }
+            if !snapshot.sources.isEmpty || !snapshot.sourceAudioClocks.isEmpty {
+                SettingsSection("Sources",
+                                footer: "Capture delivery counts new camera/screen frames. A static screen may deliver zero while Program keeps its output cadence.") {
+                    ForEach(snapshot.sources, id: \.id) { source in
+                        let name = workspace.runtime.sceneStore.sources.first { $0.id.description == source.id }?.name ?? source.kind
+                        Text("\(name): \(source.state) · Capture delivery \(source.deliveryFPS.map { String(format: "%.1f fps", $0) } ?? "—")")
+                        AVClockDiagnosticRow(title: "\(name) capture callbacks", clock: source.captureClock)
+                    }
+                    ForEach(snapshot.sourceAudioClocks.keys.sorted(), id: \.self) { label in
+                        AVClockDiagnosticRow(title: "\(label) original PCM / Program video", clock: snapshot.sourceAudioClocks[label] ?? .unsupported)
+                    }
+                }
+            }
+            SettingsSection("Audio and Recording",
+                            footer: "Track endpoint difference measures last written timestamps; it is not a clock drift or perceptual sync measurement.") {
+                Text("Audio underrun frames \(snapshot.audioUnderruns.values.reduce(0, +)) · Audio tap drops \(snapshot.audioTapDrops.values.reduce(0, +))")
+                if let difference = snapshot.recordingAVEndDifferenceSeconds {
+                    Text(String(format: "Recording track endpoint difference %.3f ms", difference * 1000))
+                }
+                Text("Recorder shed video \(snapshot.recordingDroppedVideo), audio \(snapshot.recordingDroppedAudio) · File \(snapshot.recordingBytes) bytes · Available \(snapshot.recordingAvailableBytes.map(String.init) ?? "unknown") bytes")
+            }
+        }
+        .studioTextStyle(.callout)
+        .monospacedDigit()
+        .textSelection(.enabled)
     }
 }
 

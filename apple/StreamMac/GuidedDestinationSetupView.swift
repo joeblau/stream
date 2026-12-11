@@ -1,6 +1,10 @@
 import SwiftUI
 import StreamCore
 
+/// Destinations › Set Up <service>: the guided setup for a service that
+/// issues its own server URL and key. The steps read top to bottom, one
+/// section each: check the requirements, match the protocol, review the
+/// starting profile, then create the destination.
 struct GuidedDestinationSetupView: View {
     var template: DestinationProviderTemplate
     var create: (StreamProtocol) -> Void
@@ -10,60 +14,95 @@ struct GuidedDestinationSetupView: View {
         self.template = template; self.create = create
         _transport = State(initialValue: template.transports[0])
     }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Set Up \(template.name)").font(.title2)
-            Group {
-                VStack(alignment: .leading, spacing: 12) {
-                    DestinationProviderGuidance(template: template, transport: transport)
-                    Picker("Match the issued URL", selection: $transport) {
-                        ForEach(template.transports, id: \.self) { Text($0.displayName).tag($0) }
-                    }
-                    let destination = template.makeDestination(transport: transport)
-                    if destination.followsProgramProfile {
-                        Text("Follows the Program output profile. Review the active canvas, frame rate and encoder settings against your account-issued event requirements before enabling this destination.")
-                            .font(.caption)
-                    } else {
-                        Text("Starting profile: \(destination.outputProfile.canvasWidth)×\(destination.outputProfile.canvasHeight) at \(destination.outputProfile.frameRate) fps, H.264, \(destination.videoBitrate / 1000) kbps video, \(destination.audioBitrate / 1000) kbps audio, \(destination.keyframeSeconds ?? 2, specifier: "%.0f")-second keyframes.")
-                            .font(.caption)
-                    }
-                    Text("This creates a disabled draft with empty credentials. Paste the account-issued details, review its canvas and test the event, then apply and enable it when ready.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Toggle("My account has granted external ingest credentials", isOn: $grantedIngest)
-                }.frame(maxWidth: .infinity, alignment: .leading)
+        SettingsForm {
+            SettingsSection("Requirements", footer: DestinationProviderGuidance.reviewNote(for: template)) {
+                DestinationProviderGuidance(template: template, transport: transport)
             }
-            HStack {
-                Spacer()
-                Button("Create Disabled Draft") { create(transport) }
-                    .disabled(!grantedIngest).modifier(StudioGlassButtonStyle(prominent: true))
+            SettingsSection("Protocol",
+                            footer: "Choose the protocol of the server URL your account issued.") {
+                Picker("Protocol", selection: $transport) {
+                    ForEach(template.transports, id: \.self) { Text($0.displayName).tag($0) }
+                }
+            }
+            startingProfile
+            SettingsSection("Create the Destination",
+                            footer: "The new destination is turned off and has no server URL or key. Enter the details your account issued, review its canvas and test the event. Then apply it and turn it on when you're ready.") {
+                Toggle(isOn: $grantedIngest) {
+                    SettingsRowLabel(title: "My Account Has Issued Stream Credentials",
+                                     subtitle: "A server URL and key for sending from an external encoder.")
+                }
+                HStack {
+                    Spacer()
+                    Button("Create Destination") { create(transport) }
+                        .disabled(!grantedIngest)
+                        .modifier(StudioGlassButtonStyle(prominent: true))
+                }
+            }
+        }
+    }
+
+    /// What the new destination will send, before any edits.
+    @ViewBuilder
+    private var startingProfile: some View {
+        let destination = template.makeDestination(transport: transport)
+        if destination.followsProgramProfile {
+            SettingsSection("Starting Profile",
+                            footer: "Review Program's canvas, frame rate and encoder settings against the requirements your account issued for the event before you turn this destination on.") {
+                SettingsValueRow("Size and Frame Rate", value: "Same as Program")
+            }
+        } else {
+            SettingsSection("Starting Profile",
+                            footer: "You can change these on the destination's page after it is created.") {
+                SettingsValueRow("Size",
+                                 value: "\(destination.outputProfile.canvasWidth) × \(destination.outputProfile.canvasHeight)")
+                SettingsValueRow("Frame Rate", value: "\(destination.outputProfile.frameRate) fps")
+                SettingsValueRow("Video",
+                                 value: "\(destination.videoCodec.displayName), \(destination.videoBitrate / 1000) kbps")
+                SettingsValueRow("Audio", value: "\(destination.audioBitrate / 1000) kbps")
+                SettingsValueRow("Keyframe Interval",
+                                 value: String(format: "%.0f seconds", destination.keyframeSeconds ?? 2))
             }
         }
     }
 }
 
+/// The rows of a service's setup guide: what the account needs, how its key
+/// behaves, and what Stream can and can't do for it. Goes inside a section;
+/// `reviewNote(for:)` is that section's footer.
 struct DestinationProviderGuidance: View {
     var template: DestinationProviderTemplate
     var transport: StreamProtocol
-    var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            Text("Guidance reviewed \(template.guidanceReviewedOn); verify current account requirements before each event.")
-                .foregroundStyle(.secondary)
-            requirement("Account / access", template.accountRequirement)
-            requirement("Key lifecycle", template.keyLifecycle)
-            requirement("Orientation", template.orientationRequirement)
-            requirement("Provider event controls", template.eventControl)
-            Text(template.protocolSetup(transport)).foregroundStyle(transport == .whip ? .orange : .secondary)
-            Text(template.encoderCaveat).foregroundStyle(.orange)
-            Text(template.capabilityDisclosure).foregroundStyle(.secondary)
-            Text(template.evidenceNotice).foregroundStyle(.secondary)
-            ForEach(template.sources, id: \.url) { Link($0.title, destination: $0.url) }
-        }.font(.caption).textSelection(.enabled)
+
+    /// When the guide was last checked, and the reminder to check again.
+    static func reviewNote(for template: DestinationProviderTemplate) -> String {
+        "This guide was reviewed on \(template.guidanceReviewedOn). Check your account's current requirements before each event."
     }
-    private func requirement(_ title: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title).fontWeight(.semibold)
-            Text(value)
+
+    var body: some View {
+        requirement("Account and Access", template.accountRequirement)
+        requirement("Stream Key", template.keyLifecycle)
+        requirement("Orientation", template.orientationRequirement)
+        requirement("Event Controls", template.eventControl)
+        if transport == .whip {
+            SettingsNotice(template.protocolSetup(transport))
+                .textSelection(.enabled)
+        } else {
+            requirement("\(transport.displayName) Setup", template.protocolSetup(transport))
         }
+        SettingsNotice(template.encoderCaveat)
+            .textSelection(.enabled)
+        requirement("Not Available in Stream", template.capabilityDisclosure)
+        requirement("About This Guide", template.evidenceNotice)
+        ForEach(template.sources, id: \.url) { source in
+            Link(source.title, destination: source.url)
+        }
+    }
+
+    private func requirement(_ title: String, _ value: String) -> some View {
+        SettingsRowLabel(title: title, subtitle: value)
+            .textSelection(.enabled)
     }
 }
 
@@ -72,22 +111,14 @@ enum StreamingPreset: String, Identifiable, CaseIterable {
     case restream = "Restream", custom = "Custom RTMP"
     var id: Self { self }
 
-    var icon: some View {
-        Group {
-            if self == .custom {
-                Image(systemName: "link")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(.blue)
-            } else {
-                Image("Destination" + rawValue)
-                    .resizable()
-                    .scaledToFit()
-                    .foregroundStyle(.primary)
-                    .frame(width: 24, height: 24)
-            }
+    /// The service's own mark at row size. A custom address has no mark, so
+    /// it gets a glyph tile like any other settings row.
+    @ViewBuilder var icon: some View {
+        if self == .custom {
+            SettingsIconTile(systemImage: "link", tint: .blue)
+        } else {
+            SettingsBrandIcon(service: rawValue)
         }
-        .frame(width: 34, height: 34)
-        .accessibilityHidden(true)
     }
     var endpoint: String {
         switch self {
@@ -127,6 +158,9 @@ enum StreamingPreset: String, Identifiable, CaseIterable {
     }
 }
 
+/// Destinations › Add <service>: two steps, each its own page. The first
+/// takes the server URL and stream key; the second names the destination and
+/// adds it to the list.
 struct StreamingPresetSetup: View {
     let preset: StreamingPreset
     let add: (StreamDestination, DestinationCredentials) -> Void
@@ -156,59 +190,73 @@ struct StreamingPresetSetup: View {
         result.isEnabled = includeInGoLive
         return result
     }
+    /// What stops this destination from being saved, most important first.
+    private var problems: [String] {
+        DestinationValidator.errors(destination, credentials: credentials)
+    }
+    private var isIncomplete: Bool {
+        credentials.endpoint.isEmpty || credentials.streamKey.isEmpty || !problems.isEmpty
+    }
+    /// The service's own page for stream keys, when it has one.
+    private var dashboard: (title: String, url: URL)? {
+        guard let (title, address) = preset.dashboard, let url = URL(string: address) else { return nil }
+        return (title, url)
+    }
+
     var body: some View {
-        step(reviewing: false)
+        connectionStep
+            .settingsPage("Add \(preset.rawValue)")
             .navigationDestination(for: Step.self) { _ in
-                ScrollView { step(reviewing: true).padding(20) }
-                    .navigationBarBackButtonHidden()
+                reviewStep.settingsPage("Review \(preset.rawValue)")
             }
     }
 
-    private func step(reviewing: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack {
-                preset.icon
-                Text(preset.rawValue).font(.title2.bold())
-                Spacer()
-                Text(reviewing ? "2 of 2" : "1 of 2").font(.caption).foregroundStyle(.secondary)
-            }
-            Divider()
-            if reviewing {
-                Text("Review destination").font(.headline)
-                LabeledContent("Name") { TextField("Destination name", text: $name).frame(width: 260) }
-                LabeledContent("Server", value: URLComponents(string: credentials.endpoint)?.host ?? "")
-                LabeledContent("Protocol", value: destination.transport.displayName)
-                Toggle("Include in Go Live", isOn: $includeInGoLive)
-                Text("Choose Apply Destinations in Settings to save this connection to your Mac’s Keychain.")
-                    .font(.callout).foregroundStyle(.secondary)
-            } else {
-                Text(preset.instructions).fixedSize(horizontal: false, vertical: true)
-                if let (title, address) = preset.dashboard, let url = URL(string: address) {
-                    Link("Open \(title) ↗", destination: url)
+    private var connectionStep: some View {
+        SettingsForm {
+            SettingsSection("Step 1 of 2: Server and Stream Key",
+                            footer: dashboard == nil ? preset.instructions : nil) {
+                if let dashboard {
+                    LabeledContent {
+                        Link("Open", destination: dashboard.url)
+                            .accessibilityLabel("Open \(dashboard.title)")
+                    } label: {
+                        SettingsRowLabel(title: dashboard.title, subtitle: preset.instructions)
+                    }
                 }
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Server URL").font(.caption.weight(.medium))
-                    TextField("rtmps://server/app", text: $endpoint)
-                    Text("Stream key").font(.caption.weight(.medium)).padding(.top, 6)
-                    SecureField("Paste stream key", text: $streamKey)
+                TextField("Server URL", text: $endpoint, prompt: Text("rtmps://server/app"))
+                    .autocorrectionDisabled()
+                SecureField("Stream Key", text: $streamKey, prompt: Text("Paste stream key"))
+                if !credentials.endpoint.isEmpty, let problem = problems.first {
+                    SettingsNotice(problem)
                 }
-                if !credentials.endpoint.isEmpty,
-                   let error = DestinationValidator.errors(destination, credentials: credentials).first {
-                    Text(error).font(.caption).foregroundStyle(.orange)
+                HStack {
+                    Spacer()
+                    Button("Continue") { path.append(Step.review) }
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(isIncomplete)
                 }
-            }
-            Spacer(minLength: 0)
-            Divider()
-            HStack {
-                Spacer()
-                Button(reviewing ? "Add Destination" : "Continue") {
-                    if reviewing { add(destination, credentials) } else { path.append(Step.review) }
-                }
-                .keyboardShortcut(.defaultAction)
-                .disabled(credentials.endpoint.isEmpty || credentials.streamKey.isEmpty ||
-                          !DestinationValidator.errors(destination, credentials: credentials).isEmpty)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var reviewStep: some View {
+        SettingsForm {
+            SettingsSection("Step 2 of 2: Review",
+                            footer: "This adds the destination to your list. Choose Apply Destinations there to save it. The server URL and stream key are stored in this Mac’s Keychain.") {
+                TextField("Name", text: $name, prompt: Text("Destination name"))
+                SettingsValueRow("Server", value: URLComponents(string: credentials.endpoint)?.host ?? "")
+                SettingsValueRow("Protocol", value: destination.transport.displayName)
+                Toggle("Include in Go Live", isOn: $includeInGoLive)
+                if let problem = problems.first {
+                    SettingsNotice(problem)
+                }
+                HStack {
+                    Spacer()
+                    Button("Add Destination") { add(destination, credentials) }
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(isIncomplete)
+                }
+            }
+        }
     }
 }

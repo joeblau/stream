@@ -59,8 +59,14 @@ struct StatsHUDView: View {
 
     /// Shown while the publisher has no metrics yet (pre-ack / mid-reconnect),
     /// so the strip reports the real session state rather than "Offline".
-    private var sessionLabel: String {
-        switch stream.streamState {
+    private var sessionLabel: String { Self.sessionLabel(for: stream.streamState) }
+
+    private var healthTint: Color { Self.healthTint(stats: stats, state: stream.streamState) }
+
+    /// The session's state in words, for use before telemetry arrives. Shared
+    /// with the Diagnostics settings group.
+    static func sessionLabel(for state: StreamSessionState) -> String {
+        switch state {
         case .connecting: return "Connecting…"
         case .reconnecting: return "Reconnecting…"
         case .stopping: return "Stopping…"
@@ -70,9 +76,9 @@ struct StatsHUDView: View {
         }
     }
 
-    private var healthTint: Color {
+    static func healthTint(stats: LiveStats?, state: StreamSessionState) -> Color {
         if stats == nil {
-            switch stream.streamState {
+            switch state {
             case .connecting: return .yellow
             case .reconnecting: return .orange
             case .failed: return .red

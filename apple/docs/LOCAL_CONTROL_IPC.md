@@ -6,10 +6,11 @@ bound specifically to **127.0.0.1:32145**. It has no HTTP interface, browser COR
 flow, LAN listener or unauthenticated command path. macOS's Network framework
 owns the listener; sandboxed builds require the network-server entitlement.
 
-Local control is on unless **Settings › Controllers › Enable local controllers**
+Local control is on unless **Settings › Controllers › Allow Local Controllers**
 is turned off. The Stream Deck plugin pairs itself (see below). Pair any other
-client by its descriptive name and copy the client UUID and 256-bit token from
-the pairing sheet into that client. Each token is saved in this Mac's Keychain;
+client in **Settings › Controllers › Paired Clients** by its descriptive name,
+and copy the client UUID and 256-bit token from the pairing sheet into that
+client. Each token is saved in this Mac's Keychain;
 `local-control.clients.v1.json` contains client names/UUIDs/dates only. Credentials
 are omitted from projects and exports. Revoke disconnects that client's sessions,
 deletes its credential and cancels a macro started by its connection. Disabling

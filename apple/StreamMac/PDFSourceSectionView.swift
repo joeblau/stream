@@ -3,11 +3,13 @@ import PDFKit
 import StreamCore
 import UniformTypeIdentifiers
 
-/// G06 (issue #113): the PDF/slide-deck source registry + page-navigation
-/// UI. Rows for every registered `.pdf` source show the document's page
-/// count and a low-res thumbnail strip, and carry the navigation the issue
-/// requires: previous/next page, a jump slider with "Page X of N", thumbnail
-/// taps, and the fit/fill framing picker.
+/// G06 (issue #113): Sources › PDF and Slides in Settings — the PDF/slide-deck
+/// source registry + page-navigation UI, as grouped-form sections. Every
+/// registered `.pdf` source gets a section titled with its name: the
+/// document and its page count, the navigation the issue requires
+/// (previous/next page, a jump slider with "X of N", thumbnail taps), the
+/// fit/fill framing picker, then Rename and Remove. A last section adds a
+/// document.
 ///
 /// Every navigation action routes through the W05 dispatcher (program-aware
 /// session state, never undoable — the A02 media-transport precedent): page
@@ -21,12 +23,9 @@ import UniformTypeIdentifiers
 /// under the `pdfSource/<sourceID>` site key; relink replaces the asset's
 /// content in place, keeping the source identity.
 ///
-/// **Integration hook (MainWindowView is G01's — not edited here):** embed
-/// `PDFSourceSectionView()` next to `MediaSourcesSectionView()` in the
-/// sources column (a one-line change; the view is a plain VStack so it can
-/// also drop into an inspector `Form`). It reads `SceneStore`,
-/// `CaptureSourcePool`, and `StudioCommandDispatcher` from the environment —
-/// the dispatcher owns `pdfDecks` and `assetLibrary`, so no extra injection.
+/// The view reads `SceneStore` and `StudioCommandDispatcher` from the
+/// environment — the dispatcher owns `pdfDecks` and `assetLibrary`, so no
+/// extra injection.
 struct PDFSourceSectionView: View {
     @EnvironmentObject private var sceneStore: SceneStore
     @EnvironmentObject private var dispatcher: StudioCommandDispatcher
@@ -46,37 +45,32 @@ struct PDFSourceSectionView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Label("Presentations", systemImage: "rectangle.on.rectangle.angled")
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button {
-                    addPickerPresented = true
-                } label: {
-                    Image(systemName: "plus")
-                }
-                .buttonStyle(.borderless)
-                .help("Import a PDF document or slide deck as a presentation source")
-            }
-            if pdfSources.isEmpty {
-                Text("No presentations. Import a PDF, then bind it to a layer from the Add Layer menu.")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-            }
-            ForEach(pdfSources) { source in
-                PDFSourceRowView(source: source,
-                                 onRename: {
-                                     draftName = source.name
-                                     renameTarget = source
-                                 },
-                                 onRelink: { relinkTarget = source },
-                                 onRemove: { remove(source) })
-            }
+        ForEach(pdfSources) { source in
+            PDFSourceRowView(source: source,
+                             onRename: {
+                                 draftName = source.name
+                                 renameTarget = source
+                             },
+                             onRelink: { relinkTarget = source },
+                             onRemove: { remove(source) })
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        SettingsSection(footer: "Stream keeps a copy of the PDF in the project. After you add one, show it in a scene from the Add Layer menu. Turning the page changes it wherever the PDF is showing, including Program.") {
+            if pdfSources.isEmpty {
+                SettingsEmptyRow("No PDFs yet.")
+            }
+            addRow
+        }
+    }
+
+    /// The row that adds a document. It is always on the page, so it also
+    /// carries the file pickers and the rename alert every source opens.
+    private var addRow: some View {
+        LabeledContent {
+            Button("Choose File…") { addPickerPresented = true }
+                .accessibilityLabel("Add PDF")
+        } label: {
+            SettingsRowLabel(title: "Add PDF", subtitle: "A document, or a slide deck exported as a PDF.")
+        }
         .fileImporter(isPresented: $addPickerPresented,
                       allowedContentTypes: [.pdf]) { result in
             guard case .success(let url) = result else { return }
@@ -153,8 +147,9 @@ struct PDFSourceSectionView: View {
     }
 }
 
-/// One PDF source row: status badge, page navigation (prev/next, jump
-/// slider, "Page X of N"), the thumbnail strip, and the framing picker.
+/// One PDF source's section: the document and its state, page navigation
+/// (prev/next, jump slider, "X of N"), the thumbnail strip, the framing
+/// picker, and the actions on the source itself.
 private struct PDFSourceRowView: View {
     @EnvironmentObject private var dispatcher: StudioCommandDispatcher
 
@@ -175,8 +170,8 @@ private struct PDFSourceRowView: View {
     }
 
     /// The page count the UI trusts: the engine's report once loaded, else
-    /// the thumbnail model's probe (so "Page X of N" shows before the pool
-    /// has demanded the source).
+    /// the thumbnail model's probe (so "X of N" shows before the pool has
+    /// demanded the source).
     private var pageCount: Int {
         dispatcher.pdfDecks.pageCount(for: source.id) ?? thumbnails.pageCount
     }
@@ -185,32 +180,23 @@ private struct PDFSourceRowView: View {
         deckState.clampedPage(pageCount: pageCount > 0 ? pageCount : nil)
     }
 
+    /// The asset library can no longer reach the document's file.
+    private var documentIsMissing: Bool {
+        guard let identifier = payload?.assetIdentifier,
+              let uuid = UUID(uuidString: identifier) else { return false }
+        return dispatcher.assetLibrary.availability(of: AssetID(uuid)).missingReason != nil
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                statusBadge
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(source.name)
-                        .font(.callout)
-                        .lineLimit(1)
-                    Text(fileSummary)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer()
-                navigationButtons
+        SettingsSection(source.name) {
+            documentRow
+            if documentIsMissing {
+                SettingsNotice("This document is unavailable. Replace it here, or relink it in Assets.")
+            }
+            LabeledContent("Page") {
+                pageNavigator
             }
             if pageCount > 1 {
-                HStack(spacing: 8) {
-                    Slider(value: pageBinding, in: 1...Double(pageCount), step: 1)
-                        .accessibilityLabel("\(source.name) document page")
-                        .accessibilityValue("Page \(currentPage + 1) of \(pageCount)")
-                    Text("Page \(currentPage + 1) of \(pageCount)")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
                 thumbnailStrip
             }
             Picker("Framing", selection: framingBinding) {
@@ -218,8 +204,28 @@ private struct PDFSourceRowView: View {
                     Text(framing.displayName).tag(framing)
                 }
             }
-            .pickerStyle(.segmented)
-            .font(.caption)
+            HStack {
+                Spacer()
+                Button("Rename…", action: onRename)
+                    .accessibilityLabel("Rename \(source.name)")
+                Button("Remove", role: .destructive, action: onRemove)
+                    .accessibilityLabel("Remove \(source.name)")
+            }
+        }
+    }
+
+    // MARK: - Document
+
+    /// The document's file and state, with Replace. The one row that is
+    /// always in the section, so it also loads the thumbnails.
+    private var documentRow: some View {
+        LabeledContent {
+            Button("Replace…", action: onRelink)
+                .help("Choose a different PDF. The source keeps its name and its place in your scenes.")
+                .accessibilityLabel("Replace the document for \(source.name)")
+        } label: {
+            SettingsRowLabel(title: fileSummary, subtitle: stateSummary,
+                             systemImage: "doc.fill", tint: .orange)
         }
         .contextMenu {
             Button("Rename…", action: onRename)
@@ -238,57 +244,58 @@ private struct PDFSourceRowView: View {
         }
     }
 
-    // MARK: - Navigation
-
-    @ViewBuilder
-    private var navigationButtons: some View {
-        Button {
-            dispatcher.execute(.pdfPreviousPage(source.id))
-        } label: {
-            Image(systemName: "chevron.left")
-        }
-        .buttonStyle(.borderless)
-        .disabled(!dispatcher.canExecute(.pdfPreviousPage(source.id)) || currentPage <= 0)
-        .help("Previous page")
-        .accessibilityLabel("Previous page in \(source.name)")
-        Button {
-            dispatcher.execute(.pdfNextPage(source.id))
-        } label: {
-            Image(systemName: "chevron.right")
-        }
-        .buttonStyle(.borderless)
-        .disabled(!dispatcher.canExecute(.pdfNextPage(source.id))
-                  || (pageCount > 0 && currentPage >= pageCount - 1))
-        .help("Next page")
-        .accessibilityLabel("Next page in \(source.name)")
-    }
-
-    @ViewBuilder
-    private var statusBadge: some View {
-        if let identifier = payload?.assetIdentifier,
-           let uuid = UUID(uuidString: identifier),
-           dispatcher.assetLibrary.availability(of: AssetID(uuid)).missingReason != nil {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
-                .help("The document is unavailable — replace or relink it from the asset library.")
-        } else if pageCount > 0 {
-            Image(systemName: "doc.fill")
-                .foregroundStyle(.secondary)
-                .help("\(pageCount) pages")
-        } else {
-            Image(systemName: "doc")
-                .foregroundStyle(.tertiary)
-                .help("Document not loaded yet")
-        }
-    }
-
     private var fileSummary: String {
         if let identifier = payload?.assetIdentifier,
            let uuid = UUID(uuidString: identifier),
            let asset = dispatcher.assetLibrary.asset(withID: AssetID(uuid)) {
             return asset.fileName
         }
-        return "No document linked"
+        return "No Document Linked"
+    }
+
+    /// The line under the document's name.
+    private var stateSummary: String {
+        if documentIsMissing { return "Unavailable" }
+        if pageCount > 0 { return pageCount == 1 ? "1 page" : "\(pageCount) pages" }
+        return "Not loaded yet"
+    }
+
+    // MARK: - Navigation
+
+    /// Previous and next around the jump slider, then where the deck is.
+    private var pageNavigator: some View {
+        HStack(spacing: 8) {
+            Button {
+                dispatcher.execute(.pdfPreviousPage(source.id))
+            } label: {
+                Image(systemName: "chevron.left")
+            }
+            .disabled(!dispatcher.canExecute(.pdfPreviousPage(source.id)) || currentPage <= 0)
+            .help("Previous page")
+            .accessibilityLabel("Previous page in \(source.name)")
+            if pageCount > 1 {
+                Slider(value: pageBinding, in: 1...Double(pageCount), step: 1)
+                    .frame(minWidth: 120, maxWidth: 220)
+                    .accessibilityLabel("\(source.name) document page")
+                    .accessibilityValue("Page \(currentPage + 1) of \(pageCount)")
+            }
+            Button {
+                dispatcher.execute(.pdfNextPage(source.id))
+            } label: {
+                Image(systemName: "chevron.right")
+            }
+            .disabled(!dispatcher.canExecute(.pdfNextPage(source.id))
+                      || (pageCount > 0 && currentPage >= pageCount - 1))
+            .help("Next page")
+            .accessibilityLabel("Next page in \(source.name)")
+            if pageCount > 1 {
+                Text("\(String(currentPage + 1)) of \(String(pageCount))")
+                    .monospacedDigit()
+                    .foregroundStyle(.studioSecondary)
+                    .frame(minWidth: 56, alignment: .trailing)
+                    .accessibilityHidden(true)
+            }
+        }
     }
 
     // MARK: - Thumbnails
@@ -329,7 +336,7 @@ private struct PDFSourceRowView: View {
                     .fill(.quaternary)
                     .overlay {
                         Text("\(index + 1)")
-                            .font(.caption2)
+                            .studioTextStyle(.caption2)
                             .foregroundStyle(.tertiary)
                     }
             }

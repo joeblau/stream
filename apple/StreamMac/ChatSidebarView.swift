@@ -941,75 +941,121 @@ private struct ChatPlatformIcon: View {
     }
 }
 
+/// Comments › Pinned Comment: the queue of comments to pin, where a pinned
+/// comment sits and what it shows, and the cards for audience events.
 struct ChatPresentationSettings: View {
     @ObservedObject var coordinator: StudioChatCoordinator
-    @State private var styledKind = StudioAudienceEventKind.superChat
 
     var body: some View {
-        Section("Comment Presentation") { queueControls }
-        Section { audienceControls }
-        if let error = coordinator.error { Text(error).foregroundStyle(.orange) }
+        queueSection
+        if let error = coordinator.error {
+            Section { SettingsNotice(error) }
+        }
+        queuedCommentsSection
+        placementSection
+        contentSection
+        emoteSection
+        alertSection
+        cardSection
     }
 
-    private var audienceControls: some View {
-        DisclosureGroup("Audience Events") {
-            VStack(alignment: .leading, spacing: 6) {
-                Toggle("Enable Manual Static Twitch Emote Tiles", isOn: $coordinator.staticEmotesEnabled)
-                    .toggleStyle(.checkbox)
-                Text("Show emote displays the first supported static emote in chat beside the complete caption. Separate Stage buttons use the comment artwork area and apply to the program immediately. Up to 32 identities stay in memory for this app run; existing taken tiles are never evicted.")
-                    .studioTextStyle(.caption2).foregroundStyle(.studioSecondary)
-                if coordinator.staticEmoteLoads > 0 { Text("Loading \(coordinator.staticEmoteLoads) artwork request(s)…").studioTextStyle(.caption) }
-                Toggle("Enable Manual Alert Promotion", isOn: $coordinator.alertPromotionEnabled)
-                    .toggleStyle(.checkbox)
-                Picker("Style event", selection: $styledKind) {
-                    ForEach(StudioAudienceEventKind.allCases.filter(\.supportsAlert), id: \.self) { Text($0.rawValue).tag($0) }
+    // MARK: Queue
+
+    /// The comment Show would pin, the one after it, and what is pinned now.
+    @ViewBuilder
+    private var queueSection: some View {
+        let queue = coordinator.queue
+        let pinned = coordinator.isFeaturedVisibleOnAir ? queue.featured : nil
+        SettingsSection("Queue",
+                        footer: "Showing, replacing and hiding a comment change Program right away.") {
+            LabeledContent {
+                HStack(spacing: 10) {
+                    Text(queue.current?.author ?? "None")
+                        .foregroundStyle(.studioSecondary)
+                        .lineLimit(1)
+                    Button("Previous") { coordinator.advance(-1) }
+                    Button("Next") { coordinator.advance(1) }
                 }
-                Picker("Card palette", selection: Binding(get: { coordinator.audienceStyle(for: styledKind) },
-                    set: { coordinator.setAudienceStyle($0, for: styledKind) })) {
-                    ForEach(StudioAudienceEventStyle.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            } label: {
+                SettingsRowLabel(title: "Selected", subtitle: queueSummary)
+            }
+            SettingsValueRow("Up Next", value: queue.next?.author ?? "None")
+            LabeledContent {
+                HStack(spacing: 10) {
+                    Text(pinned?.author ?? "None")
+                        .foregroundStyle(.studioSecondary)
+                        .lineLimit(1)
+                    Button("Show") { if let current = coordinator.queue.current { coordinator.show(current.id) } }
+                        .disabled(queue.current == nil)
+                    Button("Hide") { coordinator.hide() }
                 }
-                Picker("Staged alert slot", selection: $coordinator.selectedAlertSlot) {
-                    Text("Choose a separate alert slot").tag(Optional<LayerID>.none)
-                    ForEach(coordinator.availableAlertSlots) { Text($0.name).tag(Optional($0.id)) }
-                }
-                HStack {
-                    Button("Create Alert Slot") { coordinator.createAlertSlot() }
-                        .disabled(coordinator.alertSlotCreationError != nil)
-                        .help(coordinator.alertSlotCreationError ?? "Create a separate staged text card for audience alerts.")
-                    Button("Hide Alert") { coordinator.hideAudienceAlert() }
-                        .disabled(coordinator.selectedAlertSlot == nil)
-                }.controlSize(.small).disabled(coordinator.audienceStagingError != nil)
-                if let layout = coordinator.selectedAlertPresentation {
-                    if layout.needsLargerBox { Text("Enlarge this slot to show the alert.").studioTextStyle(.caption).foregroundStyle(.orange) }
-                    else if layout.pages.count > 1 {
-                        HStack {
-                            Button("Previous Alert Page") { coordinator.advanceAudienceAlertPage(-1) }
-                            Button("Next Alert Page") { coordinator.advanceAudienceAlertPage(1) }
-                            Text("\(coordinator.selectedAlertPage + 1) / \(layout.pages.count)").studioTextStyle(.caption)
-                        }.controlSize(.small).disabled(coordinator.audienceStagingError != nil)
+            } label: {
+                SettingsRowLabel(title: "On Program", subtitle: "Show pins the selected comment.")
+            }
+            if let layout = coordinator.selectedCommentPresentation, !layout.needsLargerBox, layout.pages.count > 1 {
+                LabeledContent {
+                    HStack(spacing: 10) {
+                        Text("\(coordinator.selectedCommentPage + 1) of \(layout.pages.count)")
+                            .monospacedDigit()
+                            .foregroundStyle(.studioSecondary)
+                        Button("Previous") { coordinator.advanceCommentPage(-1) }
+                            .accessibilityLabel("Previous Page")
+                        Button("Next") { coordinator.advanceCommentPage(1) }
+                            .accessibilityLabel("Next Page")
                     }
+                } label: {
+                    SettingsRowLabel(title: "Page",
+                                     subtitle: "A long comment is shown a page at a time. Each page goes to Program as you choose it, and the original message isn't changed.")
                 }
-                Text("Event arrival never promotes an alert. Stage Alert on a supported event puts it on the program immediately, and so does Hide. Palettes apply on the next deliberate promotion; text-only Stage Alert preserves public text without inferred amounts. Static artwork needs its separate explicit tile button.")
-                    .studioTextStyle(.caption2).foregroundStyle(.studioSecondary)
-                if let reason = coordinator.audienceStagingError { Text(reason).studioTextStyle(.caption).foregroundStyle(.orange) }
-                else if let reason = coordinator.alertSlotCreationError { Text(reason).studioTextStyle(.caption).foregroundStyle(.studioSecondary) }
             }
         }
     }
-    private var queueControls: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Comment Queue · \(coordinator.queue.queue.count)").studioTextStyle(.caption, weight: .semibold)
-            Text("Current: \(coordinator.queue.current?.author ?? "None") · Next: \(coordinator.queue.next?.author ?? "None")")
-                .studioTextStyle(.caption).lineLimit(2)
-            HStack {
-                Button("Previous") { coordinator.advance(-1) }
-                Button("Next") { coordinator.advance(1) }
-                Button("Show") { if let current = coordinator.queue.current { coordinator.show(current.id) } }
-                    .disabled(coordinator.queue.current == nil)
-                Button("Hide") { coordinator.hide() }
-            }.controlSize(.small)
-            Picker("Comment slot", selection: $coordinator.selectedSlot) {
-                Text("Auto (All Scenes Overlay)").tag(Optional<LayerID>.none)
+
+    /// How many comments are waiting, under "Selected".
+    private var queueSummary: String? {
+        let count = coordinator.queue.queue.count
+        if count == 0 { return nil }
+        return count == 1 ? "1 comment is queued." : "\(count) comments are queued."
+    }
+
+    /// Every queued comment: choose the one Show pins, or take one out.
+    private var queuedCommentsSection: some View {
+        SettingsSection("Queued Comments", footer: "Add comments to the queue from the chat.") {
+            if coordinator.queue.queue.isEmpty {
+                SettingsEmptyRow("No comments are queued.")
+            }
+            ForEach(coordinator.queue.queue, id: \.self) { id in
+                if let message = coordinator.queue.message(id) {
+                    LabeledContent {
+                        HStack(spacing: 10) {
+                            if coordinator.queue.selectedID == id {
+                                Text("Selected").foregroundStyle(.studioSecondary)
+                            } else {
+                                Button("Select") { coordinator.select(id) }
+                                    .accessibilityLabel("Select \(message.author)’s comment")
+                            }
+                            Button("Remove", role: .destructive) { coordinator.dequeue(id) }
+                                .accessibilityLabel("Remove \(message.author)’s comment from the queue")
+                        }
+                    } label: {
+                        SettingsRowLabel(title: message.author,
+                                         subtitle: message.text.isEmpty ? nil : message.text)
+                            .lineLimit(2)
+                    }
+                    .contextMenu { Button("Remove from Queue") { coordinator.dequeue(id) } }
+                }
+            }
+        }
+    }
+
+    // MARK: The pinned comment
+
+    /// Which slot a pinned comment appears in, and making a new one.
+    private var placementSection: some View {
+        SettingsSection("Placement",
+                        footer: "Automatic uses a slot you already have, or makes one when you show a comment and there is none. You can have up to 16 comment and alert slots in all.") {
+            Picker("Comment Slot", selection: $coordinator.selectedSlot) {
+                Text("Automatic").tag(Optional<LayerID>.none)
                 ForEach(coordinator.availableSlots) { slot in
                     let scope = coordinator.isOverlaySlot(slot.id) ? " · All Scenes" : " · This Scene"
                     Text(slot.name + scope).tag(Optional(slot.id))
@@ -1019,42 +1065,123 @@ struct ChatPresentationSettings: View {
                 guard values.count == 1, let id = values.first else { return false }
                 return coordinator.dropMessage(id)
             }
-            HStack {
-                Button("Create All-Scenes Overlay") { coordinator.createOverlaySlot() }
-                Button("Create Scene Slot") { coordinator.createSceneSlot() }
-            }.controlSize(.small)
-            if let layout = coordinator.selectedCommentPresentation {
-                if layout.needsLargerBox { Text("Enlarge this slot to show the comment.").studioTextStyle(.caption).foregroundStyle(.orange) }
-                else if layout.pages.count > 1 {
-                    HStack {
-                        Button("Previous Page") { coordinator.advanceCommentPage(-1) }
-                        Button("Next Page") { coordinator.advanceCommentPage(1) }
-                        Text("\(coordinator.selectedCommentPage + 1) / \(layout.pages.count)").studioTextStyle(.caption)
-                    }.controlSize(.small)
-                    Text("Each page goes to the program as you select it; the original message stays intact.").studioTextStyle(.caption2).foregroundStyle(.studioSecondary)
-                }
+            if coordinator.selectedCommentPresentation?.needsLargerBox == true {
+                SettingsNotice("The comment doesn't fit in this slot. Enlarge the slot to show it.")
             }
-            HStack {
-                Toggle("Author", isOn: $coordinator.includeAuthor).toggleStyle(.checkbox)
-                Toggle("Platform", isOn: $coordinator.includePlatform).toggleStyle(.checkbox)
-                Toggle("Avatar", isOn: $coordinator.includeAvatar).toggleStyle(.checkbox)
-                    .help("Load a public avatar from supported provider image servers when showing a comment.")
+            LabeledContent {
+                Button("Create") { coordinator.createOverlaySlot() }
+                    .accessibilityLabel("Create All-Scenes Overlay")
+            } label: {
+                SettingsRowLabel(title: "All-Scenes Overlay",
+                                 subtitle: "Sits over every scene, so a pinned comment stays in place as you switch scenes.")
             }
-            Text("Show, replace and hide apply to the program immediately. All-Scenes Overlays persist cleanly as you switch scenes.")
-                .studioTextStyle(.caption2).foregroundStyle(.studioSecondary)
-            if !coordinator.queue.queue.isEmpty {
-                ScrollView(.horizontal) {
-                    HStack {
-                        ForEach(coordinator.queue.queue, id: \.self) { id in
-                            if let message = coordinator.queue.message(id) {
-                                Button(message.author) { coordinator.select(id) }
-                                    .modifier(StudioGlassButtonStyle(prominent: false))
-                                    .tint(coordinator.queue.selectedID == id ? Color.accentColor : Color.secondary)
-                                    .contextMenu { Button("Remove from Queue") { coordinator.dequeue(id) } }
-                            }
-                        }
+            LabeledContent {
+                Button("Create") { coordinator.createSceneSlot() }
+                    .accessibilityLabel("Create Scene Slot")
+            } label: {
+                SettingsRowLabel(title: "Scene Slot",
+                                 subtitle: "A comment layer in the current scene only.")
+            }
+        }
+    }
+
+    /// What a pinned comment carries besides its text.
+    private var contentSection: some View {
+        SettingsSection("Show on the Comment",
+                        footer: "An avatar is the author's public picture, loaded from supported chat services when the comment is shown. Changes apply to the next comment you show.") {
+            Toggle("Author", isOn: $coordinator.includeAuthor)
+            Toggle("Platform", isOn: $coordinator.includePlatform)
+            Toggle("Avatar", isOn: $coordinator.includeAvatar)
+                .help("Load a public avatar from supported provider image servers when showing a comment.")
+        }
+    }
+
+    // MARK: Emotes and audience events
+
+    /// Twitch emote artwork, shown only when asked for.
+    private var emoteSection: some View {
+        SettingsSection("Emotes",
+                        footer: "Emote artwork appears only when you ask for it. Show Emote displays a message's first supported static emote in the chat, beside its full text. The separate + Static Emote commands put the emote where a comment's picture goes and change Program right away. Stream keeps up to 32 different emotes in memory until you quit, and never drops one that is already on Program.") {
+            Toggle(isOn: $coordinator.staticEmotesEnabled) {
+                SettingsRowLabel(title: "Static Twitch Emote Tiles",
+                                 subtitle: "Turns on the emote commands for Twitch messages in the chat.")
+            }
+            if coordinator.staticEmoteLoads > 0 {
+                SettingsNotice(coordinator.staticEmoteLoads == 1
+                                   ? "Loading 1 emote image…"
+                                   : "Loading \(coordinator.staticEmoteLoads) emote images…",
+                               kind: .info)
+            }
+        }
+    }
+
+    /// Alerts staged from audience events: the switch, the slot they use,
+    /// and taking the current one off Program.
+    @ViewBuilder
+    private var alertSection: some View {
+        let blocked = coordinator.audienceStagingError != nil
+        SettingsSection("Audience Events",
+                        footer: "An event never becomes an alert by itself. Stage Alert on a supported event in the chat puts it on Program right away, and so does Hide. A text-only alert shows the event's public text as written, without working out amounts. Emote artwork needs its own Stage Alert + Static Emote command.") {
+            Toggle(isOn: $coordinator.alertPromotionEnabled) {
+                SettingsRowLabel(title: "Manual Alert Promotion",
+                                 subtitle: "Turns on Stage Alert for supported events in the chat.")
+            }
+            Picker("Alert Slot", selection: $coordinator.selectedAlertSlot) {
+                Text("Choose a Slot").tag(Optional<LayerID>.none)
+                ForEach(coordinator.availableAlertSlots) { Text($0.name).tag(Optional($0.id)) }
+            }
+            if coordinator.selectedAlertPresentation?.needsLargerBox == true {
+                SettingsNotice("The alert doesn't fit in this slot. Enlarge the slot to show it.")
+            }
+            LabeledContent {
+                Button("Create") { coordinator.createAlertSlot() }
+                    .disabled(blocked || coordinator.alertSlotCreationError != nil)
+                    .help(coordinator.alertSlotCreationError ?? "Create a separate staged text card for audience alerts.")
+                    .accessibilityLabel("Create Alert Slot")
+            } label: {
+                SettingsRowLabel(title: "New Alert Slot",
+                                 subtitle: "A text card in the staged scene, separate from the comment slot.")
+            }
+            LabeledContent {
+                Button("Hide") { coordinator.hideAudienceAlert() }
+                    .disabled(blocked || coordinator.selectedAlertSlot == nil)
+                    .accessibilityLabel("Hide Alert")
+            } label: {
+                SettingsRowLabel(title: "Current Alert",
+                                 subtitle: "Hide takes the card in the alert slot off Program.")
+            }
+            if let layout = coordinator.selectedAlertPresentation, !layout.needsLargerBox, layout.pages.count > 1 {
+                LabeledContent("Alert Page") {
+                    HStack(spacing: 10) {
+                        Text("\(coordinator.selectedAlertPage + 1) of \(layout.pages.count)")
+                            .monospacedDigit()
+                            .foregroundStyle(.studioSecondary)
+                        Button("Previous") { coordinator.advanceAudienceAlertPage(-1) }
+                            .accessibilityLabel("Previous Alert Page")
+                        Button("Next") { coordinator.advanceAudienceAlertPage(1) }
+                            .accessibilityLabel("Next Alert Page")
                     }
+                    .disabled(blocked)
                 }
+            }
+            if let reason = coordinator.audienceStagingError {
+                SettingsNotice(reason)
+            } else if let reason = coordinator.alertSlotCreationError {
+                SettingsNotice(reason, kind: .info)
+            }
+        }
+    }
+
+    /// The colors of the card each kind of audience event is shown on.
+    private var cardSection: some View {
+        SettingsSection("Audience Event Cards",
+                        footer: "A palette applies the next time you stage an alert of that type.") {
+            ForEach(StudioAudienceEventKind.allCases.filter(\.supportsAlert), id: \.self) { kind in
+                Picker(kind.rawValue, selection: Binding(get: { coordinator.audienceStyle(for: kind) },
+                                                         set: { coordinator.setAudienceStyle($0, for: kind) })) {
+                    ForEach(StudioAudienceEventStyle.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                .accessibilityLabel("\(kind.rawValue) card palette")
             }
         }
     }

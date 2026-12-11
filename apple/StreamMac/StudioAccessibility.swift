@@ -25,27 +25,6 @@ extension EnvironmentValues {
     }
 }
 
-/// Interface settings are machine-local; project exports carry no producer's
-/// accessibility preferences or permission choices.
-struct StudioInterfacePreferences: View {
-    @AppStorage("studio.interface.textSize") private var textSize = 13.0
-    @AppStorage("studio.interface.increaseContrast") private var increaseContrast = false
-    @AppStorage("studio.interface.reduceMotion") private var reduceMotion = false
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Slider(value: $textSize, in: 11...20, step: 1) {
-                Text("Interface text size")
-            }
-            .accessibilityValue("\(Int(textSize)) points")
-            Text("Interface text size: \(Int(textSize)) points").studioTextStyle(.caption)
-            Toggle("Increase interface contrast", isOn: $increaseContrast)
-            Toggle("Reduce interface motion", isOn: $reduceMotion)
-            Text("Interface preferences apply immediately. System accessibility preferences are also honored. Hide the scenes or chat panel from the toolbar on a smaller display.")
-                .studioTextStyle(.caption).foregroundStyle(.studioSecondary)
-        }
-    }
-}
-
 struct StudioInterfaceModifier: ViewModifier {
     @AppStorage("studio.interface.textSize") private var textSize = 13.0
     @AppStorage("studio.interface.increaseContrast") private var increaseContrast = false
@@ -61,6 +40,10 @@ struct StudioInterfaceModifier: ViewModifier {
             .environment(\.studioIncreaseContrast, increaseContrast || systemContrast == .increased)
             .environment(\.studioReduceMotion, reduceMotion || systemReduceMotion)
             .transaction { if reduceMotion || systemReduceMotion { $0.animation = nil; $0.disablesAnimations = true } }
+            // No blue keyboard-focus ring anywhere in Stream. This is applied
+            // at the root of each window, and reaches its toolbar, search
+            // field, sheets and popovers. Tab still moves focus.
+            .focusEffectDisabled()
     }
 }
 

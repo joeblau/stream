@@ -29,9 +29,11 @@ struct SettingsView: View {
     /// Shared Restream chat controller (owned by the shell) so credentials
     /// entered here light up the chat sidebar.
     let chat: RestreamChat
-    /// The one settings group this form shows.
+    /// The settings stack this form pushes its pages onto.
     @Binding var navigationPath: NavigationPath
-    private enum CommentPage: Hashable { case restream, presentation }
+    private enum CommentPage: Hashable { case restream, presentation, tools }
+    private enum AudioPage: Hashable { case echo, sync, ducking }
+    /// The one settings group this form shows.
     let group: SettingsGroup
     /// General group: restores the default panel layout.
     var onResetLayout: () -> Void
@@ -50,6 +52,18 @@ struct SettingsView: View {
             switch self {
             case .video, .capturePrivacy, .audio: true
             case .general, .chat, .controllers: false
+            }
+        }
+
+        /// The sidebar entry this form is the first page of.
+        var pane: StudioSettingsPane {
+            switch self {
+            case .general: .general
+            case .video: .video
+            case .capturePrivacy: .capturePrivacy
+            case .audio: .audio
+            case .chat: .comments
+            case .controllers: .controllers
             }
         }
     }
@@ -100,66 +114,59 @@ struct SettingsView: View {
     // them.
 
     var body: some View {
-        VStack(spacing: 0) {
-            Form {
-                switch group {
-                case .general: applicationSection
-                case .video: videoSection
-                case .capturePrivacy: capturePrivacySection
-                case .audio: audioSection
-                case .chat:
-                    Section("Connected accounts") {
-                        if let reader = workspace.runtime.chat.directChat {
-                            CommentAccountConnections(manager: reader, path: $navigationPath)
-                        }
-                        SettingsDrillInRow("Restream", isConnected: chat.status == .connected) {
-                            navigationPath.append(CommentPage.restream)
-                        }
+        SettingsForm {
+            SettingsPaneHeader(group.pane)
+            switch group {
+            case .general: applicationSection
+            case .video: videoSection
+            case .capturePrivacy: capturePrivacySection
+            case .audio: audioSection
+            case .chat: commentsSection
+            case .controllers: controllersSection
+            }
+        }
+        .navigationDestination(for: CommentAccountPage.self) { page in
+            switch page {
+            case .account(let provider):
+                SettingsForm {
+                    if let manager = workspace.runtime.chat.directChat {
+                        CommentAccountDetail(provider: provider, manager: manager,
+                                             accounts: workspace.runtime.providerAccounts, path: $navigationPath)
                     }
-                    Section {
-                        if let reader = workspace.runtime.chat.directChat {
-                            CommentAccountTools(manager: reader)
-                        }
-                        SettingsDrillInRow("Comment Presentation") { navigationPath.append(CommentPage.presentation) }
-                    }
-                case .controllers: controllersSection
                 }
+                .settingsPage(provider.name)
+            case .authorization(let provider):
+                ProviderAccountsView(accounts: workspace.runtime.providerAccounts,
+                                     destinations: controller.destinations, chatProvider: provider,
+                                     navigationPath: $navigationPath)
+                    .settingsPage("Connect \(provider.name)")
             }
-            .formStyle(.grouped)
-            .navigationDestination(for: CommentAccountPage.self) { page in
-                Group {
-                    switch page {
-                    case .account(let provider):
-                        if let manager = workspace.runtime.chat.directChat {
-                            Form {
-                                CommentAccountDetail(provider: provider, manager: manager,
-                                                     accounts: workspace.runtime.providerAccounts, path: $navigationPath)
-                            }.formStyle(.grouped)
-                        }
-                    case .authorization(let provider):
-                        ScrollView {
-                            ProviderAccountsView(accounts: workspace.runtime.providerAccounts,
-                                                 destinations: controller.destinations, chatProvider: provider,
-                                                 navigationPath: $navigationPath).padding(20)
-                        }
-                    }
-                }.navigationBarBackButtonHidden()
+        }
+        .navigationDestination(for: CommentPage.self) { page in
+            switch page {
+            case .restream:
+                SettingsForm { chatSection }.settingsPage("Restream")
+            case .presentation:
+                SettingsForm { ChatPresentationSettings(coordinator: workspace.runtime.chat) }
+                    .settingsPage("Pinned Comment")
+            case .tools:
+                SettingsForm {
+                    if let reader = workspace.runtime.chat.directChat { CommentAccountTools(manager: reader) }
+                }
+                .settingsPage("Chat Tools")
             }
-            .navigationDestination(for: CommentPage.self) { page in
-                Form {
-                    switch page {
-                    case .restream: chatSection
-                    case .presentation: ChatPresentationSettings(coordinator: workspace.runtime.chat)
-                    }
-                }.formStyle(.grouped).navigationBarBackButtonHidden()
+        }
+        .navigationDestination(for: AudioPage.self) { page in
+            switch page {
+            case .echo: SettingsForm { echoHandlingBlock }.settingsPage("Echo & Feedback")
+            case .sync: SettingsForm { avSyncBlock }.settingsPage("A/V Sync")
+            case .ducking: SettingsForm { duckingBlock }.settingsPage("Music Ducking")
             }
-            // The Apply bar appears only while edits are waiting, from any
-            // group, and stays until they are applied or reverted. A
-            // permanently disabled bar was one more piece on every page.
-            if session.isDirty {
-                Divider()
-                actionBar
-            }
+        }
+        .navigationDestination(for: StudioControllerPage.self) { page in
+            StudioControllerPageView(page: page, controllers: controllers, localControl: localControl,
+                                     adapters: adapters)
+                .settingsPage(page.title)
         }
         .onAppear {
             controller.audio.refreshDevices()
@@ -170,28 +177,6 @@ struct SettingsView: View {
             // The user may have flipped a permission in System Settings.
             permissions.refresh()
         }
-    }
-
-    /// Persists + applies only when the draft is valid (W04: validate before
-    /// applying; cancel/discard leaves the active state untouched).
-    private var actionBar: some View {
-        HStack(spacing: 12) {
-            Label("Unsaved changes", systemImage: "circle.fill")
-                .studioTextStyle(.caption)
-                .foregroundStyle(.orange)
-            Spacer()
-            Button("Revert") { dispatcher.execute(.revertSettings) }
-                .help("Discard every unapplied edit")
-            Button("Apply") { dispatcher.execute(.applySettings) }
-                .disabled(!session.canApply)
-                .modifier(StudioGlassButtonStyle(prominent: true))
-                .keyboardShortcut(.defaultAction)
-                .help(session.blockingErrors.isEmpty
-                      ? "Validate, save and apply the edited settings"
-                      : session.blockingErrors.joined(separator: "\n"))
-        }
-        .padding(.horizontal, 24)
-        .padding(.vertical, 10)
     }
 
     // MARK: - Live-effect indication
@@ -209,24 +194,25 @@ struct SettingsView: View {
         case nextSession
     }
 
-    private func effectBadge(_ effect: SettingEffect) -> some View {
-        let (text, icon): (String, String)
+    /// The sentence a footer adds about when the group's edits take effect.
+    /// Draft-backed groups apply from the bar at the bottom of the window,
+    /// which says so itself; the note is needed only when an output is
+    /// running and the change has to wait for the next session.
+    private func effectNote(_ effect: SettingEffect) -> String? {
         switch effect {
         case .immediate:
-            (text, icon) = ("Applies immediately.", "bolt.fill")
-        case .immediateOrStaged where session.isOutputActive:
-            (text, icon) = ("Applies on next session — an output is active.",
-                            "clock.badge.exclamationmark")
-        case .immediateOrStaged:
-            (text, icon) = ("Applies immediately.", "bolt.fill")
-        case .nextSession where session.isOutputActive:
-            (text, icon) = ("Applies on next session — an output is active.",
-                            "clock.badge.exclamationmark")
-        case .nextSession:
-            (text, icon) = ("Applies at the next Go Live or preview start.",
-                            "arrow.triangle.2.circlepath")
+            nil
+        case .immediateOrStaged, .nextSession:
+            session.isOutputActive
+                ? "An output is running, so changes here start with the next session."
+                : nil
         }
-        return Label(text, systemImage: icon)
+    }
+
+    /// Joins the sentences of a footer, skipping the ones that don't apply.
+    private func footer(_ sentences: String?...) -> String? {
+        let text = sentences.compactMap { $0 }.joined(separator: " ")
+        return text.isEmpty ? nil : text
     }
 
     // MARK: - Video
@@ -241,8 +227,10 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var videoSection: some View {
-        Section {
-            Picker("Canvas", selection: Binding(
+        SettingsSection("Canvas",
+                        footer: footer("Every source is fit into this canvas. A camera or screen that changes size never resizes your program.",
+                                       effectNote(.immediateOrStaged))) {
+            Picker("Size", selection: Binding(
                 get: { selectedPreset },
                 set: { preset in
                     presetOverride = preset
@@ -264,24 +252,32 @@ struct SettingsView: View {
                     }
                 }
             }
+            .accessibilityLabel("Canvas size")
 
             if selectedPreset == .custom {
-                HStack {
-                    TextField("Width", value: Binding(
-                        get: { session.draft.outputProfile.canvasWidth },
-                        set: { setProfile(session.draft.outputProfile.with(canvasWidth: $0)) }
-                    ), format: .number)
-                    .frame(maxWidth: 90)
-                    Text("×")
-                        .foregroundStyle(.studioSecondary)
-                    TextField("Height", value: Binding(
-                        get: { session.draft.outputProfile.canvasHeight },
-                        set: { setProfile(session.draft.outputProfile.with(canvasHeight: $0)) }
-                    ), format: .number)
-                    .frame(maxWidth: 90)
-                    Text("px, even values only")
-                        .studioTextStyle(.caption)
-                        .foregroundStyle(.studioSecondary)
+                LabeledContent {
+                    HStack(spacing: 6) {
+                        TextField("Width", value: Binding(
+                            get: { session.draft.outputProfile.canvasWidth },
+                            set: { setProfile(session.draft.outputProfile.with(canvasWidth: $0)) }
+                        ), format: .number)
+                        .labelsHidden()
+                        .frame(width: 72)
+                        .accessibilityLabel("Canvas width in pixels")
+                        Text("×")
+                            .foregroundStyle(.studioSecondary)
+                            .accessibilityHidden(true)
+                        TextField("Height", value: Binding(
+                            get: { session.draft.outputProfile.canvasHeight },
+                            set: { setProfile(session.draft.outputProfile.with(canvasHeight: $0)) }
+                        ), format: .number)
+                        .labelsHidden()
+                        .frame(width: 72)
+                        .accessibilityLabel("Canvas height in pixels")
+                    }
+                    .multilineTextAlignment(.trailing)
+                } label: {
+                    SettingsRowLabel(title: "Custom Size", subtitle: "In pixels. Use even numbers.")
                 }
             }
 
@@ -297,6 +293,17 @@ struct SettingsView: View {
                 }
             }
 
+            if let reason = capabilities.hardwareGateReason(for: session.draft.outputProfile) {
+                SettingsNotice("This is more than this Mac is expected to handle: \(reason). It will be reduced when the next session starts.")
+            }
+        }
+
+        SettingsSection("Encoding",
+                        footer: footer("The bitrate is a ceiling. Stream lowers it by itself when your connection is congested.",
+                                       session.draft.effectiveVideoCodec == .hevc
+                                           ? "HEVC needs about 40% less bitrate, but only SRT and enhanced RTMP ingests accept it. Restream requires H.264."
+                                           : "H.264 works with every service.",
+                                       effectNote(.nextSession))) {
             SettingsSliderRow(
                 title: "Maximum Bitrate",
                 value: Binding(get: { Double(session.draft.videoBitrate) },
@@ -313,22 +320,6 @@ struct SettingsView: View {
                     Text(codec.displayName).tag(codec)
                 }
             }
-        } footer: {
-            Group {
-                VStack(alignment: .leading, spacing: 6) {
-                    effectBadge(.immediateOrStaged)
-                    if let reason = capabilities.hardwareGateReason(for: session.draft.outputProfile) {
-                        Label("The program profile exceeds this Mac's estimated limit: \(reason). It will be reduced when the next session starts.",
-                              systemImage: "exclamationmark.triangle")
-                    }
-                    Text("The canvas is fixed by this profile — a camera or screen source changing size never resizes the program; sources are fit into the canvas. Bitrate is a maximum and drops automatically when the uplink is congested. H.264 is recommended for Restream — traditional RTMP ingests do not accept HEVC.")
-                    if session.draft.effectiveVideoCodec == .hevc {
-                        Label("HEVC saves roughly 40% bitrate, but needs a compatible ingest (SRT or enhanced-RTMP). Restream requires H.264.",
-                              systemImage: "info.circle")
-                    }
-                }
-            }
-            .settingsSectionFooter()
         }
     }
 
@@ -339,56 +330,45 @@ struct SettingsView: View {
     /// and add exclusions; it can never REMOVE a default exclusion.
     @ViewBuilder
     private var capturePrivacySection: some View {
-        Section {
-            Toggle("Show Cursor in Captures", isOn: $session.draft.captureShowsCursor)
-            Toggle("Include App Audio in Captures", isOn: $session.draft.captureIncludesAudio)
+        SettingsSection("New Screen Captures",
+                        footer: "The starting point for every screen source. A source can change these for itself in Sources › Screen Sharing.") {
+            Toggle("Show Cursor", isOn: $session.draft.captureShowsCursor)
+            Toggle("Include App Audio", isOn: $session.draft.captureIncludesAudio)
         }
-        Section {
+        SettingsSection("Always Hidden",
+                        footer: "These apps are left out of every display capture. Stream's own windows are always left out, so the studio never captures itself. A source chosen through the macOS content picker is managed by macOS and can't hide apps; pin it in Sources › Screen Sharing for full control.") {
+            if session.draft.captureExcludedBundleIDs.isEmpty {
+                SettingsEmptyRow("No apps are hidden.")
+            }
             ForEach(session.draft.captureExcludedBundleIDs, id: \.self) { bundleID in
-                HStack {
-                    Label {
-                        Text(RunningAppList.name(for: bundleID))
-                            .lineLimit(1)
-                    } icon: {
-                        Image(systemName: "eye.slash")
-                    }
-                    Spacer()
-                    Button {
+                LabeledContent {
+                    Button("Remove") {
                         session.draft.captureExcludedBundleIDs.removeAll { $0 == bundleID }
-                    } label: {
-                        Image(systemName: "minus.circle.fill")
                     }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.studioSecondary)
-                    .help("Stop excluding this app by default")
+                    .help("Stop hiding this app")
+                    .accessibilityLabel("Stop hiding \(RunningAppList.name(for: bundleID))")
+                } label: {
+                    SettingsRowLabel(title: RunningAppList.name(for: bundleID), systemImage: "eye.slash.fill",
+                                     tint: .indigo)
+                        .lineLimit(1)
                 }
             }
-            Menu("Always Exclude an App…") {
-                let candidates = RunningAppList.candidates(
-                    excluding: Set(session.draft.captureExcludedBundleIDs))
-                if candidates.isEmpty {
-                    Text("No other running apps")
-                } else {
-                    ForEach(candidates, id: \.bundleID) { candidate in
-                        Button(candidate.name) {
-                            session.draft.captureExcludedBundleIDs.append(candidate.bundleID)
+            LabeledContent("Hide Another App") {
+                Menu("Choose…") {
+                    let candidates = RunningAppList.candidates(
+                        excluding: Set(session.draft.captureExcludedBundleIDs))
+                    if candidates.isEmpty {
+                        Text("No other apps are running")
+                    } else {
+                        ForEach(candidates, id: \.bundleID) { candidate in
+                            Button(candidate.name) {
+                                session.draft.captureExcludedBundleIDs.append(candidate.bundleID)
+                            }
                         }
                     }
                 }
+                .fixedSize()
             }
-        } header: {
-            Group {
-                Text("Excluded Apps")
-            }
-            .settingsSectionHeader()
-        } footer: {
-            Group {
-                VStack(alignment: .leading, spacing: 4) {
-                    Label("Applies to captures started after Apply.", systemImage: "arrow.triangle.2.circlepath")
-                    Text("Defaults for every screen source; a source can override cursor/audio and add its own exclusions from the Sources tab. StreamMac's own windows are always excluded from pinned display captures, including sheets and windows opened later, so the studio never captures itself. Sources chosen through the system content picker are managed by macOS and can't carry app exclusions — pin the source from the Sources tab for full control.")
-                }
-            }
-            .settingsSectionFooter()
         }
     }
 
@@ -396,7 +376,12 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var audioSection: some View {
-        Section {
+        SettingsSection("Microphone",
+                        footer: footer("Volume and Voice Polish change as you move them, even while live.",
+                                       session.isOutputActive
+                                           ? "An output is running, so a different microphone starts with the next session."
+                                           : nil,
+                                       "Per-channel effects are in each mixer strip's FX button.")) {
             // "Device", not "Microphone": the section header already says it.
             Picker("Device", selection: Binding(
                 get: { session.draft.preferredAudioInputUID ?? "" },
@@ -407,6 +392,7 @@ struct SettingsView: View {
                     Text(device.localizedName).tag(device.uniqueID)
                 }
             }
+            .accessibilityLabel("Microphone device")
 
             if let uid = session.draft.preferredAudioInputUID ?? AVCaptureDevice.default(for: .audio)?.uniqueID,
                let count = controller.audio.deviceChannelCounts[uid], count > 1 {
@@ -420,36 +406,44 @@ struct SettingsView: View {
 
             let muted = session.draft.micVolume <= 0.0001
             SettingsSliderRow(
-                title: "Mic Volume", accessibilityLabel: "Microphone volume",
+                title: "Volume", accessibilityLabel: "Microphone volume",
                 value: $session.draft.micVolume, range: 0...2, step: 0.05,
                 valueText: muted ? "Muted" : "\(Int((session.draft.micVolume * 100).rounded()))%",
                 accessibilityValue: muted ? "Muted" : StudioGainAccessibility.value(session.draft.micVolume))
 
             Toggle(isOn: $session.draft.voicePolishEnabled) {
-                Text("Voice Polish")
-                Text("Broadcast-style EQ, compression and limiting on the mic.")
+                SettingsRowLabel(title: "Voice Polish",
+                                 subtitle: "Broadcast-style EQ, compression and limiting.")
             }
-        } header: {
-            Group {
-                Text("Microphone")
-            }
-            .settingsSectionHeader()
-        } footer: {
-            Group {
-                Text(session.isOutputActive
-                     ? "Mic volume and Voice Polish apply immediately, even while live. An output is active, so a new microphone choice applies on the next session. Edit per-channel effects from each mixer strip's FX button."
-                     : "Mic volume and Voice Polish apply immediately, even while live. A new microphone choice applies at the next Go Live or preview start. Edit per-channel effects from each mixer strip's FX button.")
-            }
-            .settingsSectionFooter()
         }
 
         additionalInputsBlock
 
         monitoringBlock
 
-        echoHandlingBlock
+        Section {
+            SettingsLink("Echo & Feedback", systemImage: "waveform.badge.exclamationmark", tint: .orange,
+                         detail: echoSummary, value: AudioPage.echo)
+            SettingsLink("A/V Sync", systemImage: "clock.arrow.2.circlepath", tint: .blue,
+                         detail: syncSummary, value: AudioPage.sync)
+            SettingsLink("Music Ducking", systemImage: "speaker.wave.1.fill", tint: .purple,
+                         detail: dispatcher.state.ducking.isEnabled ? "On" : "Off", value: AudioPage.ducking)
+        }
+    }
 
-        avSyncAndDuckingBlock
+    /// Echo & Feedback's row value: a count of routing problems when there
+    /// are any, else the handling mode.
+    private var echoSummary: String {
+        let issues = controller.feedbackDiagnostics.routeIssues.count
+        if issues > 0 { return issues == 1 ? "1 Issue" : "\(issues) Issues" }
+        return session.activeSettings.echoHandlingMode.displayName
+    }
+
+    /// A/V Sync's row value: whether any source is being delayed.
+    private var syncSummary: String {
+        let delayed = dispatcher.state.audioDelaysMs.values.contains { $0 > 0 }
+            || dispatcher.state.videoDelaysMs.values.contains { $0 > 0 }
+        return delayed ? "Adjusted" : "Off"
     }
 
     // MARK: - A07 headphone monitoring (issue #119)
@@ -463,49 +457,34 @@ struct SettingsView: View {
     /// device that is also an enabled input is flagged as a feedback risk.
     @ViewBuilder
     private var monitoringBlock: some View {
-        Section {
-        Toggle("Enable Monitoring", isOn: Binding(
-            get: { session.activeSettings.monitoringEnabled },
-            set: { dispatcher.execute(.setMonitoringEnabled($0)) }
-        ))
-        Picker("Monitor Output", selection: Binding(
-            get: { session.activeSettings.monitorOutputDeviceUID ?? "" },
-            set: { dispatcher.execute(.setMonitorOutputDevice(uid: $0.isEmpty ? nil : $0)) }
-        )) {
-            Text("System Default").tag("")
-            ForEach(controller.monitorOutput.devices) { device in
-                Text(device.name).tag(device.uid)
+        SettingsSection("Headphone Monitoring",
+                        footer: "You hear the monitor mix while the preview, a stream or a recording is running. Its level is the mixer's Monitor fader; soloing a channel plays it on this output only.") {
+            Toggle("Monitor in Headphones", isOn: Binding(
+                get: { session.activeSettings.monitoringEnabled },
+                set: { dispatcher.execute(.setMonitoringEnabled($0)) }
+            ))
+            Picker("Output", selection: Binding(
+                get: { session.activeSettings.monitorOutputDeviceUID ?? "" },
+                set: { dispatcher.execute(.setMonitorOutputDevice(uid: $0.isEmpty ? nil : $0)) }
+            )) {
+                Text("System Default").tag("")
+                ForEach(controller.monitorOutput.devices) { device in
+                    Text(device.name).tag(device.uid)
+                }
             }
-        }
-        .disabled(!session.activeSettings.monitoringEnabled)
-        if controller.monitorOutput.isFallbackActive {
-            Label("The selected output is disconnected — monitoring through the System Default until it returns.",
-                  systemImage: "cable.connector.slash")
-                .studioTextStyle(.caption)
-                .foregroundStyle(.orange)
-        }
-        if let error = controller.monitorOutput.errorMessage {
-            Label(error, systemImage: "exclamationmark.triangle.fill")
-                .studioTextStyle(.caption)
-                .foregroundStyle(.red)
-        }
-        if let riskUID = controller.monitorFeedbackRiskDeviceUID {
-            let name = controller.audio.deviceNamesByUID[riskUID] ?? riskUID
-            Label("Feedback risk: \"\(name)\" is both the monitor output and an enabled input — the monitor signal can loop into the program mix. Disable that input or pick another output.",
-                  systemImage: "exclamationmark.triangle.fill")
-                .studioTextStyle(.caption)
-                .foregroundStyle(.orange)
-        }
-        } header: {
-            Group {
-                Text("Headphone Monitoring")
+            .accessibilityLabel("Monitor output")
+            .disabled(!session.activeSettings.monitoringEnabled)
+            if controller.monitorOutput.isFallbackActive {
+                SettingsNotice("The chosen output is disconnected. Monitoring uses the System Default until it returns.",
+                               systemImage: "cable.connector.slash")
             }
-            .settingsSectionHeader()
-        } footer: {
-            Group {
-                Text("Heard while the studio pipeline is running (Preview, stream, or recording). The level is the mixer's Monitor fader; soloing a channel auditions it on the monitor output only.")
+            if let error = controller.monitorOutput.errorMessage {
+                SettingsNotice(error, kind: .error)
             }
-            .settingsSectionFooter()
+            if let riskUID = controller.monitorFeedbackRiskDeviceUID {
+                let name = controller.audio.deviceNamesByUID[riskUID] ?? riskUID
+                SettingsNotice("Feedback risk: “\(name)” is both the monitor output and an enabled input, so the monitor mix can loop into your program. Turn that input off or choose another output.")
+            }
         }
     }
 
@@ -520,61 +499,55 @@ struct SettingsView: View {
     /// live session state (like monitoring) through the W05 dispatcher.
     @ViewBuilder
     private var echoHandlingBlock: some View {
-        Section {
-        Picker("Echo Handling", selection: Binding(
-            get: { session.activeSettings.echoHandlingMode },
-            set: { dispatcher.execute(.setEchoHandlingMode($0)) }
-        )) {
-            ForEach(EchoHandlingMode.allCases, id: \.self) { mode in
-                Text(mode.displayName).tag(mode)
-            }
-        }
-        if session.activeSettings.echoHandlingMode == .voiceIsolation {
-            switch controller.voiceIsolationActive {
-            case .some(true):
-                Label("Voice Isolation is active on the microphone. Stream applies no additional echo suppression on top.",
-                      systemImage: "checkmark.shield.fill")
-                    .studioTextStyle(.caption)
-                    .foregroundStyle(.green)
-            case .some(false):
-                Label("Voice Isolation is not active — while the mic is in use, open Control Center → Mic Mode and choose Voice Isolation.",
-                      systemImage: "exclamationmark.triangle.fill")
-                    .studioTextStyle(.caption)
-                    .foregroundStyle(.orange)
-            case nil:
-                Label("The Voice Isolation state is read once the mic is running.",
-                      systemImage: "info.circle")
-                    .studioTextStyle(.caption)
-                    .foregroundStyle(.studioSecondary)
-            }
-        }
-        ForEach(controller.feedbackDiagnostics.routeIssues) { issue in
-            VStack(alignment: .leading, spacing: 4) {
-                Label(issue.title, systemImage: "exclamationmark.triangle.fill")
-                    .studioTextStyle(.caption, weight: .semibold)
-                    .foregroundStyle(.orange)
-                Text(issue.fix)
-                    .studioTextStyle(.caption)
-                    .foregroundStyle(.studioSecondary)
-                Button(repairTitle(for: issue.repair)) {
-                    repairFeedbackRoute(issue.repair)
+        // The channel/stereo limitations are displayed BEFORE the mode
+        // takes effect (issue #121), and Stream never stacks a second
+        // suppressor on top of the OS processing.
+        SettingsSection(footer: session.activeSettings.echoHandlingMode.limitationNote) {
+            Picker("Echo Handling", selection: Binding(
+                get: { session.activeSettings.echoHandlingMode },
+                set: { dispatcher.execute(.setEchoHandlingMode($0)) }
+            )) {
+                ForEach(EchoHandlingMode.allCases, id: \.self) { mode in
+                    Text(mode.displayName).tag(mode)
                 }
-                .controlSize(.small)
+            }
+            if session.activeSettings.echoHandlingMode == .voiceIsolation {
+                switch controller.voiceIsolationActive {
+                case .some(true):
+                    SettingsNotice("Voice Isolation is on for the microphone. Stream adds no echo suppression of its own on top.",
+                                   kind: .success)
+                case .some(false):
+                    SettingsNotice("Voice Isolation is off. While the microphone is in use, open Control Center, choose Mic Mode, then Voice Isolation.")
+                case nil:
+                    SettingsNotice("Stream reads the Voice Isolation state once the microphone is running.", kind: .info)
+                }
             }
         }
-        } header: {
-            Group {
-                Text("Echo & Feedback")
+        let issues = controller.feedbackDiagnostics.routeIssues
+        if !issues.isEmpty {
+            SettingsSection("Feedback Risks") {
+                ForEach(issues) { issue in
+                    LabeledContent {
+                        Button(repairTitle(for: issue.repair)) {
+                            repairFeedbackRoute(issue.repair)
+                        }
+                    } label: {
+                        Label {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(issue.title)
+                                Text(issue.fix)
+                                    .studioTextStyle(.callout)
+                                    .foregroundStyle(.studioSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        } icon: {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                }
             }
-            .settingsSectionHeader()
-        } footer: {
-            Group {
-                // The channel/stereo limitations are displayed BEFORE the mode
-                // takes effect (issue #121), and Stream never stacks a second
-                // suppressor on top of the OS processing.
-                Text(session.activeSettings.echoHandlingMode.limitationNote)
-            }
-            .settingsSectionFooter()
         }
     }
 
@@ -622,7 +595,8 @@ struct SettingsView: View {
                 && !connected.contains(where: { $0.uniqueID == selection.deviceUID })
         }
         if !listed.isEmpty || !missing.isEmpty {
-            Section {
+            SettingsSection("Additional Inputs",
+                            footer: "Each input you turn on gets its own mixer channel, right away.") {
                 ForEach(listed, id: \.uniqueID) { device in
                     additionalInputRow(
                         device: device,
@@ -631,16 +605,6 @@ struct SettingsView: View {
                 ForEach(missing, id: \.deviceUID) { selection in
                     missingInputRow(selection: selection)
                 }
-            } header: {
-                Group {
-                    Text("Additional Inputs")
-                }
-                .settingsSectionHeader()
-            } footer: {
-                Group {
-                    Text("Each enabled input is its own mixer channel. Turning an input on or off and its channel mapping apply immediately.")
-                }
-                .settingsSectionFooter()
             }
         }
     }
@@ -650,29 +614,32 @@ struct SettingsView: View {
                                     selection: AudioInputSelection?) -> some View {
         let uid = device.uniqueID
         let enabled = selection?.isEnabled ?? false
-        VStack(alignment: .leading, spacing: 4) {
-            Toggle(device.localizedName, isOn: Binding(
-                get: { enabled },
-                set: { dispatcher.execute(.setAudioInputEnabled(uid, $0)) }
-            ))
-            if enabled {
-                SettingsMicrophoneMeter(controller: controller, deviceUID: uid, auditionWhenIdle: false)
-                let channelCount = controller.audio.deviceChannelCounts[uid] ?? 1
-                if channelCount > 1 {
-                    // Audio-interface channel mapping: which hardware inputs
-                    // feed this device's mix channel.
-                    audioChannelPicker(uid: uid, channelCount: channelCount, selection: selection)
-                }
-                if let error = controller.audio.additionalInputErrors[uid] {
-                    Label(error, systemImage: "exclamationmark.triangle.fill")
-                        .studioTextStyle(.caption)
-                        .foregroundStyle(.red)
-                }
+        // The switch, then (while on) the input's own rows directly under it.
+        Toggle(device.localizedName, isOn: Binding(
+            get: { enabled },
+            set: { dispatcher.execute(.setAudioInputEnabled(uid, $0)) }
+        ))
+        if enabled {
+            SettingsMicrophoneMeter(controller: controller, deviceUID: uid, auditionWhenIdle: false,
+                                    spokenName: device.localizedName)
+                .padding(.leading, 16)
+            let channelCount = controller.audio.deviceChannelCounts[uid] ?? 1
+            if channelCount > 1 {
+                // Audio-interface channel mapping: which hardware inputs
+                // feed this device's mix channel.
+                audioChannelPicker(uid: uid, channelCount: channelCount, selection: selection)
+                    .accessibilityLabel("\(device.localizedName) channels")
+                    .padding(.leading, 16)
+            }
+            if let error = controller.audio.additionalInputErrors[uid] {
+                SettingsNotice(error, kind: .error)
+                    .padding(.leading, 16)
             }
         }
     }
 
-    private func audioChannelPicker(uid: String, channelCount: Int, selection: AudioInputSelection?, primary: Bool = false) -> some View {
+    private func audioChannelPicker(uid: String, channelCount: Int, selection: AudioInputSelection?,
+                                    primary: Bool = false) -> some View {
         Picker("Channels", selection: Binding(
             get: { selection?.mapping ?? .all },
             set: { dispatcher.execute(.setAudioInputMapping(uid, $0)) }
@@ -692,16 +659,16 @@ struct SettingsView: View {
     @ViewBuilder
     private func missingInputRow(selection: AudioInputSelection) -> some View {
         let uid = selection.deviceUID
-        VStack(alignment: .leading, spacing: 4) {
-            Toggle(controller.audio.deviceNamesByUID[uid] ?? "Missing input", isOn: Binding(
-                get: { true },
-                set: { dispatcher.execute(.setAudioInputEnabled(uid, $0)) }
-            ))
-            Label("Disconnected — reconnect it, or relink to another input.",
-                  systemImage: "cable.connector.slash")
-                .studioTextStyle(.caption)
-                .foregroundStyle(.orange)
+        let name = controller.audio.deviceNamesByUID[uid] ?? "Missing Input"
+        Toggle(name, isOn: Binding(
+            get: { true },
+            set: { dispatcher.execute(.setAudioInputEnabled(uid, $0)) }
+        ))
+        LabeledContent {
             inputRelinkMenu(for: uid)
+        } label: {
+            SettingsNotice("\(name) is disconnected. Reconnect it, or use another input in its place.",
+                           systemImage: "cable.connector.slash")
         }
     }
 
@@ -715,9 +682,9 @@ struct SettingsView: View {
                 $0.deviceUID == device.uniqueID && $0.isEnabled
             }
         }
-        Menu("Relink…") {
+        Menu("Replace With…") {
             if candidates.isEmpty {
-                Text("No other inputs connected")
+                Text("No other inputs are connected")
             } else {
                 ForEach(candidates, id: \.uniqueID) { device in
                     Button(device.localizedName) {
@@ -726,41 +693,42 @@ struct SettingsView: View {
                 }
             }
         }
+        .fixedSize()
     }
 
     // MARK: - Restream chat
 
+    /// Comments, first page: the accounts chat is read from, then how a
+    /// pinned comment looks.
     @ViewBuilder
-    private var chatSection: some View {
-        Section("Restream") {
-            switch chat.status {
-            case .connected:
-                LabeledContent {
-                    Button("Disconnect") { chat.signOut() }
-                } label: {
-                    Label("Comments connected", systemImage: "checkmark.circle.fill")
-                }
-            case .connecting:
-                HStack {
-                    ProgressView().controlSize(.small)
-                    Text("Connecting to Restream…")
-                    Spacer()
-                    Button("Cancel") { chat.cancelConnection() }
-                }
-            case .needsCredentials, .signedOut, .failed:
-                if chat.usesAuthorizationService {
-                    Button(chat.hasProviderAuthorization ? "Connect Restream Chat" : "Sign in with Restream…") {
-                        chat.connect()
-                    }
-                } else {
-                    RestreamPersonalSignIn(chat: chat)
-                }
-                if case .failed(let message) = chat.status {
-                    Text(message).foregroundStyle(.orange)
-                    Button("Forget Stored Authorization", role: .destructive) { chat.signOut() }
-                }
+    private var commentsSection: some View {
+        SettingsSection("Accounts",
+                        footer: "Connect the accounts whose chat you want in the studio. Restream brings in every channel it relays.") {
+            if let reader = workspace.runtime.chat.directChat {
+                CommentAccountConnections(manager: reader)
+            }
+            SettingsLink("Restream", detail: chat.status == .connected ? "Connected" : "Not Connected",
+                         value: CommentPage.restream) {
+                SettingsBrandIcon(service: "Restream")
             }
         }
+        SettingsSection("On Program") {
+            SettingsLink("Pinned Comment", subtitle: "The look of a comment pinned over Program.",
+                         systemImage: "pin.fill", tint: .red, value: CommentPage.presentation)
+        }
+        if workspace.runtime.chat.directChat != nil {
+            Section {
+                SettingsLink("Chat Tools", subtitle: "Post a comment, see viewers and review what was sent.",
+                             systemImage: "wrench.and.screwdriver.fill", tint: .gray, value: CommentPage.tools)
+            }
+        }
+    }
+
+    /// Comments › Restream: the app credentials Restream asks for, then the
+    /// account's state and its Sign In or Sign Out.
+    @ViewBuilder
+    private var chatSection: some View {
+        CommentRestreamAccount(chat: chat)
     }
 
     // MARK: - Application
@@ -768,83 +736,76 @@ struct SettingsView: View {
     @ViewBuilder
     private func permissionRow(_ kind: PermissionsManager.Kind) -> some View {
         let status = permissions.status(for: kind)
-        HStack {
-            Label(kind.title,
-                  systemImage: status == .granted ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
-                .foregroundStyle(status == .granted ? .green : .orange)
-            if status == .denied {
-                Text("Denied")
-                    .studioTextStyle(.caption, weight: .semibold)
-                    .foregroundStyle(.orange)
-            }
-            if status == .unavailable {
-                Text("Unavailable").studioTextStyle(.caption, weight: .semibold).foregroundStyle(.orange)
-                Button("Check Again") { Task { await permissions.probeScreenAccess() } }
-            }
-            Spacer()
-            if status == .needsRequest {
-                Button("Request…") {
-                    Task { await permissions.request(kind) }
+        LabeledContent {
+            HStack(spacing: 10) {
+                switch status {
+                case .granted:
+                    Label {
+                        Text("Allowed").foregroundStyle(.studioSecondary)
+                    } icon: {
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                    }
+                case .needsRequest:
+                    Button("Allow…") { Task { await permissions.request(kind) } }
+                case .denied:
+                    Text("Not Allowed").foregroundStyle(.studioSecondary)
+                    Button("Open System Settings…") { permissions.openSystemSettings(for: kind) }
+                case .unavailable:
+                    Text("Unavailable").foregroundStyle(.studioSecondary)
+                    Button("Check Again") { Task { await permissions.probeScreenAccess() } }
                 }
             }
-            Button("System Settings…") {
-                permissions.openSystemSettings(for: kind)
-            }
+        } label: {
+            SettingsRowLabel(title: kind.title, systemImage: kind.symbolName, tint: permissionTint(kind))
         }
-        .studioTextStyle(.callout)
         .help(permissions.repairAction(for: kind)?.message ?? kind.purpose)
+        .accessibilityElement(children: .contain)
+    }
+
+    private func permissionTint(_ kind: PermissionsManager.Kind) -> Color {
+        switch kind {
+        case .camera: .blue
+        case .microphone: .orange
+        case .screenCapture: .indigo
+        }
     }
 
     @ViewBuilder
     private var applicationSection: some View {
-        Section {
+        SettingsSection("Permissions",
+                        footer: "macOS asks before Stream can use your camera, microphone or screen. Change your answers in System Settings › Privacy & Security.") {
             permissionRow(.camera)
             permissionRow(.microphone)
             permissionRow(.screenCapture)
-        } header: {
-            Group {
-                Text("Permissions")
-            }
-            .settingsSectionHeader()
-        } footer: {
-            Group {
-                Text("Capture permissions are macOS-level; the app re-reads them when it becomes active. A denied source shows its repair action here and when the source is next used.")
-            }
-            .settingsSectionFooter()
         }
-        Section {
+        SettingsSection("Appearance",
+                        footer: "Stream also follows Increase Contrast and Reduce Motion in System Settings › Accessibility.") {
             StudioInterfacePreferences()
-            Button("Restore Default Panel Layout", action: onResetLayout)
-        } header: {
-            Group {
-                Text("Interface")
+        }
+        SettingsSection("Studio Window") {
+            LabeledContent {
+                Button("Restore Defaults", action: onResetLayout)
+            } label: {
+                SettingsRowLabel(title: "Panel Layout",
+                                 subtitle: "Show the scenes, chat and stream stats again.")
             }
-            .settingsSectionHeader()
-        } footer: {
-            Group {
-                effectBadge(.immediate)
-            }
-            .settingsSectionFooter()
         }
     }
 
     // MARK: - Controllers
 
     /// Hardware controllers, the authenticated local control interface, and
-    /// optional adapters.
+    /// optional adapters: the switches that matter most, then a page each.
     @ViewBuilder
     private var controllersSection: some View {
-        Section {
-            if let controllers { StudioControllerPanel(manager: controllers) }
-            if let localControl {
-                StudioLocalControlSettings(server: localControl)
-                if let adapters { StudioAdapterPanel(manager: adapters, server: localControl) }
-            }
-        } footer: {
-            Group {
-                effectBadge(.immediate)
-            }
-            .settingsSectionFooter()
+        if let localControl {
+            StudioLocalControlSettings(server: localControl)
+        }
+        if let controllers {
+            StudioControllerLinks(manager: controllers)
+        }
+        if let adapters, localControl != nil {
+            StudioAdapterLink(manager: adapters)
         }
     }
 
@@ -861,34 +822,27 @@ struct SettingsView: View {
     /// dispatcher — engine read-window shifts, frame-hold re-targeting, and
     /// ramped duck automation, never a capture restart or clock re-anchor.
     @ViewBuilder
-    private var avSyncAndDuckingBlock: some View {
-        Section {
-        audioDelayRow(title: "Microphone Delay",
-                      channel: .microphone(deviceUID: nil))
-        ForEach(session.activeSettings.audioInputs.filter(\.isEnabled), id: \.deviceUID) { selection in
-            audioDelayRow(title: "\(controller.audio.deviceNamesByUID[selection.deviceUID] ?? "Input") Delay",
-                          channel: .microphone(deviceUID: selection.deviceUID))
+    private var avSyncBlock: some View {
+        SettingsSection("Audio",
+                        footer: "Delay a source that arrives early so it lines up with the rest. A camera's picture usually arrives after its sound, so delaying the microphone is the common fix. Up to \(Int(AVSyncDelay.maxAudioDelayMs)) ms, applied as you move the slider.") {
+            audioDelayRow(title: "Microphone", channel: .microphone(deviceUID: nil))
+            ForEach(session.activeSettings.audioInputs.filter(\.isEnabled), id: \.deviceUID) { selection in
+                audioDelayRow(title: controller.audio.deviceNamesByUID[selection.deviceUID] ?? "Input",
+                              channel: .microphone(deviceUID: selection.deviceUID))
+            }
         }
-        ForEach(controller.sceneStore.sources.filter {
+        let videoSources = controller.sceneStore.sources.filter {
             if case .camera = $0.payload { return true }
             if case .screen = $0.payload { return true }
             return false
-        }, id: \.id) { source in
-            videoDelayRow(source: source)
         }
-        } header: {
-            Group {
-                Text("A/V Sync")
+        if !videoSources.isEmpty {
+            SettingsSection("Video") {
+                ForEach(videoSources, id: \.id) { source in
+                    videoDelayRow(source: source)
+                }
             }
-            .settingsSectionHeader()
-        } footer: {
-            Group {
-                Text("Delay compensates per-source hardware latency: a source that arrives EARLY gets delayed to match the others (a camera's video is usually the late one — delay its audio path's counterparts instead). Changes apply immediately; delays are bounded at \(Int(AVSyncDelay.maxAudioDelayMs)) ms.")
-            }
-            .settingsSectionFooter()
         }
-
-        duckingBlock
     }
 
     private func audioDelayRow(title: String, channel: AudioChannelID) -> some View {
@@ -902,7 +856,7 @@ struct SettingsView: View {
     private func videoDelayRow(source: SourceDefinition) -> some View {
         let key = StreamController.videoDelaySettingsKey(for: source.id)
         let ms = dispatcher.state.videoDelaysMs[key] ?? 0
-        return delaySlider(title: "\(source.name) Video Delay", value: ms,
+        return delaySlider(title: source.name, value: ms,
                            range: 0...AVSyncDelay.maxVideoDelayMs, step: 5, unit: "ms") {
             dispatcher.execute(.setSourceVideoDelay(source.id, ms: $0))
         }
@@ -912,7 +866,7 @@ struct SettingsView: View {
                              step: Double, unit: String,
                              onEdit: @escaping (Double) -> Void) -> some View {
         SettingsSliderRow(
-            title: title, value: Binding(get: { value }, set: onEdit),
+            title: title, accessibilityLabel: "\(title) delay", value: Binding(get: { value }, set: onEdit),
             range: range, step: step,
             valueText: value <= 0 ? "Off" : "\(Int(value.rounded())) \(unit)",
             accessibilityValue: !value.isFinite ? "Delay unavailable"
@@ -924,11 +878,13 @@ struct SettingsView: View {
     @ViewBuilder
     private var duckingBlock: some View {
         let ducking = dispatcher.state.ducking
-        Section {
+        SettingsSection(footer: "Lowers your music while someone is speaking, then brings it back. Your fader positions aren't changed, and ducking carries on across scene changes.") {
             Toggle("Duck Music While Speaking", isOn: duckingBinding(\.isEnabled))
-                // Polls only while the Audio group is on screen.
+                // Polls only while this page is on screen.
                 .task { await pollDuckState() }
-            if ducking.isEnabled {
+        }
+        if ducking.isEnabled {
+            SettingsSection("Response") {
                 duckingSlider(title: "Threshold", keyPath: \.thresholdDb,
                               range: DuckingSettings.thresholdDbRange, step: 1,
                               format: { "\(Int($0.rounded())) dB" })
@@ -945,54 +901,32 @@ struct SettingsView: View {
                               range: 10...3_000, step: 50,
                               format: { "\(Int($0.rounded())) ms" })
             }
-        } header: {
-            Group {
-                Text("Music Ducking")
-            }
-            .settingsSectionHeader()
-        } footer: {
-            Group {
-                if ducking.isEnabled {
-                    Text("While any speech channel is above the threshold, the selected channels are attenuated by the reduction (engine-side gain automation on top of the faders — base gain × duck gain — so bypass restores your exact mix). Duck state survives scene changes.")
-                }
-            }
-            .settingsSectionFooter()
-        }
-        if ducking.isEnabled {
-            Section {
+            SettingsSection("Listen For Speech On",
+                            footer: "Music lowers while any of these is louder than the threshold.") {
                 sidechainToggle(title: "Microphone", channel: .microphone(deviceUID: nil))
                 ForEach(session.activeSettings.audioInputs.filter(\.isEnabled), id: \.deviceUID) { selection in
                     sidechainToggle(title: controller.audio.deviceNamesByUID[selection.deviceUID] ?? "Input",
                                     channel: .microphone(deviceUID: selection.deviceUID))
                 }
-            } header: {
-                Group {
-                    Text("Speech Channels")
-                }
-                .settingsSectionHeader()
             }
-            Section {
+            SettingsSection("Lower the Volume Of") {
                 let targets = duckTargetCandidates
                 if targets.isEmpty {
-                    Text("No music, media, or app-audio sources yet — add a playlist or source to duck it.")
-                        .foregroundStyle(.studioSecondary)
+                    SettingsEmptyRow("Add a music playlist, a media source or an app's audio to lower it here.")
                 } else {
                     ForEach(targets, id: \.channel) { target in
-                        HStack {
-                            Toggle(target.name, isOn: duckTargetBinding(target.channel))
-                            if duckedChannelLabels.contains(target.channel.label) {
-                                Text("ducking")
-                                    .studioTextStyle(.caption2, weight: .semibold)
-                                    .foregroundStyle(.orange)
+                        Toggle(isOn: duckTargetBinding(target.channel)) {
+                            HStack(spacing: 8) {
+                                Text(target.name)
+                                if duckedChannelLabels.contains(target.channel.label) {
+                                    Text("Lowered Now")
+                                        .studioTextStyle(.caption, weight: .semibold)
+                                        .foregroundStyle(.orange)
+                                }
                             }
                         }
                     }
                 }
-            } header: {
-                Group {
-                    Text("Duck Targets")
-                }
-                .settingsSectionHeader()
             }
         }
     }
@@ -1083,6 +1017,8 @@ private struct SettingsMicrophoneMeter: View {
     let controller: StreamController
     let deviceUID: String?
     let auditionWhenIdle: Bool
+    /// The input's name for VoiceOver, when the row isn't the microphone's.
+    var spokenName: String?
     @State private var inputMeter: MicLevelMeter?
     @State private var status = "Waiting for input"
 
@@ -1098,9 +1034,9 @@ private struct SettingsMicrophoneMeter: View {
     private func levelBar(fraction: Double, label: String) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("Input level")
+                Text("Input Level")
                 Spacer()
-                Text(label).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                Text(label).monospacedDigit().foregroundStyle(.studioSecondary)
             }
             GeometryReader { geometry in
                 Capsule().fill(.quaternary)
@@ -1115,7 +1051,7 @@ private struct SettingsMicrophoneMeter: View {
             }.frame(height: 7)
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Microphone input level")
+        .accessibilityLabel("\(spokenName ?? "Microphone") input level")
         .accessibilityValue(label)
     }
 
@@ -1156,53 +1092,5 @@ private struct SettingsMicrophoneMeter: View {
             if status != unavailable { status = unavailable }
             do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
         }
-    }
-}
-
-/// A settings form row: the label on the leading edge, the slider and its
-/// value on the trailing edge, like every other control in a grouped form.
-/// The value snaps to `step` in the binding rather than through `Slider`'s
-/// `step:`, which on macOS draws a tick mark for every step (forty for the
-/// mic volume); VoiceOver increments still move exactly one step.
-private struct SettingsSliderRow: View {
-    let title: String
-    var accessibilityLabel: String?
-    @Binding var value: Double
-    let range: ClosedRange<Double>
-    let step: Double
-    let valueText: String
-    let accessibilityValue: String
-
-    var body: some View {
-        LabeledContent {
-            HStack(spacing: 10) {
-                Slider(value: Binding(get: { value }, set: { value = snapped($0) }), in: range) {
-                    Text(accessibilityLabel ?? title)
-                }
-                .labelsHidden()
-                .frame(minWidth: 140, maxWidth: 240)
-                .accessibilityValue(Text(accessibilityValue))
-                .accessibilityAdjustableAction { direction in
-                    switch direction {
-                    case .increment: value = snapped(value + step)
-                    case .decrement: value = snapped(value - step)
-                    @unknown default: break
-                    }
-                }
-                Text(valueText)
-                    .monospacedDigit()
-                    .foregroundStyle(.studioSecondary)
-                    .frame(minWidth: 64, alignment: .trailing)
-                    .accessibilityHidden(true)
-            }
-        } label: {
-            Text(title)
-        }
-    }
-
-    private func snapped(_ raw: Double) -> Double {
-        guard raw.isFinite, step > 0 else { return value }
-        let steps = ((raw - range.lowerBound) / step).rounded()
-        return min(range.upperBound, max(range.lowerBound, range.lowerBound + steps * step))
     }
 }

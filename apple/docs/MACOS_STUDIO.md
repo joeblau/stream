@@ -241,7 +241,7 @@ The track endpoint difference is not a clock drift or perceptual A/V sync test.
 Live clocks persist across reconnect and hidden panels. Recording clocks use
 writer progress, including pause/rotation semantics.
 
-Export Diagnostics writes a bounded JSON snapshot with hardware policy,
+Settings > Diagnostics > Diagnostics File > Export… writes a bounded JSON snapshot with hardware policy,
 configuration dimensions, stable resource IDs, aggregate counters, and the last
 256 lifecycle events. It omits names, endpoints, secrets, error descriptions,
 file paths, and captured media; audio channel labels are pseudonymized. Use the
@@ -294,7 +294,7 @@ helper, hardware models and Marketplace release need their documented checks.
 
 ## Public chat and comment preparation
 
-The sidebar and Settings share one runtime-owned Restream session. Configure the Restream app in Settings, then connect the sidebar. Destinations → Provider Accounts and Events also offers explicit **Read Public Chat** for authorized YouTube/Twitch accounts. Account authorization and ingest do not start a reader. Only documented public events enter the common feed; private whispers and unknown kinds are excluded. Canonical provider/message IDs deduplicate relay and direct delivery. Reconnect preserves the curated queue and favorites. See [direct reader scopes and acceptance limits](DIRECT_CHAT.md).
+The sidebar and Settings share one runtime-owned Restream session. Configure the Restream app in Settings, then connect the sidebar. Settings › Destinations › Destination Options › Accounts and Events also offers explicit **Read Public Chat** for authorized YouTube/Twitch accounts. Account authorization and ingest do not start a reader. Only documented public events enter the common feed; private whispers and unknown kinds are excluded. Canonical provider/message IDs deduplicate relay and direct delivery. Reconnect preserves the curated queue and favorites. See [direct reader scopes and acceptance limits](DIRECT_CHAT.md).
 
 Filter by platform, destination, author or event type; search author/message text and favorite messages. Queue a message and use Previous/Next to select it. Selection remains independent of the displayed comment. Disable Follow to retain a reading anchor while messages arrive; the feed is bounded to 1,000 messages, 200 favorites and 100 queued items.
 
@@ -314,7 +314,7 @@ The secondary output is an independent composition. A missing layout produces bl
 
 ## Deliberate ending
 
-Destinations → Provider Accounts and Events → **Schedule Show** collects event details and destination selections, then reports independent acknowledged, existing-event, manual-action, blocked or unconfirmed results. One owned YouTube channel receives at most one creation per plan; conflicting existing event IDs block creation. Other providers require external scheduling. Scheduling does not change destination bindings or start outputs. Review uncertain requests at the provider before creating a new plan. See [provider capabilities and show scheduling](PROVIDER_ACCOUNTS.md).
+Settings › Destinations › Destination Options › Accounts and Events → **Schedule Show** collects event details and destination selections, then reports independent acknowledged, existing-event, manual-action, blocked or unconfirmed results. One owned YouTube channel receives at most one creation per plan; conflicting existing event IDs block creation. Other providers require external scheduling. Scheduling does not change destination bindings or start outputs. Review uncertain requests at the provider before creating a new plan. See [provider capabilities and show scheduling](PROVIDER_ACCOUNTS.md).
 
 Destinations exposes **Stop Local / End Remote / End All**. Stop Local detaches captured publisher sessions and sends no provider completion request; the provider may still apply its own disconnect/auto-stop policy. End Remote freshly verifies and completes a supported permitted YouTube event while local publishing continues. End Both/All reports each remote/local result independently; unsupported connectors require their manual provider controls. Recording continues.
 

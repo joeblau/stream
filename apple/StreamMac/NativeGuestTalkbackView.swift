@@ -9,8 +9,11 @@ struct NativeGuestTalkbackView: View {
     let context: NativeInterviewPeerLease
     @State private var press: UUID?
     private let source = AudioChannelID.microphone(deviceUID: nil)
+    /// A section of the guest's page: the hold button on a row of its own,
+    /// which also carries the press's cleanup.
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        SettingsSection("Private Talkback",
+                        footer: "Hold the button to speak to this guest only, through your main microphone, which must already be running. While you hold, that microphone is silent in Program, Monitor, Aux and isolated tracks and skips its effects; other sources keep their routes. Releasing, or a safety cancellation, returns the microphone to its usual routes, so anything you go on saying may be public. Talkback ends after ten seconds, when Stream loses focus or when the guest reconnects. With assistive technology, activate the button to start a private interval of up to ten seconds, and activate it again to stop early.") {
             NativeTalkbackHoldButton(active: manager.talkback?.context == context,
                 enabled: manager.talkback?.context == context || dispatcher.canExecute(.interview(.beginTalkback(context, source, UUID()))),
                 change: { held in
@@ -26,16 +29,16 @@ struct NativeGuestTalkbackView: View {
                         _ = dispatcher.execute(.interview(.endTalkback(context, token))); press = nil
                     }
                     return true
-                }).frame(height: 28)
-            Text("Hold to send the already running primary microphone privately to this guest. Its Program, Monitor, Aux and isolated tracks are silent; other sources keep their routes. Private speech bypasses microphone effects. Release or safety cancellation restores its prior routes, so continuing speech may be public. Ends after ten seconds, focus loss or reconnect.")
-                .font(.caption).foregroundStyle(.secondary)
-            Text("With assistive technology, activate to start a private interval of up to ten seconds; activate again to stop early.")
-                .font(.caption).foregroundStyle(.secondary)
-        }.onChange(of: manager.talkback?.press) { _, current in
-            if let press, current != press { self.press = nil }
-        }.onDisappear {
-            if let press { _ = dispatcher.execute(.interview(.endTalkback(context, press))) }
-            press = nil
+                })
+                .frame(height: 28)
+                .frame(maxWidth: .infinity)
+                .onChange(of: manager.talkback?.press) { _, current in
+                    if let press, current != press { self.press = nil }
+                }
+                .onDisappear {
+                    if let press { _ = dispatcher.execute(.interview(.endTalkback(context, press))) }
+                    press = nil
+                }
         }
     }
 }
@@ -110,6 +113,7 @@ private struct NativeTalkbackHoldButton: NSViewRepresentable {
     func makeNSView(context: Context) -> HoldButton {
         let button = HoldButton(title: "Hold to Talk Privately", target: nil, action: nil)
         button.bezelStyle = .rounded; button.setAccessibilityIdentifier("interview.privateTalkback")
+        button.focusRingType = .none
         button.change = change; button.reconcile(active: active); return button
     }
     func updateNSView(_ button: HoldButton, context: Context) {

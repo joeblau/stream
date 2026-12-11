@@ -1,9 +1,27 @@
 import SwiftUI
 import StreamCore
 
-/// A04 (issue #83): the embedded mixer — the inspector's Mixer tab, one
-/// channel strip per active audio source plus the program/monitor masters,
-/// with no floating window.
+/// A04 (issue #83): the Mixer settings group — the group header, then one
+/// section holding the board: a channel strip per active audio source on the
+/// leading side (scrolling sideways when they overflow) and the program and
+/// monitor masters pinned on the trailing side.
+///
+/// The page itself is static; `MixerBoard` owns the metering and every strip,
+/// so the 20 Hz level polling redraws the board's row and nothing around it.
+struct MixerPanelView: View {
+    var body: some View {
+        SettingsForm {
+            SettingsPaneHeader(.mixer)
+            SettingsSection("Channels",
+                            footer: "M mutes a channel, and S solos it in the monitor mix only, so Program is unaffected. AUX sends a channel to the aux mix that guests hear, and FX opens a microphone's effects. Program is what your stream and recordings carry; Monitor is what you hear in your headphones. A channel marked Inactive has no audio right now and resumes when its source returns.") {
+                MixerBoard()
+            }
+        }
+    }
+}
+
+/// A04 (issue #83): the embedded mixer board — one channel strip per active
+/// audio source plus the program/monitor masters, with no floating window.
 ///
 /// **Where strip state lives.** Every control routes through the W05
 /// dispatcher; the strips read `dispatcher.state.mixer` (the persisted A04
@@ -37,7 +55,7 @@ import StreamCore
 /// actual page demand; saved mixer values never advertise that capability. A channel the engine
 /// stops reporting (its capture left demand) stays in the strip order,
 /// dimmed and marked inactive, and resumes when the source returns.
-struct MixerPanelView: View {
+private struct MixerBoard: View {
     @EnvironmentObject private var dispatcher: StudioCommandDispatcher
     @EnvironmentObject private var controller: StreamController
     @EnvironmentObject private var sceneStore: SceneStore
@@ -57,21 +75,42 @@ struct MixerPanelView: View {
     private static let browserID = AudioChannelID.application(bundleID: BrowserWidgetAudioIdentity.helperBundleID)
     /// Vertical fader travel in points.
     private static let faderTravel: CGFloat = 120
+    /// A strip's width at the standard text size: room for two buttons side
+    /// by side at the regular control size.
+    private static let stripWidth: CGFloat = 96
 
+    private var visibleChannels: [AudioChannelID] {
+        channelOrder.filter { $0 != Self.browserID || controller.browserAudioChannels.contains($0) }
+    }
+
+    /// One form row: the channel strips scroll sideways on the leading side
+    /// and the masters stay put on the trailing side, so Program and Monitor
+    /// are in reach however many channels there are. Every strip has the same
+    /// rows, so faders, meters and buttons line up across the board.
     var body: some View {
-        ScrollView(.horizontal) {
-            HStack(alignment: .top, spacing: 8) {
-                ForEach(channelOrder.filter { $0 != Self.browserID || controller.browserAudioChannels.contains($0) }, id: \.self) { id in
-                    channelStrip(for: id)
+        HStack(alignment: .top, spacing: 12) {
+            ScrollView(.horizontal) {
+                HStack(alignment: .top, spacing: 8) {
+                    ForEach(visibleChannels, id: \.self) { id in
+                        channelStrip(for: id)
+                    }
                 }
-                Divider()
-                    .frame(height: Self.faderTravel + 44)
+                // Room for the scroller, so it never covers a strip's status.
+                .padding(.bottom, 12)
+            }
+            HStack(alignment: .top, spacing: 8) {
                 busStrip(title: "Program", bus: .program)
                 busStrip(title: "Monitor", bus: .monitor)
             }
-            .padding(10)
+            .padding(.leading, 12)
+            .overlay(alignment: .leading) {
+                Rectangle()
+                    .fill(Color(nsColor: .separatorColor))
+                    .frame(width: 1)
+                    .accessibilityHidden(true)
+            }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .padding(.vertical, 4)
         .task { await pollLevels() }
         .studioSheet(item: $fxRack) { target in
             ChannelFXRackView(channel: target.channel, title: name(for: target.channel))
@@ -142,33 +181,31 @@ struct MixerPanelView: View {
                 // strip shows honestly inactive with a relink control (C10:
                 // never silently substitute another input).
                 let missing = controller.audio.missingAdditionalDeviceUIDs.contains(uid)
-                VStack(spacing: 2) {
+                VStack(spacing: 4) {
                     strip(title: controller.audio.deviceNamesByUID[uid] ?? "Input",
                           meterLevels: missing ? nil : meterLevels,
                           volume: mixer.channelVolumes[id.label] ?? 1, range: 0...2,
                           isMuted: mixer.channelMutes[id.label] ?? false,
                           isSoloed: isSoloed, auxOn: auxOn,
                           controlsEnabled: !missing,
+                          effects: id,
                           onVolume: { dispatcher.execute(.setChannelVolume(id, $0)) },
                           onMute: { dispatcher.execute(.setChannelMuted(id, $0)) },
                           onSolo: { dispatcher.execute(.setChannelSolo(id, $0)) },
                           onAux: { dispatcher.execute(.setChannelAuxSend(id, $0 ? 1 : 0)) })
-                    fxButton(for: id)
                     if missing { relinkMenu(for: uid) }
                 }
             } else {
-                VStack(spacing: 2) {
-                    strip(title: "Microphone",
-                          meterLevels: meterLevels,
-                          volume: dispatcher.state.micVolume, range: 0...2,
-                          isMuted: mixer.channelMutes[id.label] ?? false,
-                          isSoloed: isSoloed, auxOn: auxOn, controlsEnabled: true,
-                          onVolume: { dispatcher.execute(.setChannelVolume(id, $0)) },
-                          onMute: { dispatcher.execute(.setChannelMuted(id, $0)) },
-                          onSolo: { dispatcher.execute(.setChannelSolo(id, $0)) },
-                          onAux: { dispatcher.execute(.setChannelAuxSend(id, $0 ? 1 : 0)) })
-                    fxButton(for: id)
-                }
+                strip(title: "Microphone",
+                      meterLevels: meterLevels,
+                      volume: dispatcher.state.micVolume, range: 0...2,
+                      isMuted: mixer.channelMutes[id.label] ?? false,
+                      isSoloed: isSoloed, auxOn: auxOn, controlsEnabled: true,
+                      effects: id,
+                      onVolume: { dispatcher.execute(.setChannelVolume(id, $0)) },
+                      onMute: { dispatcher.execute(.setChannelMuted(id, $0)) },
+                      onSolo: { dispatcher.execute(.setChannelSolo(id, $0)) },
+                      onAux: { dispatcher.execute(.setChannelAuxSend(id, $0 ? 1 : 0)) })
             }
         case .capture(let key):
             let binding = captureBinding(for: key)
@@ -232,12 +269,10 @@ struct MixerPanelView: View {
     /// no insert chain yet.
     private func fxButton(for id: AudioChannelID) -> some View {
         let active = dispatcher.state.fxChain(forLabel: id.label).isActive
-        return Button("FX") { fxRack = FXRackTarget(channel: id) }
-            .modifier(StudioGlassButtonStyle(prominent: false))
-            .controlSize(.mini)
-            .tint(active ? .purple : nil)
+        return stripButton("FX", active: active, tint: .purple) { fxRack = FXRackTarget(channel: id) }
             .accessibilityLabel("Audio effects for \(name(for: id))")
-            .help("Per-channel effects: high-pass, noise gate, EQ, compressor, Audio Units, limiter — applied live")
+            .accessibilityValue(active ? "On" : "Off")
+            .help("This channel's effects: high-pass, noise gate, EQ, compressor, Audio Units and limiter. Changes apply live.")
     }
 
     /// A05: the explicit relink path for an unplugged input device — pick a
@@ -249,9 +284,9 @@ struct MixerPanelView: View {
                 $0.deviceUID == device.uniqueID && $0.isEnabled
             }
         }
-        return Menu("Relink…") {
+        return Menu("Replace With…") {
             if candidates.isEmpty {
-                Text("No other inputs connected")
+                Text("No other inputs are connected")
             } else {
                 ForEach(candidates, id: \.uniqueID) { device in
                     Button(device.localizedName) {
@@ -260,9 +295,10 @@ struct MixerPanelView: View {
                 }
             }
         }
-        .studioTextStyle(.caption2)
+        .studioTextStyle(.callout)
         .menuStyle(.borderlessButton)
         .fixedSize()
+        .help("This input is disconnected. Choose a connected input to use in its place.")
     }
 
     // MARK: - Bus (master) strips
@@ -286,6 +322,10 @@ struct MixerPanelView: View {
 
     // MARK: - The shared strip layout
 
+    /// One strip, top to bottom: name, fader beside its meter, gain readout,
+    /// clip lamp, the mute and solo buttons, the aux and effects buttons, and
+    /// a status line. A strip without one of the buttons keeps that row's
+    /// height, so every strip on the board lines up with its neighbors.
     private func strip(title: String,
                        meterLevels: AudioLevels?,
                        volume: Double, range: ClosedRange<Double>,
@@ -293,6 +333,7 @@ struct MixerPanelView: View {
                        controlsEnabled: Bool,
                        showSolo: Bool = true, showAux: Bool = true,
                        badge: String? = nil,
+                       effects: AudioChannelID? = nil,
                        onVolume: @escaping (Double) -> Void,
                        onMute: @escaping (Bool) -> Void,
                        onSolo: @escaping (Bool) -> Void,
@@ -300,13 +341,16 @@ struct MixerPanelView: View {
         let isActive = meterLevels != nil
         return VStack(spacing: 6) {
             Text(title)
-                .studioTextStyle(.caption, weight: .semibold)
+                .studioTextStyle(.callout, weight: .semibold)
                 .lineLimit(1)
                 .truncationMode(.tail)
-            HStack(spacing: 5) {
+                // The whole name, for one too long for the strip.
+                .help(title)
+            HStack(spacing: 6) {
                 // macOS SwiftUI has no vertical slider: lay out horizontal,
                 // then rotate and re-frame so the layout box matches.
                 Slider(value: Binding(get: { volume }, set: onVolume), in: range)
+                    .labelsHidden()
                     .accessibilityLabel("\(title) volume")
                     .accessibilityValue(Self.gainLabel(volume))
                     .frame(width: Self.faderTravel)
@@ -315,16 +359,16 @@ struct MixerPanelView: View {
                     .disabled(!controlsEnabled)
                 MeterBar(levels: meterLevels ?? AudioLevels())
                     .accessibilityHidden(true)
-                    .frame(width: 10, height: Self.faderTravel)
+                    .frame(width: 12, height: Self.faderTravel)
             }
             Text(Self.gainLabel(volume))
-                .studioTextStyle(.caption2).monospacedDigit()
+                .studioTextStyle(.caption).monospacedDigit()
                 .foregroundStyle(.studioSecondary)
             // The existing clip latch must be readable without color. Keep
             // one stable, passive row so metering adds no focus stops or live
             // announcements and never replaces the numeric gain readout.
             Text(meterLevels?.isClipping == true ? "CLIP" : " ")
-                .studioTextStyle(.caption2, weight: .semibold)
+                .studioTextStyle(.caption, weight: .semibold)
                 .foregroundStyle(.primary)
                 .accessibilityHidden(true)
             HStack(spacing: 4) {
@@ -339,14 +383,25 @@ struct MixerPanelView: View {
                         .accessibilityValue(isSoloed ? "Solo enabled" : "Solo disabled")
                         .help(isSoloed
                               ? "Clear solo"
-                              : "Monitor-only solo — the program output is unaffected")
+                              : "Solo in the monitor mix only. Program is unaffected.")
                 }
+            }
+            HStack(spacing: 4) {
                 if showAux {
                     stripButton("AUX", active: auxOn, tint: .blue) { onAux(!auxOn) }
                         .accessibilityLabel("\(title) aux send")
                         .accessibilityValue(auxOn ? "Enabled" : "Disabled")
-                        .help(auxOn ? "Remove from the aux/guest-return bus"
-                                    : "Route to the aux/guest-return bus at unity")
+                        .help(auxOn ? "Remove from the aux mix that guests hear"
+                                    : "Send to the aux mix that guests hear, at unity gain")
+                }
+                if let effects {
+                    fxButton(for: effects)
+                }
+                if !showAux && effects == nil {
+                    // A master has neither button; hold the row open.
+                    stripButton("AUX", active: false, tint: .blue) {}
+                        .hidden()
+                        .accessibilityHidden(true)
                 }
             }
             Group {
@@ -354,26 +409,34 @@ struct MixerPanelView: View {
                     Text(badge)
                         .foregroundStyle(.yellow)
                 } else if !isActive {
-                    Text("inactive")
+                    Text("Inactive")
                         .foregroundStyle(.studioSecondary)
                 } else {
                     Text(" ")
                 }
             }
-            .studioTextStyle(.caption2, weight: .semibold)
+            .studioTextStyle(.caption, weight: .semibold)
+            .lineLimit(1)
         }
-        .frame(width: 76 * max(1, textScale))
+        .frame(width: Self.stripWidth * CGFloat(max(1, textScale)))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(title) audio channel, \(isActive ? "active" : "inactive")")
         .accessibilityValue(meterLevels.map { $0.isClipping ? "Clipping" : "Not clipping" } ?? "Level unavailable")
     }
 
+    /// A strip button at the regular control size, sharing its row equally
+    /// with its neighbor: large enough to read and to hit. The letters are the
+    /// mixer convention; every caller adds a tooltip and a spoken name.
     private func stripButton(_ title: String, active: Bool, tint: Color,
                              action: @escaping () -> Void) -> some View {
-        Button(title, action: action)
-            .modifier(StudioGlassButtonStyle(prominent: false))
-            .controlSize(.mini)
-            .tint(active ? tint : nil)
+        Button(action: action) {
+            Text(title)
+                .studioTextStyle(.callout, weight: .semibold)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity)
+        }
+        .modifier(StudioGlassButtonStyle(prominent: false))
+        .tint(active ? tint : nil)
     }
 
     // MARK: - Names and readouts

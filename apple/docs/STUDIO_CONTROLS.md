@@ -172,7 +172,7 @@ previously recorded semantic and visual qualification gaps.
 
 Settings > Macros creates named ordered sequences from the shared command
 catalog. Edit a step's delay, condition and Stop/Continue failure policy, and
-move steps with keyboard buttons. Preview / Run lists every step and its current
+move steps with keyboard buttons. Run… lists every step and its current
 availability before running. Future steps are checked again at execution time;
 a currently stopped output may become available after an earlier step starts it.
 

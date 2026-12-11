@@ -200,12 +200,16 @@ private func require(_ value: @autoclosure () throws -> Bool, _ message: String)
                     "Studio did not preserve the previously active workspace directory")
         let dispatcher = workspace.runtime.dispatcher
         dispatcher.execute(.openSettings(nil))
-        for _ in 0..<100 where window.attachedSheet == nil { try await Task.sleep(for: .milliseconds(20)) }
-        try require(window.attachedSheet != nil, "Settings did not open as a window-modal sheet")
+        // Settings has its own window, found by the identifier the app gives it.
+        func settingsWindow() -> NSWindow? {
+            NSApp.windows.first { $0.identifier?.rawValue == "studio.settings" && $0.isVisible }
+        }
+        for _ in 0..<100 where settingsWindow() == nil { try await Task.sleep(for: .milliseconds(20)) }
+        try require(settingsWindow() != nil, "Settings did not open in its own window")
         dispatcher.execute(.closeSettings)
-        for _ in 0..<100 where window.attachedSheet != nil { try await Task.sleep(for: .milliseconds(20)) }
-        try require(window.attachedSheet == nil, "Settings sheet did not dismiss")
-        print("PASS: legacy workspace opens in place and Settings opens and closes as a native sheet")
+        for _ in 0..<100 where settingsWindow() != nil { try await Task.sleep(for: .milliseconds(20)) }
+        try require(settingsWindow() == nil, "Settings window did not close")
+        print("PASS: legacy workspace opens in place and Settings opens and closes in its own window")
         dispatcher.execute(.setDirectLiveEditing(true))
         let layerCount = workspace.runtime.previewProgram.stagedScene!.layers.count
         let added = dispatcher.execute(.addLayer(.shape(ShapeSourcePayload()), in: nil))

@@ -218,6 +218,7 @@ private struct RecordingShareButton: NSViewRepresentable {
     func makeNSView(context: Context) -> NSButton {
         let button = NSButton(title: "Share…", target: context.coordinator, action: #selector(Coordinator.share(_:)))
         button.bezelStyle = .rounded
+        button.focusRingType = .none
         return button
     }
     func updateNSView(_ button: NSButton, context: Context) { context.coordinator.url = url }

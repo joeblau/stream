@@ -176,7 +176,6 @@ struct MainWindowView: View {
             StudioSettingsWindow(isPresented: $session.isPresented) {
                 settingsPane
                     .frame(minWidth: 720, minHeight: 460)
-                    .ignoresSafeArea(.container, edges: .top)
                     .studioSheet(isPresented: $shortcuts.palettePresented, onDismiss: paletteDidDismiss) {
                         StudioCommandPalette(shortcuts: shortcuts, actions: commandActions)
                     }
@@ -1018,12 +1017,9 @@ struct TransitionSettingsSectionView: View {
     /// `SceneTransitionStyle` tag: nil = inherit the project default).
     var body: some View {
         if scope == .projectDefault {
-            Section {
+            SettingsSection("Default Transition",
+                            footer: "Used whenever you switch to a scene that has no transition of its own. Set a scene's own transition in its Properties.") {
                 transitionEditor(defaultTransitionBinding, includeStyle: true)
-            } header: {
-                Text("Default Transition")
-            } footer: {
-                Text("Used when switching scenes by every scene without its own transition. Override it per scene in the layer editor.")
             }
         } else if let scene = previewProgram.stagedScene {
             Section("Scene Transition") {
@@ -1129,14 +1125,11 @@ struct TransitionSettingsSectionView: View {
     }
 
     private func durationSlider(_ transition: Binding<SceneTransition>) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Slider(value: transition.durationSeconds, in: 0.1...3.0, step: 0.05) {
-                Text("Duration")
-            }
-            Text("Duration: \(transition.wrappedValue.durationSeconds, format: .number.precision(.fractionLength(2))) s")
-                .studioTextStyle(.caption)
-                .foregroundStyle(.studioSecondary)
-        }
+        let seconds = transition.wrappedValue.durationSeconds
+        return SettingsSliderRow(title: "Duration", accessibilityLabel: "Transition duration",
+                                 value: transition.durationSeconds, range: 0.1...3.0, step: 0.05,
+                                 valueText: String(format: "%.2f s", seconds),
+                                 accessibilityValue: String(format: "%.2f seconds", seconds))
     }
 
     private func dipColorBinding(_ transition: Binding<SceneTransition>) -> Binding<Color> {

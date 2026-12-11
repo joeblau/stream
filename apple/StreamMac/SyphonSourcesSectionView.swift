@@ -1,20 +1,21 @@
 import SwiftUI
 
-/// C09 (issue #163): the Syphon-source registry UI, embedded in the Sources
-/// inspector tab alongside the camera and screen sections. Two halves:
+/// C09 (issue #163): Sources › Syphon in Settings — the Syphon-source
+/// registry, as two grouped-form sections:
 ///
-/// - REGISTERED sources (project-level `SourceDefinition`s with a `.syphon`
-///   payload): rows show the live capture status from `CaptureSourcePool`
-///   (capturing / idle / missing-or-error, keyed by the source's payload
-///   identity — the same key capture demand uses) and offer rename, relink
-///   to another discovered server, and remove.
-/// - DISCOVERED servers (the pool's live `SyphonServerDirectory` view): each
+/// - SYPHON SOURCES (project-level `SourceDefinition`s with a `.syphon`
+///   payload): each is a row with the live capture status from
+///   `CaptureSourcePool` (receiving / idle / missing-or-error, keyed by the
+///   source's payload identity — the same key capture demand uses), Rename
+///   and Remove, and beneath it the server it receives from (changing it
+///   relinks the source to another discovered server).
+/// - AVAILABLE SERVERS (the pool's live `SyphonServerDirectory` view): each
 ///   running server that's not yet registered gets an Add button, which
 ///   registers it as a reusable source; layers then bind it from the layer
 ///   panel's Add menu.
 ///
 /// Registry edits are IMMEDIATE (S05 semantics), exactly like the screen
-/// section. Honest unavailable states: builds without the Syphon package
+/// sources. Honest unavailable states: builds without the Syphon package
 /// say so plainly, and an empty directory shows guidance instead of a dead
 /// list (no servers running is the normal state, not an error).
 struct SyphonSourcesSectionView: View {
@@ -42,67 +43,79 @@ struct SyphonSourcesSectionView: View {
         }
     }
 
+    /// A source's own rows sit in from its name, level with the title beside
+    /// the icon tile.
+    private var subRowInset: CGFloat { StudioSettingsMetrics.rowTile + 10 }
+
     var body: some View {
-        Section {
-            if !SyphonServerDiscovery.isSupported {
-                Text("This build doesn't include Syphon support, so feeds from local creative apps can't be received.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                if syphonSources.isEmpty && discovery.servers.isEmpty {
-                    Text("No Syphon servers detected. Launch a Syphon-enabled app (OBS, MadMapper, Resolume, VDMX, …) and its published outputs appear here, ready to add as sources.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+        if SyphonServerDiscovery.isSupported {
+            SettingsSection("Syphon Sources",
+                            footer: "A source receives video only while a visible layer uses it. Choosing a different server changes the source in every layer that uses it.") {
+                if syphonSources.isEmpty {
+                    SettingsEmptyRow("No Syphon sources yet.")
                 }
                 ForEach(syphonSources) { source in
-                    sourceRow(source)
+                    sourceRows(source)
+                }
+            }
+            .alert("Rename Source", isPresented: renamePresented) {
+                TextField("Name", text: $draftName)
+                Button("Rename") {
+                    if let renameTarget {
+                        let trimmed = draftName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty {
+                            sceneStore.renameSource(renameTarget.id, to: trimmed)
+                        }
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            }
+            SettingsSection("Available Servers",
+                            footer: "Apps that publish video with Syphon, such as OBS, MadMapper, Resolume and VDMX, appear here while they are open. Add a server to use it as a source in any scene.") {
+                if unregisteredServers.isEmpty {
+                    SettingsEmptyRow(discovery.servers.isEmpty
+                                     ? "No Syphon servers are running."
+                                     : "Every running server has been added.")
                 }
                 ForEach(unregisteredServers) { server in
                     discoveredRow(server)
                 }
             }
-        } header: {
-            Text("Syphon Sources")
-        }
-        .alert("Rename Source", isPresented: renamePresented) {
-            TextField("Name", text: $draftName)
-            Button("Rename") {
-                if let renameTarget {
-                    let trimmed = draftName.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty {
-                        sceneStore.renameSource(renameTarget.id, to: trimmed)
-                    }
-                }
+        } else {
+            Section {
+                SettingsNotice("This version of Stream doesn't include Syphon, so it can't receive video from other apps on this Mac.",
+                               kind: .info)
             }
-            Button("Cancel", role: .cancel) {}
         }
+    }
+
+    private func beginRename(_ source: SourceDefinition) {
+        draftName = source.name
+        renameTarget = source
     }
 
     // MARK: - Rows
 
-    private func sourceRow(_ source: SourceDefinition) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: "app.connected.to.app.below.fill")
-                .foregroundStyle(.secondary)
-                .frame(width: 16)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(source.name)
-                    .lineLimit(1)
-                if case .syphon(let payload) = source.payload {
-                    Text(payload.displayTitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+    /// One registered source: its name and state with Rename and Remove, then
+    /// the server it receives from and any capture problem as rows of its
+    /// own.
+    @ViewBuilder
+    private func sourceRows(_ source: SourceDefinition) -> some View {
+        LabeledContent {
+            HStack(spacing: 8) {
+                Button("Rename…") { beginRename(source) }
+                    .accessibilityLabel("Rename \(source.name)")
+                Button("Remove", role: .destructive) {
+                    sceneStore.removeSource(source.id)
                 }
+                .accessibilityLabel("Remove \(source.name)")
             }
-            Spacer()
-            statusBadge(for: source)
+        } label: {
+            SettingsRowLabel(title: source.name, subtitle: stateSummary(for: source),
+                             systemImage: "app.connected.to.app.below.fill", tint: .teal)
         }
         .contextMenu {
-            Button("Rename…") {
-                draftName = source.name
-                renameTarget = source
-            }
+            Button("Rename…") { beginRename(source) }
             Menu("Relink to Server") {
                 if discovery.servers.isEmpty {
                     Button("No Syphon Servers Running") {}
@@ -114,35 +127,53 @@ struct SyphonSourcesSectionView: View {
                     }
                 }
             }
-            .help("Point this source at a different Syphon server — every layer using it follows")
             Divider()
             Button("Remove Source", role: .destructive) {
                 sceneStore.removeSource(source.id)
             }
         }
+
+        if case .syphon(let payload) = source.payload {
+            serverPicker(for: source, payload: payload)
+                .padding(.leading, subRowInset)
+        }
+
+        if case .error(let message) = status(for: source) {
+            SettingsNotice(message)
+                .padding(.leading, subRowInset)
+        }
+    }
+
+    /// The server a source receives from. A server that isn't running stays
+    /// listed, so the row never shows an empty choice.
+    private func serverPicker(for source: SourceDefinition, payload: SyphonSourcePayload) -> some View {
+        Picker("Server", selection: Binding(
+            get: { payload },
+            set: { sceneStore.relinkSource(source.id, to: .syphon($0)) }
+        )) {
+            ForEach(discovery.servers) { server in
+                Text(server.displayTitle).tag(server.payload)
+            }
+            if !discovery.servers.contains(where: { $0.matches(payload) }) {
+                Text("\(payload.displayTitle) (Not Running)").tag(payload)
+            }
+        }
+        .accessibilityLabel("\(source.name) server")
+        .help("Receive from a different Syphon server. Every layer that uses this source follows.")
     }
 
     private func discoveredRow(_ server: DiscoveredSyphonServer) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: "antenna.radiowaves.left.and.right")
-                .foregroundStyle(.secondary)
-                .frame(width: 16)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(server.displayTitle)
-                    .lineLimit(1)
-                Text("Available — not added yet")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            Spacer()
+        LabeledContent {
             Button("Add") {
                 sceneStore.addSource(
                     SourceDefinition(name: server.displayTitle,
                                      payload: .syphon(server.payload)))
             }
-            .buttonStyle(.borderless)
-            .help("Register this server as a reusable source")
+            .help("Add this server as a source that any scene can use.")
+            .accessibilityLabel("Add \(server.displayTitle)")
+        } label: {
+            SettingsRowLabel(title: server.displayTitle,
+                             systemImage: "antenna.radiowaves.left.and.right", tint: .teal)
         }
     }
 
@@ -168,24 +199,13 @@ struct SyphonSourcesSectionView: View {
         return .idle
     }
 
-    @ViewBuilder
-    private func statusBadge(for source: SourceDefinition) -> some View {
+    /// The line under a source's name. The server itself is named in the row
+    /// beneath.
+    private func stateSummary(for source: SourceDefinition) -> String {
         switch status(for: source) {
-        case .capturing:
-            Label("Receiving", systemImage: "circle.fill")
-                .labelStyle(.iconOnly)
-                .foregroundStyle(.green)
-                .help("Receiving frames")
-        case .idle:
-            Label("Idle", systemImage: "circle")
-                .labelStyle(.iconOnly)
-                .foregroundStyle(.tertiary)
-                .help("Idle — capture starts when a visible layer uses this source")
-        case .error(let message):
-            Label("Error", systemImage: "exclamationmark.triangle.fill")
-                .labelStyle(.iconOnly)
-                .foregroundStyle(.orange)
-                .help(message)
+        case .capturing: return "Receiving"
+        case .idle: return "Idle"
+        case .error: return "Unavailable"
         }
     }
 
