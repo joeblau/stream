@@ -114,21 +114,24 @@ audio remains unavailable; an explicitly routed System Mix is the supported
 widget recording path. Admitted guest camera/screen and audio tracks support
 separate recordings; Backstage and revoked media stay private.
 
-Recording Options chooses MP4/MOV, H.264/HEVC, quality, folder, filename prefix,
-optional record-only countdown, auto-record on Go Live, and size/duration splits.
-Pause/Resume and New File affect recording independently of network delivery.
+The inspector's Video tab chooses MP4/MOV, H.264/HEVC, quality, folder, filename
+prefix, optional record-only countdown, recording on Go Live, size/duration
+splits, isolated camera/screen video and the public chat archive. Its Audio tab
+chooses the isolated audio tracks. Pause/Resume and New File, at the top of the
+Video tab, affect recording independently of network delivery.
 Recording uses a separate encoder. Compatible publishing destinations may opt
 into fixed-profile H.264/AAC sharing; see [shared encoder qualification](TRANSPORT_RECOVERY_QUALIFICATION.md).
 High quality, HEVC and overlapping file finalization can
 consume additional storage/encoder budget. The [recording guide](../PROGRAM_RECORDING.md)
 records the actual media checks and limits.
 
-Open Recording Library beside the recording controls. It groups captured
-project/profile sessions and shows actual files, thumbnails, duration, size,
-track/gap manifests and complete/recoverable/partial status. Add Marker uses
-accepted recording time. Export markers as JSON/CSV/text; preview a readable
-file inline, trim to a new MP4/MOV clip, reveal it in Finder, or deliberately
-share/open it in a chosen editor. Active/finishing files and invalid/overwriting
+Open the inspector's Library tab. It groups captured project/profile sessions
+and lists their files with a thumbnail, duration, size and
+complete/recoverable/partial status. Select a file to open its page: inline
+playback, the file name, tracks and track/gap manifest. Add Marker, shown above
+the list while recording, uses accepted recording time. On a file's page, export
+markers as JSON/CSV/text, trim to a new MP4/MOV clip, reveal it in Finder, or
+deliberately share/open it in a chosen editor. Active/finishing files and invalid/overwriting
 clip exports are blocked. Native picker/share/editor acceptance remains manual.
 
 External Display Output selects an eligible secondary display, including an

@@ -21,6 +21,9 @@ struct RecordingLibraryEntry: Identifiable {
     let canExport: Bool
     var chatURL: URL? = nil
     var chatSummary: RecordingChatSummary? = nil
+    /// The channel, bus or source an isolated file was recorded from; nil for
+    /// the recording of the whole canvas.
+    var sourceName: String? = nil
 }
 
 private struct RecordingJournalSummary: Decodable, Sendable {
@@ -226,7 +229,8 @@ enum RecordingMarkerFormat: String, CaseIterable {
             tracks: trackNames, manifestSummary: manifestParts.joined(separator: " · "), status: status,
             error: (video != nil ? video?.progress.error : isolated == nil ? journal?.error : isolated?.progress.error) ?? mediaError,
             markers: journal?.markers ?? [], thumbnail: thumbnail, canExport: readable && !active,
-            chatURL: metadata.7, chatSummary: metadata.8)
+            chatURL: metadata.7, chatSummary: metadata.8,
+            sourceName: video?.selection.name ?? isolated?.selection.name)
     }
 
     private static func fourCC(_ value: FourCharCode) -> String {

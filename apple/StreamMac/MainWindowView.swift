@@ -59,7 +59,8 @@ struct MainWindowView: View {
 
     private enum InspectorTab: String, CaseIterable {
         case chat = "Chat"
-        case options = "Options"
+        case video = "Video"
+        case audio = "Audio"
         case library = "Library"
     }
     @State private var inspectorTab = InspectorTab.chat
@@ -583,42 +584,6 @@ struct MainWindowView: View {
         .onChange(of: annotatingOffAir) { _, needed in controller.setPreviewMonitorDemand(needed) }
     }
 
-    @ViewBuilder
-    private var recordingStatus: some View {
-        if recorder.state == .preparing {
-            Label(recorder.countdownRemaining > 0 ? "Recording in \(recorder.countdownRemaining)…" : "Preparing recording…", systemImage: "record.circle")
-                .foregroundStyle(.orange)
-                .studioTextStyle(.callout, weight: .semibold)
-        } else if recorder.state.isRecording {
-            Label("Recording", systemImage: "record.circle")
-                .foregroundStyle(.red)
-                .studioTextStyle(.callout, weight: .semibold)
-        } else if recorder.state == .paused {
-            Label("Recording paused", systemImage: "pause.circle")
-                .foregroundStyle(.orange)
-                .studioTextStyle(.callout, weight: .semibold)
-        } else if recorder.state == .stopping {
-            Label("Stopping…", systemImage: "record.circle")
-                .foregroundStyle(.orange)
-                .studioTextStyle(.callout, weight: .semibold)
-        }
-        if let url = recorder.lastRecordingURL {
-            Button {
-                NSWorkspace.shared.activateFileViewerSelecting([url])
-            } label: {
-                Label(url.lastPathComponent, systemImage: "film")
-                    .lineLimit(1)
-            }
-            .help("Reveal the finished recording in Finder")
-        }
-        if let url = recorder.lastPartialRecordingURL {
-            Button("Reveal partial recording") {
-                NSWorkspace.shared.activateFileViewerSelecting([url])
-            }
-            .help("Preserved fragments may be readable; arbitrary damaged files cannot be recovered.")
-        }
-    }
-
     // MARK: - G01 image drops (issue #81)
 
     /// Adds an image layer to the staged scene from a dropped image file.
@@ -773,7 +738,7 @@ struct MainWindowView: View {
     /// Go Live and Record, centered above the screen. Every button routes
     /// through the W05 dispatcher and every label reads the published
     /// `StudioState` — this is the reference subscriber. The quieter
-    /// recording and preview controls sit in the Options tab.
+    /// recording and preview controls sit in the inspector's Video tab.
     private var transportControls: some View {
         StudioGlassGroup(spacing: 8) {
             HStack(spacing: 8) {
@@ -848,13 +813,10 @@ struct MainWindowView: View {
             switch inspectorTab {
             case .chat:
                 ChatSidebarView(coordinator: workspace.runtime.chat)
-            case .options:
-                sessionControls
-                    .padding(.horizontal, 12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                VStack(alignment: .leading, spacing: 4) { recordingStatus }
-                    .padding(.horizontal, 12)
-                RecordingOptionsPanel(recorder: recorder)
+            case .video:
+                RecordingVideoTab(recorder: recorder)
+            case .audio:
+                RecordingAudioTab(recorder: recorder)
             case .library:
                 RecordingLibraryView(recorder: recorder) { title in
                     dispatcher.execute(.addRecordingMarker(title))
@@ -862,28 +824,6 @@ struct MainWindowView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-    }
-
-    private var sessionControls: some View {
-        Menu("Session Controls") {
-            Button(recorder.state == .paused ? "Resume Recording" : "Pause Recording",
-                   systemImage: recorder.state == .paused ? "play.fill" : "pause.fill") {
-                dispatcher.execute(recorder.state == .paused ? .resumeRecording : .pauseRecording)
-            }
-            .disabled(recorder.state != .recording && recorder.state != .paused)
-            Button("Continue in a New File", systemImage: "doc.badge.plus") {
-                dispatcher.execute(.startNewRecordingFile)
-            }
-            .disabled(!dispatcher.canExecute(.startNewRecordingFile))
-            Divider()
-            Button(dispatcher.state.preview == .active ? "Stop Preview" : "Start Preview",
-                   systemImage: dispatcher.state.preview == .active ? "eye.slash" : "eye") {
-                dispatcher.execute(dispatcher.state.preview == .active ? .stopPreview : .startPreview)
-            }
-            .help(dispatcher.state.preview == .active
-                  ? "Stop the on-screen preview (an active stream or recording keeps running)"
-                  : "Start the on-screen preview")
-        }
     }
 
     /// The streaming session status: LIVE only on an acknowledged publish;

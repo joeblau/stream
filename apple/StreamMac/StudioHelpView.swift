@@ -65,10 +65,10 @@ struct StudioHelpTopic: Hashable, Identifiable {
             "Select Program or Secondary layout in each destination. Secondary recording has its own controls and mixed Program audio; encoder reservations and Mac qualification can block a start."
         ]),
         StudioHelpTopic(title: "Recording and Library", systemImage: "record.circle", tint: .red, paragraphs: [
-            "Recording Options selects MP4/MOV, H.264/HEVC, quality, folder and file naming, with optional auto-record, countdown and splitting.",
-            "Pause/Resume and New File leave streaming active. Available channel/bus taps support isolated WAV/M4A before or after inserts.",
+            "The inspector's Video tab selects MP4/MOV, H.264/HEVC, quality, folder and file naming, with optional recording on Go Live, a countdown and splitting.",
+            "Pause/Resume and New File, at the top of the Video tab, leave streaming active. The Audio tab records available channel/bus taps to isolated WAV/M4A before or after inserts.",
             "Admitted guest camera/screen sources support separate recordings; Backstage or revoked media stays private. Independent widget audio remains unavailable.",
-            "Open the Recording Library to inspect sessions, tracks and failures, add markers, preview or trim a new clip, reveal in Finder, share or choose an editor explicitly.",
+            "Open the inspector's Library tab to inspect sessions, tracks and failures, add markers, preview or trim a new clip, reveal in Finder, share or choose an editor explicitly.",
             "Recording has its own encoder, including when compatible publishing destinations opt into fixed H.264/AAC sharing."
         ]),
         StudioHelpTopic(title: "Stop Local and End Remote", systemImage: "stop.circle.fill", tint: .red, paragraphs: [

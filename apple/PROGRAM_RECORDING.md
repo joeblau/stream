@@ -144,7 +144,7 @@ simultaneously connected network publisher.
 
 ## Recording options and file changes
 
-The transport's Recording Options popover selects MP4/MOV, H.264/HEVC, standard
+The inspector's Video tab selects MP4/MOV, H.264/HEVC, standard
 or high quality, file prefix, a security-scoped destination folder, optional
 record-only countdown, and duration/size splitting. Recording always uses an
 independent encoder at the active program canvas size/frame rate; sharing the
@@ -212,7 +212,7 @@ source-clock pause gaps for downstream reconciliation.
 
 ## Isolated audio tracks
 
-Recording Options selects up to eight channel/bus taps, each as 48 kHz stereo
+The inspector's Audio tab selects up to eight channel/bus taps, each as 48 kHz stereo
 Float32 WAV or AAC M4A. Microphone/device, guest, media/soundboard, screen-audio,
 app/system-audio channels and program/monitor/aux buses use stable source or
 channel IDs. Selecting a pooled audio source holds its capture demand for the
@@ -277,7 +277,7 @@ not gain arbitrary error userInfo or recording paths.
 
 ## Isolated camera and screen video
 
-Recording Options can select two camera/screen/guest source IDs independently of the
+The inspector's Video tab can select two camera/screen/guest source IDs independently of the
 program scene, with separate 720p/1080p, 15/30 fps, H.264/HEVC, quality, source
 processing, and optional channel/bus audio association. Choices persist in the
 active profile. No Source Effects records scaled, unmirrored capture pixels;
@@ -382,7 +382,7 @@ portable writer contracts and report loss without claiming physical-Mac cadence.
 
 ## Optional public chat archives
 
-Recording Options and the Recording Library inspector offer **Archive public chat with recordings**, off by default for every profile. The author-name control and retention choice apply to the next recording. Completed archives can be kept until removed, or expired after 7, 30, or 90 days when the next opted-in recording starts. Automatic retention is scoped to the captured project/profile and preserves media, partial archives, and unknown formats. The inspector can reveal an archive, export JSON/CSV/WebVTT/SRT, or move its archive and summary to Trash.
+The inspector's Video tab offers **Save Public Chat** under Chat Archive, off by default for every profile. The author-name control and retention choice apply to the next recording. Completed archives can be kept until removed, or expired after 7, 30, or 90 days when the next opted-in recording starts. Automatic retention is scoped to the captured project/profile and preserves media, partial archives, and unknown formats. A recording's page in the Library tab can reveal its archive, export JSON/CSV/WebVTT/SRT, or move the archive and summary to Trash.
 
 Each program segment links a `.chat.jsonl` append-only sidecar in its recording journal. Linked ISO audio/video files reach the same archive through the validated parent program basename, session, and segment. The header captures that segment's source origin and project/profile identity; public receipt times, chapter markers, and feature show/hide times use its media clock. Pause freezes public receipts; staged Show/Hide only changes featured timing when the new Program pixels reach an accepted recorded video frame. A comment already visible at a file split starts a new cue at that segment's media zero. Provider time is informational and never replaces receipt/media alignment.
 

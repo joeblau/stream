@@ -12,6 +12,8 @@ import SwiftUI
 //   SettingsLink         a row that pushes a page (icon, subtitle, value, chevron)
 //   SettingsValueRow     a label with a read-only value
 //   SettingsSliderRow    a label with a slider and its value
+//   SettingsStepperRow   a label with a stepper and its value
+//   InspectorForm        the same grouped rows in a narrow column
 //   SettingsNotice       an inline status line (info, success, warning, error)
 //   SettingsEmptyRow     the placeholder row of an empty list
 
@@ -417,6 +419,46 @@ struct SettingsSliderRow: View {
         guard raw.isFinite, step > 0 else { return value }
         let steps = ((raw - range.lowerBound) / step).rounded()
         return min(range.upperBound, max(range.lowerBound, range.lowerBound + steps * step))
+    }
+}
+
+/// A settings form row for a whole number: the label on the leading edge, the
+/// value in words ("Off", "30 min") and a stepper on the trailing edge.
+struct SettingsStepperRow: View {
+    let title: String
+    @Binding var value: Int
+    let range: ClosedRange<Int>
+    var step = 1
+    let valueText: String
+
+    var body: some View {
+        LabeledContent {
+            HStack(spacing: 6) {
+                Text(valueText)
+                    .monospacedDigit()
+                    .foregroundStyle(.studioSecondary)
+                    .accessibilityHidden(true)
+                Stepper(title, value: $value, in: range, step: step)
+                    .labelsHidden()
+                    .accessibilityValue(Text(valueText))
+            }
+        } label: {
+            Text(title)
+        }
+    }
+}
+
+/// The grouped form of a narrow column, such as the studio window's
+/// inspector. It is the same sections and rows as a settings page, drawn on
+/// the column's own material instead of a page background.
+struct InspectorForm<Content: View>: View {
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        Form(content: content)
+            .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
+            .contentMargins(.top, 0, for: .scrollContent)
     }
 }
 

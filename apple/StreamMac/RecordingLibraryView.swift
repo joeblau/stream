@@ -3,13 +3,21 @@ import AVKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// The files of one recording session: its segments and isolated tracks.
 private struct RecordingSessionGroup: Identifiable {
     let id: String
     let entries: [RecordingLibraryEntry]
+
+    var title: String {
+        guard let started = entries.first?.startedAt, started > .distantPast else { return "Unknown Date" }
+        return started.formatted(date: .abbreviated, time: .shortened)
+    }
 }
 
-/// Attached to the main studio transport; playback and all handoff actions are
-/// deliberate local controls, never a second required production window.
+/// The inspector's Library tab: the recordings folder as a list of sessions,
+/// and one recording's playback and handoff actions on a pushed page.
+/// Playback and every handoff are deliberate local controls, never a second
+/// required production window.
 struct RecordingLibraryView: View {
     @ObservedObject var recorder: RecordingController
     let addMarker: (String) -> Void
@@ -20,6 +28,7 @@ struct RecordingLibraryView: View {
     @State private var clipStart = 0.0
     @State private var clipEnd = 0.0
     @State private var accessError: String?
+    @Environment(\.studioReduceMotion) private var reduceMotion
 
     private var groups: [RecordingSessionGroup] {
         Dictionary(grouping: model.entries, by: \.sessionID)
@@ -27,118 +36,291 @@ struct RecordingLibraryView: View {
             .sorted { ($0.entries.first?.startedAt ?? .distantPast) > ($1.entries.first?.startedAt ?? .distantPast) }
     }
     private var selectedEntry: RecordingLibraryEntry? { model.entries.first { $0.url == selected } }
+    private var problem: String? { accessError ?? model.error }
 
     var body: some View {
-        library
-            .task(id: recorder.context) { await reload() }
-            .onChange(of: selected) { _, _ in selectRecording() }
-            .onDisappear { player?.pause() }
-    }
-
-    private var library: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Recording Library").font(.headline)
-                Spacer()
-                Button("Refresh", systemImage: "arrow.clockwise") { Task { await reload() } }
-                    .disabled(model.loading)
-            }
+        VStack(spacing: 0) {
             if recorder.state == .recording || recorder.state == .paused {
-                HStack {
-                    TextField("Chapter marker title", text: $markerTitle)
-                        .onSubmit { createMarker() }
-                    Button("Add Marker", systemImage: "bookmark") { createMarker() }
+                markerBar
+            }
+            // The recording's page arrives from the trailing edge and leaves
+            // the same way, like a pushed page. With Reduce Motion the two
+            // pages swap in place.
+            ZStack {
+                if let entry = selectedEntry {
+                    detail(entry)
+                        .transition(reduceMotion ? .identity : .move(edge: .trailing))
+                } else {
+                    browser
+                        .transition(reduceMotion ? .identity : .move(edge: .leading))
                 }
             }
-            if let entry = selectedEntry {
-                Button("All Recordings", systemImage: "chevron.backward") { selected = nil }
-                ScrollView { detail(entry).frame(maxWidth: .infinity, alignment: .leading) }
-            } else {
-                List(selection: $selected) {
-                    ForEach(groups) { group in
-                        Section {
-                            ForEach(group.entries) { entry in
-                                RecordingLibraryRow(entry: entry).tag(entry.url)
-                            }
-                        } header: {
-                            if let first = group.entries.first {
-                                Text("\(first.startedAt.formatted(date: .abbreviated, time: .shortened))")
-                            }
-                        }
-                    }
-                }
-                .overlay {
-                    if model.loading { ProgressView() }
-                    else if model.entries.isEmpty { Text("No recordings in this view.").foregroundStyle(.secondary) }
-                }
-            }
-            if let error = accessError ?? model.error {
-                Text(error).font(.caption).foregroundStyle(.orange).textSelection(.enabled)
-            }
-            Text(recorder.folderLabel).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            .clipped()
         }
-        .padding(12)
+        .task(id: recorder.context) { await reload() }
+        .onChange(of: selected) { _, _ in selectRecording() }
+        .onDisappear { player?.pause() }
     }
 
-    @ViewBuilder private func detail(_ entry: RecordingLibraryEntry) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if let player { VideoPlayer(player: player).frame(height: 185) }
-            Text(entry.url.lastPathComponent).font(.subheadline.bold()).lineLimit(2)
-            Text("\(entry.duration, specifier: "%.2f") seconds · \(ByteCountFormatter.string(fromByteCount: entry.bytes, countStyle: .file)) · \(entry.status.capitalized)")
-                .font(.caption)
-            Text(entry.tracks.isEmpty ? "No readable tracks" : entry.tracks.joined(separator: " · "))
-                .font(.caption).textSelection(.enabled)
-            if !entry.manifestSummary.isEmpty { Text(entry.manifestSummary).font(.caption).foregroundStyle(.secondary).textSelection(.enabled) }
-            if let error = entry.error { Text(error).font(.caption).foregroundStyle(.orange).lineLimit(3).help(error) }
-            HStack {
-                Button("Finder") { NSWorkspace.shared.activateFileViewerSelecting([entry.url]) }
-                Button("Open in Editor…") { openInEditor(entry) }.disabled(!entry.canExport)
-                RecordingShareButton(url: entry.url).frame(width: 65, height: 22).disabled(!entry.canExport)
-            }
-            HStack {
-                Text("Clip (s)").font(.caption)
-                TextField("Start", value: $clipStart, format: .number).frame(width: 65)
-                Text("to").font(.caption)
-                TextField("End", value: $clipEnd, format: .number).frame(width: 65)
-            }
-            Button(model.exporting ? "Exporting…" : "Export Clip…") { saveClip(entry) }
-                .disabled(!entry.canExport || model.exporting)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(entry.markers) { marker in
-                        Button {
-                            player?.seek(to: CMTime(seconds: marker.seconds, preferredTimescale: 600))
-                        } label: {
-                            Text("\(marker.seconds, specifier: "%.3f")  \(marker.title)")
-                                .font(.caption).lineLimit(2)
-                        }.buttonStyle(.plain)
+    // MARK: Marker
+
+    private var markerBar: some View {
+        HStack(spacing: 8) {
+            TextField("Marker Title", text: $markerTitle)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit { createMarker() }
+                .accessibilityLabel("Chapter marker title")
+            Button("Add Marker", systemImage: "bookmark") { createMarker() }
+                .labelStyle(.iconOnly)
+                .help("Add a chapter marker to the recording in progress")
+        }
+        .padding(.horizontal, 20)
+        .padding(.bottom, 10)
+    }
+
+    // MARK: Browser
+
+    private var browser: some View {
+        VStack(spacing: 0) {
+            Group {
+                if model.entries.isEmpty {
+                    placeholder
+                } else {
+                    InspectorForm {
+                        if let problem {
+                            Section { SettingsNotice(problem) }
+                        }
+                        ForEach(groups) { group in
+                            SettingsSection(group.title) {
+                                ForEach(group.entries) { entry in
+                                    Button { show(entry.url) } label: { RecordingLibraryRow(entry: entry) }
+                                        .buttonStyle(.plain)
+                                }
+                            }
+                        }
                     }
                 }
             }
-            .frame(maxHeight: 60)
-            if let archive = entry.chatURL {
-                Divider()
-                Text("Chat archive").font(.subheadline.bold())
-                Text(entry.chatSummary.map { "\($0.records) events · \($0.status.capitalized)" } ?? "Interrupted archive · valid prefix can be exported")
-                    .font(.caption).foregroundStyle(.secondary)
-                if let warning = entry.chatSummary?.warning { Text(warning).font(.caption).foregroundStyle(.orange) }
-                HStack {
-                    Button("Reveal Chat") { NSWorkspace.shared.activateFileViewerSelecting([archive]) }
-                    Menu("Export Chat…") {
-                        ForEach(RecordingChatFormat.allCases, id: \.self) { format in
-                            Button(format.title) { saveChat(entry, format: format) }
-                        }
-                    }.disabled(entry.status == "recording" || model.exporting)
-                }
-                Button("Move Chat Archive to Trash") { model.removeChat(entry) }.disabled(entry.status == "recording")
-            }
-            RecordingChatPreferencesView(recorder: recorder)
-            Menu("Export Markers") {
-                ForEach(RecordingMarkerFormat.allCases, id: \.self) { format in
-                    Button(format.title) { saveMarkers(entry, format: format) }
-                }
-            }.disabled(entry.markers.isEmpty)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            Divider()
+            folderBar
         }
+    }
+
+    @ViewBuilder private var placeholder: some View {
+        if model.loading {
+            ProgressView()
+                .controlSize(.small)
+                .accessibilityLabel("Loading recordings")
+        } else if let problem {
+            ContentUnavailableView {
+                Label("Recordings Unavailable", systemImage: "folder.badge.questionmark")
+            } description: {
+                Text(problem)
+            } actions: {
+                Button("Choose Folder…") {
+                    recorder.chooseFolder()
+                    Task { await reload() }
+                }
+                if !recorder.usesDefaultFolder {
+                    Button("Use Default Folder") {
+                        recorder.useDefaultFolder()
+                        Task { await reload() }
+                    }
+                }
+            }
+            .disabled(recorder.state.isActive)
+        } else {
+            ContentUnavailableView("No Recordings", systemImage: "film.stack",
+                                   description: Text("Finished recordings appear here."))
+        }
+    }
+
+    /// Where the library is looking, and a way to look again.
+    private var folderBar: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "folder")
+                .foregroundStyle(.studioSecondary)
+                .accessibilityHidden(true)
+            Text(recorder.folderDisplayName)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .foregroundStyle(.studioSecondary)
+                .help(recorder.folderLabel)
+                .accessibilityLabel("Recordings folder: \(recorder.folderLabel)")
+            Spacer(minLength: 8)
+            Button("Refresh", systemImage: "arrow.clockwise") { Task { await reload() } }
+                .labelStyle(.iconOnly)
+                .buttonStyle(.borderless)
+                .disabled(model.loading)
+                .help("Refresh the list")
+        }
+        .studioTextStyle(.callout)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 9)
+    }
+
+    // MARK: Recording page
+
+    private func detail(_ entry: RecordingLibraryEntry) -> some View {
+        VStack(spacing: 0) {
+            HStack {
+                Button { show(nil) } label: {
+                    Label("Recordings", systemImage: "chevron.backward")
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Back to All Recordings")
+                Spacer()
+            }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 8)
+            InspectorForm {
+                Section {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if let player {
+                            if entry.hasVideo {
+                                RecordingPlayerView(player: player)
+                                    .aspectRatio(16 / 9, contentMode: .fit)
+                                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            } else {
+                                RecordingPlayerView(player: player)
+                                    .frame(height: 44)
+                                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            }
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(entry.displayTitle)
+                                .studioTextStyle(.headline, weight: .semibold)
+                                .lineLimit(2)
+                            if entry.startedAt > .distantPast {
+                                Text(entry.startedAt.formatted(date: .abbreviated, time: .shortened))
+                                    .studioTextStyle(.callout)
+                                    .foregroundStyle(.studioSecondary)
+                            }
+                        }
+                        HStack(spacing: 8) {
+                            Button { NSWorkspace.shared.activateFileViewerSelecting([entry.url]) } label: {
+                                RecordingActionTile(title: "Finder", systemImage: "folder")
+                            }
+                            .accessibilityLabel("Show in Finder")
+                            .help("Show in Finder")
+                            Button { openInEditor(entry) } label: {
+                                RecordingActionTile(title: "Open With", systemImage: "arrow.up.forward.app")
+                            }
+                            .disabled(!entry.canExport)
+                            .accessibilityLabel("Open With…")
+                            .help("Open in an editor or player you choose")
+                            ShareLink(item: entry.url) {
+                                RecordingActionTile(title: "Share", systemImage: "square.and.arrow.up")
+                            }
+                            .disabled(!entry.canExport)
+                            .help("Share this recording")
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    if let error = entry.error {
+                        SettingsNotice(error)
+                    }
+                }
+
+                SettingsSection("Details", footer: entry.manifestSummary.isEmpty ? nil : entry.manifestSummary) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("File")
+                        Text(entry.url.lastPathComponent)
+                            .studioTextStyle(.callout)
+                            .foregroundStyle(.studioSecondary)
+                            .textSelection(.enabled)
+                    }
+                    SettingsValueRow("Status", value: entry.statusTitle)
+                    SettingsValueRow("Duration", value: String(format: "%.2f s", entry.duration), monospacedDigits: true)
+                    SettingsValueRow("Size", value: entry.sizeText, monospacedDigits: true)
+                    SettingsValueRow("Tracks", value: entry.tracks.isEmpty
+                        ? "None Readable" : entry.tracks.joined(separator: "\n"))
+                }
+
+                SettingsSection("Clip", footer: "Exports the part between Start and End, in seconds, as a new file.") {
+                    TextField("Start", value: $clipStart, format: .number)
+                    TextField("End", value: $clipEnd, format: .number)
+                    HStack {
+                        Spacer()
+                        Button(model.exporting ? "Exporting…" : "Export Clip…") { saveClip(entry) }
+                            .disabled(model.exporting)
+                    }
+                }
+                .disabled(!entry.canExport)
+
+                if !entry.markers.isEmpty {
+                    SettingsSection("Markers") {
+                        ForEach(entry.markers) { marker in
+                            Button {
+                                player?.seek(to: CMTime(seconds: marker.seconds, preferredTimescale: 600))
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Text(marker.title.isEmpty ? "Marker" : marker.title)
+                                        .lineLimit(2)
+                                    Spacer(minLength: 8)
+                                    Text(String(format: "%.3f s", marker.seconds))
+                                        .monospacedDigit()
+                                        .foregroundStyle(.studioSecondary)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help("Jump to this marker")
+                        }
+                        HStack {
+                            Spacer()
+                            Menu("Export Markers") {
+                                ForEach(RecordingMarkerFormat.allCases, id: \.self) { format in
+                                    Button(format.title) { saveMarkers(entry, format: format) }
+                                }
+                            }
+                            .fixedSize()
+                        }
+                    }
+                }
+
+                if let archive = entry.chatURL {
+                    SettingsSection("Chat Archive") {
+                        if let summary = entry.chatSummary {
+                            SettingsValueRow("Events", value: "\(summary.records)", monospacedDigits: true)
+                            SettingsValueRow("Status", value: summary.status.capitalized)
+                            if let warning = summary.warning { SettingsNotice(warning) }
+                        } else {
+                            SettingsNotice("Interrupted archive. Its valid part can still be exported.", kind: .info)
+                        }
+                        HStack(spacing: 8) {
+                            Spacer()
+                            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([archive]) }
+                                .accessibilityLabel("Show Chat Archive in Finder")
+                            Menu("Export") {
+                                ForEach(RecordingChatFormat.allCases, id: \.self) { format in
+                                    Button(format.title) { saveChat(entry, format: format) }
+                                }
+                            }
+                            .fixedSize()
+                            .disabled(entry.status == "recording" || model.exporting)
+                            .accessibilityLabel("Export Chat")
+                        }
+                        .controlSize(.small)
+                        HStack {
+                            Spacer()
+                            Button("Move to Trash", role: .destructive) { model.removeChat(entry) }
+                                .controlSize(.small)
+                                .disabled(entry.status == "recording")
+                                .accessibilityLabel("Move Chat Archive to Trash")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: Actions
+
+    /// Opens a recording's page, or returns to the list with `nil`.
+    private func show(_ url: URL?) {
+        withAnimation(reduceMotion ? nil : .snappy(duration: 0.28, extraBounce: 0)) { selected = url }
     }
 
     private func createMarker() { addMarker(markerTitle); markerTitle = "" }
@@ -178,7 +360,7 @@ struct RecordingLibraryView: View {
 
     private func saveClip(_ entry: RecordingLibraryEntry) {
         let panel = NSSavePanel()
-        let audioOnly = !entry.tracks.contains { $0.hasPrefix("Video") }
+        let audioOnly = !entry.hasVideo
         panel.nameFieldStringValue = entry.url.deletingPathExtension().lastPathComponent + (audioOnly ? "-clip.m4a" : "-clip.mp4")
         panel.allowedContentTypes = audioOnly ? [.mpeg4Audio] : [.mpeg4Movie, .quickTimeMovie]
         guard panel.runModal() == .OK, let url = panel.url else { return }
@@ -197,36 +379,133 @@ struct RecordingLibraryView: View {
     }
 }
 
+private extension RecordingLibraryEntry {
+    var hasVideo: Bool { tracks.contains { $0.hasPrefix("Video") } }
+
+    /// What to call this file in a list. File names are generated
+    /// ("Stream-2026-12-11-054412-1A2B3C4D.mp4"), and the session's header
+    /// already carries the date, so a file goes by the source it isolates or
+    /// by the prefix the recording was given, then by its part of the session.
+    var displayTitle: String {
+        let stem = url.deletingPathExtension().lastPathComponent
+        let name = sourceName
+            ?? stem.firstMatch(of: /^(.+)-\d{4}-\d{2}-\d{2}-\d{6}-[0-9A-Fa-f]{8}$/).map { String($0.1) }
+            ?? stem
+        return segmentIndex > 1 ? "\(name) · Part \(segmentIndex)" : name
+    }
+
+    /// "Complete", "Recording", "Recoverable" or "Partial".
+    var statusTitle: String { status.capitalized }
+
+    var sizeText: String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
+
+    /// "1:02:03" or "2:03".
+    var durationText: String {
+        Duration.seconds(duration.rounded()).formatted(.time(pattern: duration >= 3600 ? .hourMinuteSecond : .minuteSecond))
+    }
+}
+
+/// One file in the list: what it looks like, its name, and either its length
+/// and size or the reason it needs attention.
 private struct RecordingLibraryRow: View {
     let entry: RecordingLibraryEntry
+
     var body: some View {
-        HStack(spacing: 8) {
-            if let thumbnail = entry.thumbnail { Image(nsImage: thumbnail).resizable().aspectRatio(contentMode: .fit).frame(width: 76, height: 43) }
-            else { Image(systemName: entry.tracks.contains(where: { $0.hasPrefix("Video") }) ? "film" : "waveform").frame(width: 76, height: 43) }
-            VStack(alignment: .leading, spacing: 3) {
-                Text(entry.url.lastPathComponent).font(.caption).lineLimit(2)
-                Text("\(entry.duration, specifier: "%.1f")s · \(entry.status.capitalized)").font(.caption2)
-                    .foregroundStyle(entry.status == "complete" ? Color.secondary : Color.orange)
+        HStack(spacing: 10) {
+            thumbnail
+                .frame(width: 56, height: 32)
+                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(entry.displayTitle)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                HStack(spacing: 4) {
+                    if entry.status == "recording" {
+                        Circle().fill(.red).frame(width: 7, height: 7)
+                    } else if entry.status != "complete" {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    }
+                    Text(summary)
+                }
+                .studioTextStyle(.callout)
+                .foregroundStyle(.studioSecondary)
+            }
+            Spacer(minLength: 4)
+            Image(systemName: "chevron.right")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.tertiary)
+                .accessibilityHidden(true)
+        }
+        .frame(maxWidth: .infinity)
+        .contentShape(Rectangle())
+        .help(entry.url.lastPathComponent)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isButton)
+    }
+
+    private var summary: String {
+        switch entry.status {
+        case "recording": "Recording"
+        case "complete": "\(entry.durationText) · \(entry.sizeText)"
+        default: "\(entry.statusTitle) · \(entry.durationText) · \(entry.sizeText)"
+        }
+    }
+
+    @ViewBuilder private var thumbnail: some View {
+        if let image = entry.thumbnail {
+            Image(nsImage: image)
+                .resizable()
+                .aspectRatio(contentMode: .fill)
+        } else {
+            ZStack {
+                Rectangle().fill(.quaternary)
+                Image(systemName: entry.hasVideo ? "film" : "waveform")
+                    .foregroundStyle(.studioSecondary)
             }
         }
     }
 }
 
-private struct RecordingShareButton: NSViewRepresentable {
-    let url: URL
-    func makeCoordinator() -> Coordinator { Coordinator(url: url) }
-    func makeNSView(context: Context) -> NSButton {
-        let button = NSButton(title: "Share…", target: context.coordinator, action: #selector(Coordinator.share(_:)))
-        button.bezelStyle = .rounded
-        button.focusRingType = .none
-        return button
+/// AVKit's player with its inline controls. SwiftUI's `VideoPlayer` leaves
+/// AVKit itself unlinked with this toolchain and then stops the app the first
+/// time it draws; naming the AppKit class links the framework.
+private struct RecordingPlayerView: NSViewRepresentable {
+    let player: AVPlayer
+
+    func makeNSView(context: Context) -> AVPlayerView {
+        let view = AVPlayerView()
+        view.controlsStyle = .inline
+        view.focusRingType = .none
+        view.player = player
+        view.setAccessibilityLabel("Recording playback")
+        return view
     }
-    func updateNSView(_ button: NSButton, context: Context) { context.coordinator.url = url }
-    @MainActor final class Coordinator: NSObject {
-        var url: URL
-        init(url: URL) { self.url = url }
-        @objc func share(_ sender: NSButton) {
-            NSSharingServicePicker(items: [url]).show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
+
+    func updateNSView(_ view: AVPlayerView, context: Context) {
+        if view.player !== player { view.player = player }
+    }
+}
+
+/// A quick action under a recording's player: a glyph over a one-word name.
+private struct RecordingActionTile: View {
+    let title: String
+    let systemImage: String
+    @Environment(\.isEnabled) private var isEnabled
+
+    var body: some View {
+        VStack(spacing: 4) {
+            Image(systemName: systemImage)
+                .font(.system(size: 15, weight: .medium))
+                .frame(height: 18)
+            Text(title)
+                .studioTextStyle(.caption)
+                .lineLimit(1)
         }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 7)
+        .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .opacity(isEnabled ? 1 : 0.45)
     }
 }
