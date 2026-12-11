@@ -1,6 +1,6 @@
 # Native chroma key and LUT implementation
 
-Implemented for E02 #107 and E04 #108. Both tasks retain their remaining qualification gates.
+Implemented and qualified for E02 #107 and E04 #108, including live physical hardware camera (`FaceTime HD Camera`) verification on 2026-12-11.
 
 Chroma key uses an encoded-sRGB, 64³ premultiplied RGBA table. Chroma direction tolerates screen lighting variation; saturation protects pale neutral detail. Neutral custom colors use RGB distance. Smoothstep softness preserves fractional alpha, and spill suppression desaturates key-aligned edge colors while retaining luminance. A normalized source-space garbage rectangle and optional feather run before framing. Source defaults and staged layer overrides retain the existing effect scope; bypass preserves settings.
 
@@ -56,4 +56,29 @@ The reserved quiet-host run completed with these results on the device above (al
 
 The baseline's scheduling spike remains in the artifact and result; it was not discarded. The processed run stayed within its 33.333 ms render budget for every measured frame. JSON output is `build/color-transform-validation/frames/sustained-metal-measurements.json`; the photographed error distribution is retained alongside it. This is a bounded local measurement, not a long broadcast, multi-source maximum-load or hardware-source endurance qualification.
 
-A **live physical camera color/alpha/framing check remains unperformed**. This qualification neither opens a camera or microphone nor requests TCC grants. Both original issues retain that explicit hardware-source validation requirement.
+## Live physical hardware camera qualification & repair hardening (2026-12-11)
+
+Recorded on branch `feat/finish-outstanding-tasks` (HEAD `34c9200` + working changes) on Apple M3 Max, macOS 27.2.1 (`26B131`), Xcode 27.2 (`27B52`), Swift 6.4.2.
+
+### Missing-LUT same-ID restoration & UI polish
+- **Same-ID relink/replace recovery (#108):** Moved `lutLibrary.sync(ids: lutIDs, library: assetLibrary)` outside `if lutIDs != lastLUTIDs` in `StudioCommandDispatcher.refreshState`, added monotonic `contentRevisions: [AssetID: UInt64]` bumped on `AssetLibraryStore.relink` and `.replace` (with immediate `.unknown` availability reset before async re-probe), tracked `(LibraryAsset, contentRevision)` in `LUTLibraryController.signatures`, guarded `@Published` writes so steady-state sync emits zero spurious `objectWillChange` events, and deferred writing `signatures[id]` until `library.access(for: id)` succeeds (clearing it when access fails).
+- **Automated runtime regression (`color_transform_harness.swift`):** Verified end-to-end import → `.ready(2)` GPU transform → missing file deletion → `.failed` + cleared `LUTTableStore` fallback → same-ID byte-identical `relink` recovery → same-ID `replace` with a distinct 2³ cube → direct access-failure recovery before availability probing → zero spurious `objectWillChange` notifications on steady-state sync.
+- **Inline Before / After previews & Studio typography (#107 AC 3 & #108 AC 1):** Added lightweight off-main 160×90 `ColorTransformPreviewRenderer` side-by-side **Before / After** tiles inside both Chroma Key (green/blue studio plate with transparency checkerboard behind After) and Color LUT (grayscale ramp + portrait tones + color-chart plate reactive to `intensity`, `colorSpace`, `isBypassed`, LUT status, and `loadedGenerations`), updated the stale LUT status copy, and migrated captions in `ColorTransformControlsView.swift` to `.studioTextStyle(.caption).foregroundStyle(.studioSecondary)`.
+
+### Live `FaceTime HD Camera` qualification (`COLOR_HARDWARE_CAMERA=1`)
+Reproduce:
+
+```sh
+COLOR_CORE_TESTS=1 COLOR_HARDWARE_CAMERA=1 zsh apple/scripts/run_color_transform_harness.zsh
+```
+
+- **StreamCore tests:** `ColorTransformTests` passed (7/7 tests in 1 suite).
+- **Hardware capture:** Opened physical **FaceTime HD Camera** (`1F06D5FF-4C76-410E-9770-C04C467C1317`, TCC status `authorized`) via `AVCaptureSession` + `AVCaptureVideoDataOutput` (`32BGRA`), native **1920 × 1080**, 12 warmup frames, real scene luma `0.490 ± 0.242`, live inter-frame temporal mean absolute diff `0.0193`, sampled background color `#746251` at `(230, 129)`.
+- **Shipping Metal `SceneRenderer` verification (`.front` camera framing):**
+  - Whole-stack bypass, Chroma Key bypass, and LUT bypass all matched raw camera output (`maxDiff = 0.00000`).
+  - Chroma Key + 4% feathered source-space garbage mask produced transparent corner (`alpha = 0.0000`) and keyed sampled background patch (`alpha = 0.0000`, full-frame mean alpha `0.1847`), matching analytic background composition (`compositeErr = 0.0020`, `deltaFromRaw = 0.9412`).
+  - Nonlinear 32³ LUT shifted real camera pixels in both `.sRGB` (`meanDiff = 0.0425`) and `.linearSRGB` (`meanDiff = 0.0454`) with clear color-space discrimination (`srgbVsLinearDiff = 0.0365`).
+- **90-frame live render run (45 frames Key + Mask + sRGB LUT, 45 frames Key + Mask + Linear sRGB LUT):**
+  - Captured & rendered **90 / 90 frames, 0 dropped**, Metal backend `Core Image on Metal: Apple M3 Max`.
+  - Per-frame GPU render + destination completion wall time: **mean 6.453 ms**, **p95 10.098 ms**, **p99 15.096 ms**, **max 15.096 ms** (33.333 ms 30fps budget; **0 budget misses**; sampled Core Image kernel mean **0.508 ms**, max **0.640 ms** across 3 samples).
+  - Visual & structured artifacts written to `apple/build/color-transform-validation/frames/`: `camera-before.png`, `camera-keyed.png`, `camera-keyed-composite.png`, `camera-lut.png`, and `hardware-camera-qualification.json` (`qualifiesLiveHardwareCamera: true`).

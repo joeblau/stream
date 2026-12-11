@@ -291,8 +291,10 @@ and signed/sandboxed deployment remain independent qualification work. The
 hardware policy is a conservative ceiling, not a benchmark certificate.
 
 [Stream Deck installation, pairing and development package](../../integrations/stream-deck/README.md)
-uses the same live command catalog and shows authoritative state. Its signed
-helper, hardware models and Marketplace release need their documented checks.
+uses the same live command catalog and shows authoritative state. Automatic
+deep-link pairing, the embedded plugin installer (**Stream → Reinstall Stream
+Deck Plugin…**), hardware models, starter-profile import and Marketplace
+release still need their documented checks.
 
 
 ## Public chat and comment preparation
@@ -332,7 +334,7 @@ A failed preliminary check or lost/sent/cancelled reply leaves remote state unkn
 | Providers | Protocol validation and independent injected publishers; granted-scope YouTube/Twitch account/public-chat HTTP/WebSocket fixtures; Restream public-event fixtures | No live-provider account, ingest, public feed, remote completion or audience acceptance is qualified. Missing approvals/scopes stay gated. |
 | Native interviews | One deliberately admitted camera/screen/audio peer, saved slots/layouts, stereo public-show mix-minus, native Program/ISO files, private messages and addressed microphone holds; explicitly enabled Program/Secondary/Clean video and a separate opt-in public chat return. See [native control](NATIVE_INTERVIEW_CONTROL.md), [recordings](NATIVE_INTERVIEW_PROGRAM_ISO.md), [return audio](NATIVE_GUEST_RETURN_AUDIO.md) and [private holds](NATIVE_GUEST_PANEL_CONTROLS.md). | Conservative feedback-driven bitrate adaptation passes controlled local tests. Natural higher-resolution upshift, deployed TURN/Internet/mobile, long calls, multiple simultaneous guests and signed installation remain open. Controlled routing/decoding and partial-frame recovery pass; the latest raw-track A/V diagnostic exceeded100ms and true render-path qualification remains under review; see [selectable video return](NATIVE_GUEST_RETURN_VIDEO.md) and [public chat return](NATIVE_GUEST_PUBLIC_CHAT.md). Controlled local evidence does not qualify these workloads. |
 | Optional adapters/outputs | Explicit prerequisites, native lifecycle and bounded-frame fixtures; native virtual-camera/microphone source builds | Installed/signed device consumers, NDI/DeckLink/Zoom and physical display/AirPlay behavior remain separate gates. |
-| Controllers and transfer | Shared dispatcher, stable IDs, actual local sockets and profile/package/recovery fixtures; Stream Deck SDK simulation | Physical Stream Deck/Plus, signed helper pairing, native share/editor/picker and VoiceOver flows still need manual qualification. |
+| Controllers and transfer | Shared dispatcher, stable IDs, actual local sockets and profile/package/recovery fixtures; Stream Deck SDK simulation | Physical Stream Deck/Plus, automatic deep-link pairing, embedded plugin reinstall, native share/editor/picker and VoiceOver flows still need manual qualification. |
 
 The supported deployment floor is macOS 14; it is not a certification matrix for every Mac or provider. Reproduce the linked native harnesses and [performance baseline](PERFORMANCE_BASELINE.json) with Mac model, OS/toolchain, profile dimensions and diagnostic output. Export Diagnostics for bounded allowlisted counters/configuration and recent lifecycle events; inspect recording journals for actual track/gap/failure evidence. Do not include credentials or captured media in a support handoff unless deliberately chosen and redacted.
 

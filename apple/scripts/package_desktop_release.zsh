@@ -9,6 +9,12 @@ if [[ "$RELEASE_NOTARIZE" == 1 ]]; then
 fi
 readonly RELEASE_DIR="${STREAM_RELEASE_DIR:-$PWD/build/release}"
 mkdir -p "$RELEASE_DIR"
+# Keep the embedded Elgato Stream Deck plugin package up to date whenever its
+# workspace dependencies are installed locally.
+if [[ -d "../integrations/stream-deck/node_modules" ]] && command -v npm >/dev/null 2>&1; then
+  print "Packaging Stream Deck plugin..."
+  npm --prefix "../integrations/stream-deck" run package
+fi
 xcodegen generate
 readonly RELEASE_ARCH="$(uname -m)"
 xcodebuild -resolvePackageDependencies -project Stream.xcodeproj -scheme Studio \

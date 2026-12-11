@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Audit bundle declarations; --require-signed also audits the shipped signatures."""
 import argparse
+import io
+import json
 import pathlib
 import plistlib
-import json
 import re
+import stat
 import subprocess
 import tempfile
+import zipfile
 
 from desktop_profile_policy import APP_ID, ProfilePolicyError, validate_decoded_profile
 
@@ -46,6 +49,46 @@ required_actions = {
 required_entities = {"StudioAutomationSceneEntity", "StudioAutomationLayerEntity"}
 assert isinstance(intents.get("actions"), dict) and required_actions <= intents["actions"].keys(), "Missing studio App Intents metadata"
 assert isinstance(intents.get("entities"), dict) and required_entities <= intents["entities"].keys(), "Missing stable studio automation entity metadata"
+stream_deck_plugin_dir = "com.joeblau.stream-studio.sdPlugin"
+stream_deck_plugin = app / "Contents/Resources/com.joeblau.stream-studio.streamDeckPlugin"
+assert stream_deck_plugin.is_file() and not stream_deck_plugin.is_symlink(), "Missing or non-regular embedded Stream Deck plugin archive"
+try:
+    plugin_zip = zipfile.ZipFile(stream_deck_plugin)
+except zipfile.BadZipFile as error:
+    raise AssertionError(f"Invalid embedded Stream Deck plugin ZIP: {error}") from error
+with plugin_zip:
+    assert plugin_zip.testzip() is None, "Corrupt embedded Stream Deck plugin ZIP"
+    plugin_entries = plugin_zip.infolist()
+    plugin_names = [entry.filename for entry in plugin_entries]
+    assert len(plugin_names) == len(set(plugin_names)), "Duplicate entries in embedded Stream Deck plugin ZIP"
+    for entry in plugin_entries:
+        name = entry.filename
+        assert "\\" not in name, f"Backslash path in embedded Stream Deck plugin ZIP: {name}"
+        assert name.startswith(stream_deck_plugin_dir + "/") and ".." not in pathlib.PurePosixPath(name).parts, f"Unsafe path in embedded Stream Deck plugin ZIP: {name}"
+        assert not entry.is_dir(), f"Directory entry in regular-file-only Stream Deck plugin ZIP: {name}"
+        entry_type = stat.S_IFMT(entry.external_attr >> 16)
+        assert entry_type in (0, stat.S_IFREG), f"Non-regular entry in embedded Stream Deck plugin ZIP: {name}"
+    manifest_entry = stream_deck_plugin_dir + "/manifest.json"
+    assert manifest_entry in plugin_names, "Missing manifest.json in embedded Stream Deck plugin ZIP"
+    try:
+        plugin_manifest = json.loads(plugin_zip.read(manifest_entry))
+    except json.JSONDecodeError as error:
+        raise AssertionError(f"Invalid manifest.json in embedded Stream Deck plugin ZIP: {error}") from error
+    assert isinstance(plugin_manifest, dict), "Invalid manifest.json object in embedded Stream Deck plugin ZIP"
+    assert plugin_manifest.get("UUID") == "com.joeblau.stream-studio", "Unexpected UUID in embedded Stream Deck plugin manifest"
+    plugin_profiles = plugin_manifest.get("Profiles")
+    assert isinstance(plugin_profiles, list) and len(plugin_profiles) > 0, "Missing Profiles in embedded Stream Deck plugin manifest"
+    for profile_entry in plugin_profiles:
+        assert isinstance(profile_entry, dict) and isinstance(profile_entry.get("Name"), str) and profile_entry["Name"], "Invalid profile entry in embedded Stream Deck plugin manifest"
+        profile_name = profile_entry["Name"]
+        assert "\\" not in profile_name and not profile_name.startswith("/") and ".." not in pathlib.PurePosixPath(profile_name).parts, f"Unsafe profile path in embedded Stream Deck plugin manifest: {profile_name}"
+        bundled_profile = f"{stream_deck_plugin_dir}/{profile_name}.streamDeckProfile"
+        assert bundled_profile in plugin_names, f"Missing referenced Stream Deck profile in plugin ZIP: {bundled_profile}"
+        try:
+            with zipfile.ZipFile(io.BytesIO(plugin_zip.read(bundled_profile))) as profile_zip:
+                assert profile_zip.testzip() is None, f"Corrupt bundled Stream Deck profile ZIP: {bundled_profile}"
+        except zipfile.BadZipFile as error:
+            raise AssertionError(f"Invalid bundled Stream Deck profile ZIP {bundled_profile}: {error}") from error
 assert entitlements.get("com.apple.developer.system-extension.install") is True
 camera = app / "Contents/Library/SystemExtensions/com.joeblau.StreamMac.CameraExtension.systemextension"
 with (camera / "Contents/Info.plist").open("rb") as file:
@@ -139,6 +182,7 @@ architectures = subprocess.check_output(["lipo", "-archs", str(executable)], tex
 print("Desktop bundle and sandbox declarations validated:", architectures)
 print("Guest transport validation hooks are absent from the executable payload.")
 print("All six studio App Intents and both stable-target entities are present in extracted bundle metadata.")
+print("Embedded Stream Deck plugin archive, manifest and bundled starter profiles validated.")
 print("Embedded CMIO camera, matching team/App Group namespace and sandbox declarations validated.")
 print("Embedded browser helper and sandbox declarations validated; production audio route remains gated.")
 if args.require_signed:

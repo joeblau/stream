@@ -36,12 +36,36 @@ jobs:
           cache-dependency-path: integrations/stream-deck/package-lock.json
       - name: Install pinned dependencies
         run: npm ci --ignore-scripts
-      - name: Validate types and native protocol / SDK lifecycle
+      - name: Validate types, starter profiles and native protocol / SDK lifecycle
         run: |
           npm run check
+          npm run profiles:check
           npm test
-      - name: Build universal helper, validate manifest and package
-        run: npm run package
+      - name: Run headless Chrome inspector check when available
+        run: |
+          CHROME_CANDIDATE="${CHROME_BIN:-/Applications/Google Chrome.app/Contents/MacOS/Google Chrome}"
+          if [ -x "$CHROME_CANDIDATE" ]; then
+            CHROME_BIN="$CHROME_CANDIDATE" npm run test:browser
+          else
+            echo "Skipping test:browser: Chrome executable not found at $CHROME_CANDIDATE"
+          fi
+      - name: Build plugin, validate manifest, package and verify installer
+        run: |
+          checked_in="$(mktemp -t stream-deck-installer.XXXXXX)"
+          trap 'rm -f "$checked_in"' EXIT
+          cp installer/com.joeblau.stream-studio.streamDeckPlugin "$checked_in"
+          npm run package
+          cmp -s dist/com.joeblau.stream-studio.streamDeckPlugin installer/com.joeblau.stream-studio.streamDeckPlugin
+          python3 - "$checked_in" dist/com.joeblau.stream-studio.streamDeckPlugin <<'PY'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as checked_in, zipfile.ZipFile(sys.argv[2]) as built:
+              checked_names = sorted(checked_in.namelist())
+              built_names = sorted(built.namelist())
+              assert checked_names == built_names, f"installer/ entries differ from dist/: {set(checked_names) ^ set(built_names)}"
+              mismatches = [name for name in built_names if checked_in.read(name) != built.read(name)]
+              assert not mismatches, f"Checked-in installer archive is stale for: {mismatches}; run npm run package"
+          print("Verified checked-in installer archive contents match dist/ and installer/ is synced.")
+          PY
       - name: Upload development plugin package
         uses: actions/upload-artifact@v4
         with:

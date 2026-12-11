@@ -54,10 +54,11 @@ chat preset and saved-profile targets through the live inspector in your show.
 
 Each Studio Command carries only its command ID. **No projectID is present.**
 Pressing an unbound command is rejected; this is not a wildcard binding. Select
-the action in the live inspector, pair via Keychain if needed, and deliberately
-apply its command to the open project. Runtime icons/titles/tally then reflect
-that project's authoritative state. Open Studio is a separate launch/focus action.
-No command executes merely because a profile is imported, appears, or reconnects.
+the action in the live inspector once the plugin has paired automatically with
+Stream Studio, and deliberately apply its command to the open project. Runtime
+icons/titles/tally then reflect that project's authoritative state. Open
+Studio is a separate launch/focus action. No command executes merely because a
+profile is imported, appears, or reconnects.
 
 The registrations are editable, with `AutoInstall:false` and
 `DontAutoSwitchWhenInstalled:true`. They do not install themselves or change the
@@ -66,19 +67,32 @@ belong in action settings or profile archives.
 
 ## Import and lifecycle qualification still required
 
-1. In a disposable owned Stream Deck configuration, import each exact candidate
-   through the application's supported profile document importer. Record the
-   app/device configuration, actual import outcome and archive hash. Stop if the
-   format is rejected; do not write the private profile store to bypass rejection.
+Partial local observation (2026-12-11, Elgato Stream Deck 7.6.1.23033, configured
+device Stream Deck + `20GBD9901`): opening `stream-15-key.streamDeckProfile` and
+`record-15-key.streamDeckProfile` through Stream Deck presented a modal
+`ESDProfileImportDialog` requiring interactive confirmation (preventing
+unattended batch import; `interview-15-key.streamDeckProfile` was deferred with
+`Another operation is already in progress`). Once confirmed, Stream Deck
+converted both V1 starters into `ProfilesV3/*.sdProfile` (`Version: "3.0"`),
+resolving every imported action to `com.joeblau.stream-studio` v0.1.6.1 with
+exact unbound `commandID` settings (no `projectID`), but clipped both layouts to
+the 4×2 (8-key) Stream Deck + keypad. Full 3-of-3 15-key (`20GAA9901`) import
+acceptance therefore remains `pending` in `provenance.json`.
+
+1. In a disposable owned Stream Deck configuration with a 15-key (`20GAA9901`)
+   target, import all three exact candidates through the application's supported
+   profile document importer. Record the app/device configuration, actual import
+   outcome (all 15/11/15 actions preserved) and archive hash. Stop if the format
+   is rejected; do not write the private profile store to bypass rejection.
 2. Verify unbound keys cannot operate a project; explicitly rebind through the
    live inspector and verify authoritative dispatch/tally, rename/delete,
    independent bindings and disconnect/reconnect. The source suite already
    relaunches the real bundled plugin against owned SDK/native peers with saved
    settings and lost acknowledgements, asserting no replay.
 3. Qualify actual package install/update/uninstall using an owned test namespace
-   and a helper that cannot read real pairing; preserve all unrelated profiles
-   and plugins. The existing CLI link/update/unlink check is development lifecycle
-   evidence, not a substitute for a package installation.
+   isolated from the running Stream Studio loopback port; preserve all unrelated
+   profiles and plugins. The existing CLI link/update/unlink check is development
+   lifecycle evidence, not a substitute for a package installation.
 4. Document the actual supported configurations. Marketplace submission remains
    a separate release action; physical delivery and release signing should be
    reported for their measured scope, not invented as profile-generation gates.

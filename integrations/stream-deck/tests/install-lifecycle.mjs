@@ -37,8 +37,9 @@ try {
   // The fixture must never reach the operator's running Stream or pair with it.
   const pluginScript = path.join(fixture, 'bin/plugin.js');
   const bundled = await readFile(pluginScript, 'utf8');
-  assert(bundled.includes('|| 32145'), 'Fixture could not isolate the Stream port.');
-  await writeFile(pluginScript, bundled.replace('|| 32145', '|| 9'));
+  const portDefault = /\|\|\s*32145/;
+  assert(portDefault.test(bundled), 'Fixture could not isolate the Stream port.');
+  await writeFile(pluginScript, bundled.replace(portDefault, '|| 9'));
   run('validate', fixture, '--no-update-check');
   run('link', fixture); assert(await ownsLink(), 'Official CLI did not link the owned fixture.');
   assert(run('list', '--all').split(/\r?\n/).some(line => line.includes(id)), 'Official CLI did not discover the fixture.');

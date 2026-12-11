@@ -47,24 +47,39 @@ It never opens Stream Deck, reads an operator browser profile or uses Keychain.
 
 `test:install` is an explicit development-link check using the pinned official
 CLI. It copies the built plugin under a random, collision-checked fixture UUID,
-replaces its credential helper with a stub that returns no pairing, validates
-it, links/discovers it, updates and relinks its version, then unlinks it. Cleanup
-removes only the exact verified owned symlink. The original plugin inventory
-must match afterward. It never changes developer mode, imports/switches a
-profile or touches the production plugin's pairing. This is a real supported
-development link/update/unlink test; it is not a signed package-install test.
+isolates its loopback port from `32145` to `9` so it can never reach or pair
+with a running Stream Studio (there is no native credential-helper binary;
+automatic pairing uses Elgato-signed deep links), validates it, links/discovers
+it, updates and relinks its version, then unlinks it. Cleanup removes only the
+exact verified owned symlink. The original plugin inventory must match
+afterward. It never changes developer mode, imports/switches a profile or
+touches the production plugin's pairing. This is a real supported development
+link/update/unlink test; it is not a signed package-install test.
 
-Local results on 2026-10-21: typecheck passed; all 14 protocol/SDK/inspector tests
-passed; the real Chrome test passed and its 320px screenshot was inspected;
-official CLI 1.10.1 validation/packaging passed; the owned development lifecycle
-passed with the original plugin inventory unchanged. The built native helper
-contains both x86_64 and arm64 slices. The package is generated under `dist/`.
+Local results on 2026-12-11 (SDK 3.0.8, Node 24, `@elgato/cli` 1.10.1, macOS
+Stream Deck 7.6.1.23033): `npm run check` passed; all 37 protocol/SDK/inspector/
+profile tests in `npm test` passed; `npm run test:browser` passed with real
+headless Chrome; `npm run profiles:check` passed; `npm run package` passed
+manifest validation, packaged `dist/com.joeblau.stream-studio.streamDeckPlugin`
+and synced `installer/com.joeblau.stream-studio.streamDeckPlugin` (bundled into
+`Stream.app` for **Stream → Reinstall Stream Deck Plugin…**); and `npm run
+test:install` passed official CLI link/discovery/update/unlink with the original
+plugin inventory unchanged. No native helper binary is built or shipped.
 
 ## Requirements still open in #152
 
-Three deterministic stream/record/interview 15-key profile candidates are now
+Three deterministic stream/record/interview 15-key profile candidates are
 bundled and registered. Their public MIT template, reproducibility and package
-contents are checked; actual target-app importer acceptance remains pending.
+contents are checked. On 2026-12-11 against Stream Deck 7.6.1.23033, opening
+`stream-15-key.streamDeckProfile` and `record-15-key.streamDeckProfile` prompted
+a modal `ESDProfileImportDialog` (blocking non-interactive import; queuing
+`interview-15-key.streamDeckProfile` while awaiting confirmation returned
+`Another operation is already in progress`). After interactive confirmation,
+Stream Deck converted both V1 archives into `ProfilesV3/*.sdProfile`
+(`Version: "3.0"`) with resolved `com.joeblau.stream-studio` v0.1.6.1 actions
+and exact unbound `commandID` settings (no `projectID`), but truncated both to
+4×2 (8 keys) on the configured Stream Deck + (`20GBD9901`). Full 3-of-3 15-key
+(`20GAA9901`) import acceptance and hardware verification remain pending.
 Manual editor export is an alternative producer, not an original issue
 requirement. See [profile candidates](profiles/README.md).
 

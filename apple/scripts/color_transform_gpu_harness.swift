@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import Darwin
 import CryptoKit
@@ -59,7 +60,7 @@ enum ColorGPUQualification {
         throw NSError(domain: "ColorGPUQualification", code: 3)
     }
     static func render(_ renderer: SceneRenderer, source: Pixels, effects: SourceEffects, background: CIImage?, videoBackground: Pixels? = nil,
-                       sequence: Int64 = 0, size: CGSize? = nil) throws -> CompositedFrame {
+                       sequence: Int64 = 0, size: CGSize? = nil, cameraPosition: CameraPosition = .back) throws -> CompositedFrame {
         var layer = LayerNode(name: "Photographed source", payload: .camera(.init(deviceID: "fixture-decoded-plate")), transform: .fullscreen)
         layer.effectOverrides = effects
         var layers: [LayerNode] = []
@@ -67,7 +68,7 @@ enum ColorGPUQualification {
         if videoBackground != nil { layers.append(.init(name: "Video background", sourceID: videoBackgroundID, payload: .media(.init(assetIdentifier: "fixture-decoded-background")), transform: .fullscreen)) }
         layers.append(layer)
         let scene = Scene(name: "Metal color qualification", layers: layers)
-        let lookup = SourceFrameLookup(camera: { _ in .init(buffer: source.buffer, position: .back) }, screen: { _ in nil }, media: { key in key == .media(videoBackgroundID) ? videoBackground?.buffer : nil })
+        let lookup = SourceFrameLookup(camera: { _ in .init(buffer: source.buffer, position: cameraPosition) }, screen: { _ in nil }, media: { key in key == .media(videoBackgroundID) ? videoBackground?.buffer : nil })
         let canvas = size ?? CGSize(width: CVPixelBufferGetWidth(source.buffer), height: CVPixelBufferGetHeight(source.buffer))
         guard let result = renderer.render(scene: scene, overlayContext: .empty, canvasSize: canvas,
             frames: lookup, sourcePayloads: videoBackground == nil ? [:] : [videoBackgroundID: .media(.init(assetIdentifier: "fixture-decoded-background"))], scenes: [:], presentationTime: CMTime(value: sequence, timescale: 30),
@@ -116,7 +117,11 @@ enum ColorGPUQualification {
         } else {
             print("NOT RUN: representative-footage and sustained qualification; set COLOR_FOOTAGE_DIRECTORY after running fetch_color_qualification_footage.py")
         }
-        print("NOT QUALIFIED: a live physical camera source was not opened; no camera/microphone/TCC grants were requested")
+        if ProcessInfo.processInfo.environment["COLOR_HARDWARE_CAMERA"] == "1" {
+            try await hardwareCameraQualification(directory: directory, context: context, device: device)
+        } else {
+            print("NOT QUALIFIED: a live physical camera source was not opened; set COLOR_HARDWARE_CAMERA=1 to run physical camera qualification")
+        }
     }
 }
 
@@ -381,5 +386,496 @@ extension ColorGPUQualification {
         struct Report: Codable { let device: String; let hardwareSourceQualified: Bool; let measurements: [Measurement] }
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(Report(device: device.name, hardwareSourceQualified: false, measurements: measurements)).write(to: directory.appendingPathComponent("sustained-metal-measurements.json"))
+    }
+}
+
+extension ColorGPUQualification {
+    private final class LiveCameraDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
+        let continuation: AsyncStream<Pixels>.Continuation
+        init(continuation: AsyncStream<Pixels>.Continuation) { self.continuation = continuation }
+        func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+            guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+            continuation.yield(Pixels(buffer))
+        }
+    }
+
+    private struct HardwareCameraReport: Codable {
+        let metalDevice: String
+        let cameraName: String?
+        let cameraModelID: String?
+        let cameraUniqueID: String?
+        let authorizationStatus: String
+        let status: String
+        let nativeWidth: Int
+        let nativeHeight: Int
+        let warmupFrames: Int
+        let framesCaptured: Int
+        let framesRendered: Int
+        let droppedFrames: Int
+        let sampledKeyHex: String?
+        let rawLumaMean: Double
+        let rawLumaStdDev: Double
+        let temporalMeanAbsDiff: Double
+        let wholeBypassMaxDiff: Double
+        let keyBypassMaxDiff: Double
+        let lutBypassMaxDiff: Double
+        let keyedMaskedCornerAlpha: Double
+        let keyedSampledPatchAlpha: Double
+        let keyedAlphaMean: Double
+        let keyedCompositeError: Double
+        let keyedCompositeDeltaFromRaw: Double
+        let srgbLUTMeanDiff: Double
+        let linearLUTMeanDiff: Double
+        let srgbVsLinearLUTMeanDiff: Double
+        let renderMeanMilliseconds: Double
+        let render95thMilliseconds: Double
+        let render99thMilliseconds: Double
+        let renderMaximumMilliseconds: Double
+        let renderBudgetMisses: Int
+        let kernel: CompositionKernelMetrics?
+        let qualifiesLiveHardwareCamera: Bool
+    }
+
+    static func meanAbsRGBDifference(_ a: [Float], _ b: [Float]) -> Double {
+        let pixels = min(a.count, b.count) / 4
+        guard pixels > 0 else { return 0 }
+        var total = 0.0
+        for i in stride(from: 0, to: pixels * 4, by: 4) {
+            total += Double(abs(a[i] - b[i]) + abs(a[i + 1] - b[i + 1]) + abs(a[i + 2] - b[i + 2])) / 3.0
+        }
+        return total / Double(pixels)
+    }
+
+    static func lumaStats(_ rgba: [Float]) -> (mean: Double, stdDev: Double) {
+        let count = rgba.count / 4
+        guard count > 0 else { return (0, 0) }
+        var sum = 0.0, sumSq = 0.0
+        for i in stride(from: 0, to: count * 4, by: 4) {
+            let y = 0.299 * Double(rgba[i]) + 0.587 * Double(rgba[i + 1]) + 0.114 * Double(rgba[i + 2])
+            sum += y
+            sumSq += y * y
+        }
+        let mean = sum / Double(count)
+        let variance = max(0, sumSq / Double(count) - mean * mean)
+        return (mean, sqrt(variance))
+    }
+
+    static func requestCameraAccessBounded(timeoutSeconds: Double = 5.0) async -> Bool {
+        await withTaskGroup(of: Bool.self) { group in
+            group.addTask { await AVCaptureDevice.requestAccess(for: .video) }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(timeoutSeconds))
+                return false
+            }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+    }
+
+    static func hardwareCameraQualification(directory: URL, context: CIContext, device: MTLDevice) async throws {
+        let initialAuth = AVCaptureDevice.authorizationStatus(for: .video)
+        let authLabel: (AVAuthorizationStatus) -> String = { status in
+            switch status {
+            case .authorized: "authorized"
+            case .notDetermined: "notDetermined"
+            case .denied: "denied"
+            case .restricted: "restricted"
+            @unknown default: "unknown(\(status.rawValue))"
+            }
+        }
+        var effectiveAuth = initialAuth
+        if effectiveAuth == .notDetermined {
+            print("Camera authorization is notDetermined; requesting access with 5s timeout…"); fflush(nil)
+            let granted = await requestCameraAccessBounded(timeoutSeconds: 5.0)
+            effectiveAuth = granted ? .authorized : AVCaptureDevice.authorizationStatus(for: .video)
+        }
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let reportURL = directory.appendingPathComponent("hardware-camera-qualification.json")
+        guard effectiveAuth == .authorized else {
+            let blocked = HardwareCameraReport(
+                metalDevice: device.name, cameraName: nil, cameraModelID: nil, cameraUniqueID: nil,
+                authorizationStatus: authLabel(effectiveAuth), status: "blocked-by-tcc",
+                nativeWidth: 0, nativeHeight: 0, warmupFrames: 0, framesCaptured: 0, framesRendered: 0, droppedFrames: 0,
+                sampledKeyHex: nil, rawLumaMean: 0, rawLumaStdDev: 0, temporalMeanAbsDiff: 0,
+                wholeBypassMaxDiff: 0, keyBypassMaxDiff: 0, lutBypassMaxDiff: 0,
+                keyedMaskedCornerAlpha: 0, keyedSampledPatchAlpha: 0, keyedAlphaMean: 0,
+                keyedCompositeError: 0, keyedCompositeDeltaFromRaw: 0,
+                srgbLUTMeanDiff: 0, linearLUTMeanDiff: 0, srgbVsLinearLUTMeanDiff: 0,
+                renderMeanMilliseconds: 0, render95thMilliseconds: 0, render99thMilliseconds: 0, renderMaximumMilliseconds: 0,
+                renderBudgetMisses: 0, kernel: nil, qualifiesLiveHardwareCamera: false
+            )
+            try encoder.encode(blocked).write(to: reportURL)
+            print("BLOCKED: live physical camera qualification blocked by macOS camera TCC authorization (\(authLabel(effectiveAuth)))")
+            return
+        }
+
+        let discovery = AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.builtInWideAngleCamera, .external],
+            mediaType: .video,
+            position: .unspecified
+        )
+        guard let camera = discovery.devices.first(where: { !$0.isSuspended && $0.localizedName.localizedCaseInsensitiveContains("FaceTime") })
+            ?? discovery.devices.first(where: { !$0.isSuspended }) else {
+            throw NSError(domain: "ColorGPUQualification", code: 20, userInfo: [NSLocalizedDescriptionKey: "No active physical video capture device found"])
+        }
+        print("Live hardware camera: \(camera.localizedName) (model: \(camera.modelID), uid: \(camera.uniqueID))"); fflush(nil)
+
+        let (stream, continuation) = AsyncStream.makeStream(of: Pixels.self, bufferingPolicy: .bufferingNewest(2))
+        let delegate = LiveCameraDelegate(continuation: continuation)
+        let captureQueue = DispatchQueue(label: "stream.color-hardware-camera", qos: .userInteractive)
+        let session = AVCaptureSession()
+        session.beginConfiguration()
+        if session.canSetSessionPreset(.hd1280x720) {
+            session.sessionPreset = .hd1280x720
+        } else if session.canSetSessionPreset(.high) {
+            session.sessionPreset = .high
+        }
+        let input = try AVCaptureDeviceInput(device: camera)
+        try require(session.canAddInput(input), "Cannot attach physical camera input to AVCaptureSession")
+        session.addInput(input)
+        let videoOutput = AVCaptureVideoDataOutput()
+        videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)]
+        videoOutput.alwaysDiscardsLateVideoFrames = true
+        videoOutput.setSampleBufferDelegate(delegate, queue: captureQueue)
+        try require(session.canAddOutput(videoOutput), "Cannot attach AVCaptureVideoDataOutput")
+        session.addOutput(videoOutput)
+        session.commitConfiguration()
+
+        let watchdog = Task {
+            try? await Task.sleep(for: .seconds(20))
+            continuation.finish()
+        }
+        session.startRunning()
+        defer {
+            watchdog.cancel()
+            session.stopRunning()
+            continuation.finish()
+            withExtendedLifetime(delegate) {}
+        }
+
+        // Phase 1: Brief ISP/auto-exposure warmup so we sample real, settled non-blank pixels.
+        var iterator = stream.makeAsyncIterator()
+        var warmupFrames = 0
+        var calibrationSource: Pixels?
+        var nativeWidth = 0
+        var nativeHeight = 0
+        var rawLumaMean = 0.0
+        var rawLumaStdDev = 0.0
+        while warmupFrames < 45 {
+            guard let sample = await iterator.next() else { break }
+            warmupFrames += 1
+            let w = CVPixelBufferGetWidth(sample.buffer)
+            let h = CVPixelBufferGetHeight(sample.buffer)
+            guard w >= 320 && h >= 180 else { continue }
+            if warmupFrames < 12 { continue }
+            let probeImage = CIImage(cvPixelBuffer: sample.buffer).oriented(.upMirrored)
+            let probePixels = read(probeImage, context: context)
+            let stats = lumaStats(probePixels)
+            if stats.mean > 0.015 && stats.stdDev > 0.003 || warmupFrames >= 30 {
+                calibrationSource = try pixels(CIImage(cvPixelBuffer: sample.buffer), context: context)
+                nativeWidth = w
+                nativeHeight = h
+                rawLumaMean = stats.mean
+                rawLumaStdDev = stats.stdDev
+                break
+            }
+        }
+        guard let calibrationSource else {
+            throw NSError(domain: "ColorGPUQualification", code: 21, userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for live hardware camera frames"])
+        }
+        try require(nativeWidth >= 640 && nativeHeight >= 360, "Unexpected native camera dimensions \(nativeWidth)×\(nativeHeight)")
+        try require(rawLumaMean > 0.01 && rawLumaStdDev > 0.002,
+                    "Live camera frame appears blank or flat (luma mean=\(rawLumaMean), stdDev=\(rawLumaStdDev))")
+
+        let bounds = CGRect(x: 0, y: 0, width: nativeWidth, height: nativeHeight)
+        let orientedCalibration = CIImage(cvPixelBuffer: calibrationSource.buffer).oriented(.upMirrored)
+        let orientedRGBA = read(orientedCalibration, context: context)
+
+        // Sample an actual background pixel patch from the live camera frame (avoiding clipped corners).
+        let candidates: [(Int, Int)] = [
+            (nativeWidth * 12 / 100, nativeHeight * 12 / 100),
+            (nativeWidth * 88 / 100, nativeHeight * 12 / 100),
+            (nativeWidth * 12 / 100, nativeHeight * 85 / 100),
+            (nativeWidth * 88 / 100, nativeHeight * 85 / 100)
+        ]
+        var bestCenter = candidates[0]
+        var bestRGB = SIMD3<Double>(0, 1, 0)
+        var bestScore = -1.0
+        for (cx, cy) in candidates {
+            var sum = SIMD3<Double>.zero
+            var count = 0
+            for dy in -8..<8 {
+                for dx in -8..<8 {
+                    let x = min(nativeWidth - 1, max(0, cx + dx))
+                    let y = min(nativeHeight - 1, max(0, cy + dy))
+                    let o = (y * nativeWidth + x) * 4
+                    sum += SIMD3(Double(orientedRGBA[o]), Double(orientedRGBA[o + 1]), Double(orientedRGBA[o + 2]))
+                    count += 1
+                }
+            }
+            let avg = sum / Double(max(1, count))
+            let maxC = max(avg.x, max(avg.y, avg.z))
+            let minC = min(avg.x, min(avg.y, avg.z))
+            let luma = 0.299 * avg.x + 0.587 * avg.y + 0.114 * avg.z
+            let sat = maxC > 0.01 ? (maxC - minC) / maxC : 0
+            // Prefer a well-exposed non-clipped background patch with useful chroma/signal.
+            let exposureScore = 1.0 - abs(luma - 0.5) * 1.4
+            let score = max(0, exposureScore) + sat * 0.5
+            if score > bestScore {
+                bestScore = score
+                bestCenter = (cx, cy)
+                bestRGB = avg
+            }
+        }
+        let sampledKeyHex = String(
+            format: "#%02X%02X%02X",
+            Int((min(1, max(0, bestRGB.x)) * 255).rounded()),
+            Int((min(1, max(0, bestRGB.y)) * 255).rounded()),
+            Int((min(1, max(0, bestRGB.z)) * 255).rounded())
+        )
+        print("Live camera settled (\(nativeWidth)×\(nativeHeight), warmup=\(warmupFrames), luma=\(String(format: "%.3f±%.3f", rawLumaMean, rawLumaStdDev)), sampled bg=\(sampledKeyHex) @ \(bestCenter))"); fflush(nil)
+
+        var chromaKey = ChromaKeySettings()
+        chromaKey.isEnabled = true
+        chromaKey.keyColorHex = sampledKeyHex
+        chromaKey.tolerance = 0.16
+        chromaKey.softness = 0.12
+        chromaKey.spill = 0.5
+        chromaKey.left = 0.04
+        chromaKey.right = 0.04
+        chromaKey.top = 0.04
+        chromaKey.bottom = 0.04
+        chromaKey.maskFeather = 2.0
+        try await warm(chromaKey)
+
+        // Nonlinear 32³ color-grading LUT (warm highlights / cool shadows) to verify real color shift
+        // and sRGB vs linear-sRGB discrimination on live hardware pixels.
+        var gradeRows: [SIMD3<Float>] = []
+        gradeRows.reserveCapacity(32 * 32 * 32)
+        for b in 0..<32 {
+            for g in 0..<32 {
+                for r in 0..<32 {
+                    let rf = Float(r) / 31.0
+                    let gf = Float(g) / 31.0
+                    let bf = Float(b) / 31.0
+                    let outR = min(1, max(0, pow(rf, 0.86) * 0.96 + 0.04))
+                    let outG = min(1, max(0, pow(gf, 1.05) * 0.92 + 0.01))
+                    let outB = min(1, max(0, pow(bf, 1.18) * 0.84 + 0.06))
+                    gradeRows.append(.init(outR, outG, outB))
+                }
+            }
+        }
+        let srgbLUT = try await lut(gradeRows, dimension: 32, intensity: 0.85, colorSpace: .sRGB)
+        let linearLUT = try await lut(gradeRows, dimension: 32, intensity: 0.85, colorSpace: .linearSRGB)
+
+        // Phase 2: Deterministic verification on the real captured hardware frame through SceneRenderer.
+        // Scope each rendered CompositedFrame in autoreleasepool so SceneRenderer's 4-buffer pool
+        // reclaims buffers immediately (matching live per-tick cadence).
+        let bg = CIImage(color: CIColor(red: 0.06, green: 0.42, blue: 0.88)).cropped(to: bounds)
+        let verifyRenderer = SceneRenderer(imageProvider: { _ in bg })
+        try require(verifyRenderer.kernelMetrics.backend.contains("Metal"), "Hardware camera SceneRenderer lacks Metal backend")
+
+        func renderAndRead(_ effects: SourceEffects, saveTo pngURL: URL? = nil) throws -> [Float] {
+            try autoreleasepool {
+                let frame = try render(verifyRenderer, source: calibrationSource, effects: effects, background: bg, size: bounds.size, cameraPosition: .front)
+                guard let buffer = frame.pixelBuffer else {
+                    throw NSError(domain: "ColorGPUQualification", code: 22, userInfo: [NSLocalizedDescriptionKey: "Missing pixelBuffer from SceneRenderer"])
+                }
+                try require(CVPixelBufferGetWidth(buffer) == nativeWidth && CVPixelBufferGetHeight(buffer) == nativeHeight,
+                            "SceneRenderer altered native camera framing dimensions")
+                let ci = CIImage(cvPixelBuffer: buffer)
+                if let pngURL {
+                    try ColorTransformHarness.save(ColorTransformHarness.bytes(ci, context: context, rect: bounds),
+                                                   width: nativeWidth, height: nativeHeight, to: pngURL)
+                }
+                return read(ci, context: context)
+            }
+        }
+
+        let rawPixels = try renderAndRead(.identity, saveTo: directory.appendingPathComponent("camera-before.png"))
+
+        var combinedBypass = SourceEffects()
+        combinedBypass.chromaKey = chromaKey
+        combinedBypass.lut = srgbLUT
+        combinedBypass.isBypassed = true
+        let wholeBypassMaxDiff = Double(maxDifference(rawPixels, try renderAndRead(combinedBypass)))
+        try require(wholeBypassMaxDiff < 0.005, "Whole-stack bypass diverged from raw live camera frame: \(wholeBypassMaxDiff)")
+
+        var keyBypass = SourceEffects(); keyBypass.chromaKey = chromaKey; keyBypass.chromaKey.isBypassed = true
+        let keyBypassMaxDiff = Double(maxDifference(rawPixels, try renderAndRead(keyBypass)))
+        try require(keyBypassMaxDiff < 0.005, "Chroma Key bypass diverged from raw live camera frame: \(keyBypassMaxDiff)")
+
+        var lutBypass = SourceEffects(); lutBypass.lut = srgbLUT; lutBypass.lut.isBypassed = true
+        let lutBypassMaxDiff = Double(maxDifference(rawPixels, try renderAndRead(lutBypass)))
+        try require(lutBypassMaxDiff < 0.005, "LUT bypass diverged from raw live camera frame: \(lutBypassMaxDiff)")
+
+        // Chroma key + garbage mask verification on real camera frame.
+        let keyedImage = ColorTransformRenderer.key(chromaKey, image: orientedCalibration)
+        let keyedRGBA = read(keyedImage, context: context)
+        let cornerX = max(1, nativeWidth / 100)
+        let cornerY = max(1, nativeHeight / 100)
+        let keyedMaskedCornerAlpha = Double(keyedRGBA[(cornerY * nativeWidth + cornerX) * 4 + 3])
+        var patchAlphaSum = 0.0, patchCount = 0
+        for dy in -8..<8 {
+            for dx in -8..<8 {
+                let x = min(nativeWidth - 1, max(0, bestCenter.0 + dx))
+                let y = min(nativeHeight - 1, max(0, bestCenter.1 + dy))
+                patchAlphaSum += Double(keyedRGBA[(y * nativeWidth + x) * 4 + 3])
+                patchCount += 1
+            }
+        }
+        let keyedSampledPatchAlpha = patchAlphaSum / Double(max(1, patchCount))
+        var alphaSum = 0.0
+        for i in stride(from: 3, to: keyedRGBA.count, by: 4) { alphaSum += Double(keyedRGBA[i]) }
+        let keyedAlphaMean = alphaSum / Double(nativeWidth * nativeHeight)
+        try require(keyedMaskedCornerAlpha < 0.02, "Garbage mask did not clear outer border on live camera frame: \(keyedMaskedCornerAlpha)")
+        try require(keyedSampledPatchAlpha < 0.35, "Chroma key did not key sampled live camera background patch: alpha=\(keyedSampledPatchAlpha)")
+        try require(keyedAlphaMean < 0.99, "Chroma key produced no transparency on live camera frame")
+        try ColorTransformHarness.save(
+            ColorTransformHarness.bytes(keyedImage, context: context, rect: bounds),
+            width: nativeWidth, height: nativeHeight, to: directory.appendingPathComponent("camera-keyed.png")
+        )
+
+        var keyEffects = SourceEffects(); keyEffects.chromaKey = chromaKey
+        let keyedCompositePixels = try renderAndRead(keyEffects, saveTo: directory.appendingPathComponent("camera-keyed-composite.png"))
+        let expectedCompositePixels = read(keyedImage.composited(over: bg), context: context)
+        let keyedCompositeError = Double(maxDifference(keyedCompositePixels, expectedCompositePixels))
+        let keyedCompositeDeltaFromRaw = Double(maxDifference(keyedCompositePixels, rawPixels))
+        try require(keyedCompositeError < 0.03, "Live camera SceneRenderer key composite diverged from analytic composite: \(keyedCompositeError)")
+        try require(keyedCompositeDeltaFromRaw > 0.10, "Keyed live camera composite did not reveal background layer: delta=\(keyedCompositeDeltaFromRaw)")
+
+        // sRGB vs Linear sRGB LUT verification on live camera frame.
+        var srgbEffects = SourceEffects(); srgbEffects.lut = srgbLUT
+        var linearEffects = SourceEffects(); linearEffects.lut = linearLUT
+        let srgbLUTPixels = try renderAndRead(srgbEffects, saveTo: directory.appendingPathComponent("camera-lut.png"))
+        let linearLUTPixels = try renderAndRead(linearEffects)
+        let srgbLUTMeanDiff = meanAbsRGBDifference(srgbLUTPixels, rawPixels)
+        let linearLUTMeanDiff = meanAbsRGBDifference(linearLUTPixels, rawPixels)
+        let srgbVsLinearDiff = meanAbsRGBDifference(srgbLUTPixels, linearLUTPixels)
+        try require(srgbLUTMeanDiff > 0.01, "sRGB LUT did not measurably shift live camera color: \(srgbLUTMeanDiff)")
+        try require(linearLUTMeanDiff > 0.01, "Linear sRGB LUT did not measurably shift live camera color: \(linearLUTMeanDiff)")
+        try require(srgbVsLinearDiff > 0.005, "sRGB and linear-sRGB LUTs did not discriminate on live camera pixels: \(srgbVsLinearDiff)")
+
+        // Phase 3: 90 live hardware frames (~3s) through shipping Metal SceneRenderer
+        // (45 frames Chroma Key + garbage mask + sRGB LUT, 45 frames Chroma Key + garbage mask + Linear sRGB LUT).
+        var liveSRGBStack = SourceEffects(); liveSRGBStack.chromaKey = chromaKey; liveSRGBStack.lut = srgbLUT
+        var liveLinearStack = SourceEffects(); liveLinearStack.chromaKey = chromaKey; liveLinearStack.lut = linearLUT
+        let liveRenderer = SceneRenderer(imageProvider: { _ in bg })
+        let targetFrames = 90
+        var framesCaptured = 0
+        var framesRendered = 0
+        var droppedFrames = 0
+        var renderTimesMs: [Double] = []
+        renderTimesMs.reserveCapacity(targetFrames)
+        var previousProbe: [UInt8]?
+        var temporalDiffSum = 0.0
+        var temporalDiffCount = 0
+
+        for index in 0..<targetFrames {
+            guard let liveFrame = await iterator.next() else { break }
+            framesCaptured += 1
+            let w = CVPixelBufferGetWidth(liveFrame.buffer)
+            let h = CVPixelBufferGetHeight(liveFrame.buffer)
+            try require(w == nativeWidth && h == nativeHeight, "Live camera resolution drifted mid-run: \(w)×\(h) vs \(nativeWidth)×\(nativeHeight)")
+
+            let stack = index < targetFrames / 2 ? liveSRGBStack : liveLinearStack
+            let tick = DispatchTime.now().uptimeNanoseconds
+            try autoreleasepool {
+                guard let output = try? render(liveRenderer, source: liveFrame, effects: stack, background: bg,
+                                               sequence: Int64(index), size: bounds.size, cameraPosition: .front),
+                      let outBuffer = output.pixelBuffer else {
+                    droppedFrames += 1
+                    return
+                }
+                CVPixelBufferLockBaseAddress(outBuffer, .readOnly)
+                defer { CVPixelBufferUnlockBaseAddress(outBuffer, .readOnly) }
+                let rowBytes = CVPixelBufferGetBytesPerRow(outBuffer)
+                let heightPx = CVPixelBufferGetHeight(outBuffer)
+                let base = CVPixelBufferGetBaseAddress(outBuffer)!.assumingMemoryBound(to: UInt8.self)
+                let alpha0 = base[3]
+                let alphaLast = base[rowBytes * (heightPx - 1) + 3]
+                try require(alpha0 == 255 && alphaLast == 255, "Live camera composited canvas lost opaque alpha")
+                // Sample a small central strip of live pixels to confirm ongoing sensor variation.
+                let midRow = base.advanced(by: rowBytes * (heightPx / 2))
+                var probe = [UInt8]()
+                probe.reserveCapacity(64)
+                for step in 0..<64 {
+                    let px = (nativeWidth / 4 + step * (nativeWidth / 128)) * 4
+                    probe.append(midRow[px + 1])
+                }
+                if let prev = previousProbe {
+                    let delta = zip(probe, prev).reduce(0.0) { $0 + abs(Double($1.0) - Double($1.1)) / 255.0 } / Double(probe.count)
+                    temporalDiffSum += delta
+                    temporalDiffCount += 1
+                }
+                previousProbe = probe
+                framesRendered += 1
+            }
+            let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - tick) / 1_000_000.0
+            renderTimesMs.append(elapsedMs)
+        }
+
+        try require(framesCaptured == targetFrames && framesRendered == targetFrames && droppedFrames == 0,
+                    "Live camera qualification captured \(framesCaptured)/\(targetFrames), rendered \(framesRendered), dropped \(droppedFrames)")
+        let temporalMeanAbsDiff = temporalDiffCount > 0 ? temporalDiffSum / Double(temporalDiffCount) : 0
+        try require(temporalMeanAbsDiff > 0.0002, "Live camera frames showed zero inter-frame sensor variance (frozen buffer?)")
+
+        renderTimesMs.sort()
+        let renderMean = renderTimesMs.reduce(0, +) / Double(renderTimesMs.count)
+        let renderP95 = renderTimesMs[min(renderTimesMs.count - 1, Int(Double(renderTimesMs.count) * 0.95))]
+        let renderP99 = renderTimesMs[min(renderTimesMs.count - 1, Int(Double(renderTimesMs.count) * 0.99))]
+        let renderMax = renderTimesMs.last ?? 0
+        let budgetMs = 1000.0 / 30.0
+        let budgetMisses = renderTimesMs.filter { $0 > budgetMs }.count
+        let qualifies = framesRendered == targetFrames && droppedFrames == 0 && renderP95 <= budgetMs && liveRenderer.kernelMetrics.backend.contains("Metal")
+
+        let report = HardwareCameraReport(
+            metalDevice: device.name,
+            cameraName: camera.localizedName,
+            cameraModelID: camera.modelID,
+            cameraUniqueID: camera.uniqueID,
+            authorizationStatus: authLabel(effectiveAuth),
+            status: qualifies ? "passed" : "failed-budget",
+            nativeWidth: nativeWidth,
+            nativeHeight: nativeHeight,
+            warmupFrames: warmupFrames,
+            framesCaptured: framesCaptured,
+            framesRendered: framesRendered,
+            droppedFrames: droppedFrames,
+            sampledKeyHex: sampledKeyHex,
+            rawLumaMean: rawLumaMean,
+            rawLumaStdDev: rawLumaStdDev,
+            temporalMeanAbsDiff: temporalMeanAbsDiff,
+            wholeBypassMaxDiff: wholeBypassMaxDiff,
+            keyBypassMaxDiff: keyBypassMaxDiff,
+            lutBypassMaxDiff: lutBypassMaxDiff,
+            keyedMaskedCornerAlpha: keyedMaskedCornerAlpha,
+            keyedSampledPatchAlpha: keyedSampledPatchAlpha,
+            keyedAlphaMean: keyedAlphaMean,
+            keyedCompositeError: keyedCompositeError,
+            keyedCompositeDeltaFromRaw: keyedCompositeDeltaFromRaw,
+            srgbLUTMeanDiff: srgbLUTMeanDiff,
+            linearLUTMeanDiff: linearLUTMeanDiff,
+            srgbVsLinearLUTMeanDiff: srgbVsLinearDiff,
+            renderMeanMilliseconds: renderMean,
+            render95thMilliseconds: renderP95,
+            render99thMilliseconds: renderP99,
+            renderMaximumMilliseconds: renderMax,
+            renderBudgetMisses: budgetMisses,
+            kernel: liveRenderer.kernelMetrics,
+            qualifiesLiveHardwareCamera: qualifies
+        )
+        try encoder.encode(report).write(to: reportURL)
+        try require(qualifies, "Live hardware camera qualification exceeded 33.33ms p95 budget: p95=\(renderP95)ms")
+        print(String(
+            format: "PASS: live physical hardware camera (%@, %dx%d, %d frames, 0 dropped, bg %@): bypass maxDiff=%.5f, key cornerAlpha=%.4f patchAlpha=%.4f compositeErr=%.4f, LUT shift sRGB=%.4f linear=%.4f delta=%.4f, GPU render mean=%.3fms p95=%.3fms p99=%.3fms max=%.3fms (budget 33.33ms, misses=%d, sampled kernel=%.3fms)",
+            camera.localizedName, nativeWidth, nativeHeight, framesRendered, sampledKeyHex,
+            max(wholeBypassMaxDiff, max(keyBypassMaxDiff, lutBypassMaxDiff)),
+            keyedMaskedCornerAlpha, keyedSampledPatchAlpha, keyedCompositeError,
+            srgbLUTMeanDiff, linearLUTMeanDiff, srgbVsLinearDiff,
+            renderMean, renderP95, renderP99, renderMax, budgetMisses,
+            liveRenderer.kernelMetrics.meanMilliseconds ?? -1
+        ))
     }
 }

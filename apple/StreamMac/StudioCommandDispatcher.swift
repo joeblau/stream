@@ -4170,8 +4170,8 @@ final class StudioCommandDispatcher: ObservableObject {
                 let site = "lut/\(id)"
                 if assetLibrary.usage[site]?.contains(id) != true { assetLibrary.noteUsage(of: id, from: site) }
             }
-            lutLibrary.sync(ids: lutIDs, library: assetLibrary)
         }
+        lutLibrary.sync(ids: lutIDs, library: assetLibrary)
         let nextState = StudioState(
             stream: controller.streamState,
             preview: controller.previewState,

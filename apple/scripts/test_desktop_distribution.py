@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Deterministic bundle/signature fixtures for the distribution audit, not signing qualification."""
-import os
+import io
 import json
+import os
 import pathlib
 import plistlib
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from datetime import datetime, timedelta, timezone
 
 SOURCE = pathlib.Path(__file__).resolve().parents[1]
@@ -46,6 +49,7 @@ class DistributionAuditTests(unittest.TestCase):
                 "SetStreamStudioLayerVisibilityIntent"], {}),
             "entities": dict.fromkeys([
                 "StudioAutomationSceneEntity", "StudioAutomationLayerEntity"], {})}))
+        self.write_stream_deck_plugin()
         bin_dir = self.root / "bin"
         bin_dir.mkdir()
         lipo = bin_dir / "lipo"
@@ -106,6 +110,56 @@ sys.stdout.buffer.write(pathlib.Path(sys.argv[4]).read_bytes())
         (path / "Contents/Info.plist").write_bytes(plistlib.dumps(dict(
             CFBundleIdentifier=identifier, CFBundleExecutable=executable, **extra)))
 
+    def valid_profile_bytes(self):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_STORED) as archive:
+            archive.writestr("00000000-0000-0000-0000-000000000001.sdProfile/manifest.json", "{}")
+        return buffer.getvalue()
+
+    def write_stream_deck_plugin(self, manifest=None, profiles=None, extra_entries=None, raw_bytes=None):
+        path = self.app / "Contents/Resources/com.joeblau.stream-studio.streamDeckPlugin"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists() or path.is_symlink():
+            path.unlink()
+        if raw_bytes is not None:
+            path.write_bytes(raw_bytes)
+            return path
+        plugin_dir = "com.joeblau.stream-studio.sdPlugin"
+        if manifest is None:
+            manifest = {
+                "UUID": "com.joeblau.stream-studio",
+                "Profiles": [
+                    {"Name": "profiles/stream-15-key", "DeviceType": 0},
+                    {"Name": "profiles/record-15-key", "DeviceType": 0},
+                    {"Name": "profiles/interview-15-key", "DeviceType": 0},
+                ],
+            }
+        if profiles is None:
+            profile_payload = self.valid_profile_bytes()
+            profiles = {
+                "profiles/stream-15-key.streamDeckProfile": profile_payload,
+                "profiles/record-15-key.streamDeckProfile": profile_payload,
+                "profiles/interview-15-key.streamDeckProfile": profile_payload,
+            }
+        with zipfile.ZipFile(path, "w") as archive:
+            if manifest is not False:
+                manifest_bytes = manifest if isinstance(manifest, bytes) else json.dumps(manifest).encode("utf-8")
+                info = zipfile.ZipInfo(f"{plugin_dir}/manifest.json")
+                info.create_system = 3
+                info.external_attr = (stat.S_IFREG | 0o644) << 16
+                archive.writestr(info, manifest_bytes)
+            for rel, data in profiles.items():
+                info = zipfile.ZipInfo(f"{plugin_dir}/{rel}")
+                info.create_system = 3
+                info.external_attr = (stat.S_IFREG | 0o644) << 16
+                archive.writestr(info, data)
+            for name, kind, data in (extra_entries or []):
+                info = zipfile.ZipInfo(name)
+                info.create_system = 3
+                info.external_attr = (kind | 0o644) << 16
+                archive.writestr(info, data)
+        return path
+
     def profile(self, bundle, identifier, prefix=TEAM):
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         values = {"Platform": ["OSX"], "TeamIdentifier": [TEAM], "ApplicationIdentifierPrefix": [prefix],
@@ -129,6 +183,7 @@ sys.stdout.buffer.write(pathlib.Path(sys.argv[4]).read_bytes())
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("embedded signed entitlements validated", result.stdout)
         self.assertIn("provisioning-profile metadata matches", result.stdout)
+        self.assertIn("Embedded Stream Deck plugin archive, manifest and bundled starter profiles validated.", result.stdout)
         self.assertFalse((self.camera / "Contents/embedded.provisionprofile").exists())
 
     def test_historical_non_team_app_prefix(self):
@@ -211,6 +266,71 @@ sys.stdout.buffer.write(pathlib.Path(sys.argv[4]).read_bytes())
         result = self.audit(signed=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Missing studio App Intents metadata", result.stderr)
+
+    def test_rejects_missing_symlink_or_corrupt_stream_deck_plugin(self):
+        plugin = self.app / "Contents/Resources/com.joeblau.stream-studio.streamDeckPlugin"
+        plugin.unlink()
+        result = self.audit(signed=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Missing or non-regular embedded Stream Deck plugin archive", result.stderr)
+
+        target = self.root / "external.streamDeckPlugin"
+        target.write_bytes(b"not a zip")
+        plugin.symlink_to(target)
+        result = self.audit(signed=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Missing or non-regular embedded Stream Deck plugin archive", result.stderr)
+
+        self.write_stream_deck_plugin(raw_bytes=b"not a valid zip")
+        result = self.audit(signed=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Invalid embedded Stream Deck plugin ZIP", result.stderr)
+
+    def test_rejects_unsafe_entries_in_stream_deck_plugin_zip(self):
+        cases = [
+            ("symlink", ("com.joeblau.stream-studio.sdPlugin/link", stat.S_IFLNK, b"manifest.json"), "Non-regular entry"),
+            ("fifo", ("com.joeblau.stream-studio.sdPlugin/pipe", stat.S_IFIFO, b""), "Non-regular entry"),
+            ("directory", ("com.joeblau.stream-studio.sdPlugin/imgs/", stat.S_IFDIR, b""), "Directory entry"),
+            ("traversal", ("com.joeblau.stream-studio.sdPlugin/../escape.txt", stat.S_IFREG, b"x"), "Unsafe path"),
+            ("backslash", ("com.joeblau.stream-studio.sdPlugin/imgs\\icon.svg", stat.S_IFREG, b"x"), "Backslash path"),
+            ("outside_root", ("other.sdPlugin/manifest.json", stat.S_IFREG, b"{}"), "Unsafe path"),
+        ]
+        for label, extra, message in cases:
+            with self.subTest(case=label):
+                self.write_stream_deck_plugin(extra_entries=[extra])
+                result = self.audit(signed=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+
+    def test_rejects_invalid_stream_deck_manifest_and_missing_profiles(self):
+        self.write_stream_deck_plugin(manifest=False)
+        result = self.audit(signed=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Missing manifest.json in embedded Stream Deck plugin ZIP", result.stderr)
+
+        self.write_stream_deck_plugin(manifest=b"{invalid json")
+        result = self.audit(signed=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Invalid manifest.json in embedded Stream Deck plugin ZIP", result.stderr)
+
+        self.write_stream_deck_plugin(manifest={"UUID": "com.joeblau.stream-studio", "Profiles": []})
+        result = self.audit(signed=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Missing Profiles in embedded Stream Deck plugin manifest", result.stderr)
+
+        self.write_stream_deck_plugin(profiles={"profiles/stream-15-key.streamDeckProfile": self.valid_profile_bytes()})
+        result = self.audit(signed=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Missing referenced Stream Deck profile in plugin ZIP", result.stderr)
+
+        self.write_stream_deck_plugin(profiles={
+            "profiles/stream-15-key.streamDeckProfile": b"not a zip",
+            "profiles/record-15-key.streamDeckProfile": self.valid_profile_bytes(),
+            "profiles/interview-15-key.streamDeckProfile": self.valid_profile_bytes(),
+        })
+        result = self.audit(signed=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Invalid bundled Stream Deck profile ZIP", result.stderr)
 
 
 if __name__ == "__main__":

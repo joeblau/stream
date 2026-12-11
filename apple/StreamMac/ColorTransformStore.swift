@@ -73,43 +73,63 @@ final class LUTTableStore: @unchecked Sendable {
 
 @MainActor final class LUTLibraryController: ObservableObject {
     enum Status: Equatable { case loading, ready(Int), failed(String) }
+    private struct Signature: Equatable {
+        let asset: LibraryAsset
+        let contentRevision: UInt64
+    }
     @Published private(set) var statuses: [AssetID: Status] = [:]
-    private var signatures: [AssetID: LibraryAsset] = [:]
+    @Published private(set) var loadedGenerations: [AssetID: UUID] = [:]
+    private var signatures: [AssetID: Signature] = [:]
     private var generations: [AssetID: UUID] = [:]
     private var latestIDs = Set<AssetID>()
     private var pendingLoads = 0
 
+    private func setStatus(_ status: Status?, for id: AssetID) {
+        if statuses[id] != status { statuses[id] = status }
+    }
+
+    private func setLoadedGeneration(_ generation: UUID?, for id: AssetID) {
+        if loadedGenerations[id] != generation { loadedGenerations[id] = generation }
+    }
+
     func sync(ids: Set<AssetID>, library: AssetLibraryStore) {
         latestIDs = ids
         let allowed = Set(ids.sorted(by: { $0.description < $1.description }).prefix(32))
-        for id in signatures.keys where !allowed.contains(id) {
-            signatures[id] = nil; generations[id] = nil; statuses[id] = nil
+        for id in Array(signatures.keys) where !allowed.contains(id) {
+            signatures[id] = nil; generations[id] = nil
+            setLoadedGeneration(nil, for: id); setStatus(nil, for: id)
             LUTTableStore.shared.set(nil, for: id)
         }
         // Bound source-table memory too; a show may store many unused presets.
         for id in allowed {
             guard let asset = library.asset(withID: id) else {
-                statuses[id] = .failed("LUT asset is missing. Restore it in Assets.")
+                setStatus(.failed("LUT asset is missing. Restore it in Assets."), for: id)
                 signatures[id] = nil; generations[id] = nil
+                setLoadedGeneration(nil, for: id)
                 LUTTableStore.shared.set(nil, for: id)
                 continue
             }
             if case .missing(let reason) = library.availability(of: id) {
-                statuses[id] = .failed("LUT is unavailable: \(reason). Restore it in Assets.")
+                setStatus(.failed("LUT is unavailable: \(reason). Restore it in Assets."), for: id)
                 signatures[id] = nil; generations[id] = nil
+                setLoadedGeneration(nil, for: id)
                 LUTTableStore.shared.set(nil, for: id)
                 continue
             }
-            guard signatures[id] != asset else { continue }
+            let signature = Signature(asset: asset, contentRevision: library.contentRevisions[id] ?? 0)
+            guard signatures[id] != signature else { continue }
             guard pendingLoads < 4 else { continue }
-            signatures[id] = asset
-            let generation = UUID(); generations[id] = generation
             guard let access = library.access(for: id), access.isAccessible else {
-                statuses[id] = .failed("LUT could not be opened. Relink it in Assets.")
+                signatures[id] = nil; generations[id] = nil
+                setLoadedGeneration(nil, for: id)
+                setStatus(.failed("LUT could not be opened. Relink it in Assets."), for: id)
                 LUTTableStore.shared.set(nil, for: id)
                 continue
             }
-            statuses[id] = .loading
+            signatures[id] = signature
+            let generation = UUID(); generations[id] = generation
+            setLoadedGeneration(nil, for: id)
+            setStatus(.loading, for: id)
             LUTTableStore.shared.set(nil, for: id)
             pendingLoads += 1
             Task { [weak self] in
@@ -128,14 +148,20 @@ final class LUTTableStore: @unchecked Sendable {
                 switch result {
                 case .success(let cube):
                     LUTTableStore.shared.set(.init(generation: generation, cube: cube), for: id)
-                    self.statuses[id] = .ready(cube.dimension)
-                case .failure(let error): self.statuses[id] = .failed(String(describing: error))
+                    self.setLoadedGeneration(generation, for: id)
+                    self.setStatus(.ready(cube.dimension), for: id)
+                case .failure(let error):
+                    self.setLoadedGeneration(nil, for: id)
+                    self.setStatus(.failed(String(describing: error)), for: id)
                 }
                 self.sync(ids: self.latestIDs, library: library)
             }
         }
-        for id in ids where !allowed.contains(id) { statuses[id] = .failed("A show can load up to 32 LUT assets at once.") }
-        for id in statuses.keys where !ids.contains(id) { statuses[id] = nil }
+        for id in ids where !allowed.contains(id) {
+            setStatus(.failed("A show can load up to 32 LUT assets at once."), for: id)
+        }
+        for id in Array(statuses.keys) where !ids.contains(id) { setStatus(nil, for: id) }
+        for id in Array(loadedGenerations.keys) where !ids.contains(id) { setLoadedGeneration(nil, for: id) }
     }
 }
 

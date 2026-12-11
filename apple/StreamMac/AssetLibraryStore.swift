@@ -53,6 +53,9 @@ final class AssetLibraryStore: ObservableObject {
     let fileChanges = PassthroughSubject<Set<AssetID>, Never>()
     /// The latest probe result per asset (`.unknown` before the first probe).
     @Published private(set) var availability: [AssetID: AssetAvailability] = [:]
+    /// Monotonic per-asset content revision bumped on repair (`relink` / `replace`),
+    /// so consumers reload even when a repair restores byte-identical content under the same ID.
+    private(set) var contentRevisions: [AssetID: UInt64] = [:]
     /// Usage site key → referenced asset IDs (the document's usage map).
     @Published private(set) var usage: [String: [AssetID]] {
         didSet { scheduleAutosave() }
@@ -291,6 +294,8 @@ final class AssetLibraryStore: ObservableObject {
                                                    isDirectory: asset.kind == .folder,
                                                    byteSizeFallback: nil)
         assets[index] = asset
+        contentRevisions[id, default: 0] &+= 1
+        availability[id] = .unknown
         refreshAvailability(of: id)
         return true
     }
@@ -327,6 +332,8 @@ final class AssetLibraryStore: ObservableObject {
                                                        isDirectory: false,
                                                        byteSizeFallback: nil)
             assets[index] = asset
+            contentRevisions[id, default: 0] &+= 1
+            availability[id] = .unknown
             refreshAvailability(of: id)
             return true
         }
@@ -372,6 +379,8 @@ final class AssetLibraryStore: ObservableObject {
                                                    isDirectory: isDirectory,
                                                    byteSizeFallback: nil)
         assets[index] = asset
+        contentRevisions[id, default: 0] &+= 1
+        availability[id] = .unknown
         refreshAvailability(of: id)
         return true
     }
@@ -398,6 +407,7 @@ final class AssetLibraryStore: ObservableObject {
         }
         assets.removeAll { $0.id == id }
         availability.removeValue(forKey: id)
+        contentRevisions.removeValue(forKey: id)
         var document = currentDocument()
         for site in document.usageSites(of: id) {
             document.removeUsage(site: site, assetID: id)

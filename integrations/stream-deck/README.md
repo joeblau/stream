@@ -2,7 +2,7 @@
 
 A first-party macOS plugin for Stream Studio's version 1 [local control protocol](../../apple/docs/LOCAL_CONTROL_IPC.md). One authenticated loopback connection serves every visible action on every connected device. Commands use the studio's current capabilities and shared dispatcher; keys display state acknowledged by the studio.
 
-Requirements: macOS 14 or later, Stream Deck 7.1 or later, and a Stream Studio build with automatic Stream Deck pairing. The plugin uses the official Elgato SDK 3.0.1 and the Node 24 runtime bundled with Stream Deck. It supports keypad actions and Plus encoder actions. Device delivery and profile import acceptance are reported separately from the SDK protocol checks.
+Requirements: macOS 14 or later, Stream Deck 7.1 or later, and a Stream Studio build with automatic Stream Deck pairing. The plugin uses the official Elgato SDK 3.0.8 and the Node 24 runtime bundled with Stream Deck, with no separate native Keychain helper binary. It supports keypad actions and Plus encoder actions. Device delivery and profile import acceptance are reported separately from the SDK protocol checks.
 
 ## Install and connect
 
@@ -11,7 +11,7 @@ Requirements: macOS 14 or later, Stream Deck 7.1 or later, and a Stream Studio b
 3. In Stream Deck, open **Keys → Stream Studio** and drag an action such as **Show Last Comment** or **Run Scene** onto a key. Fixed actions bind themselves; **Run Scene** and the music actions ask which scene or playlist.
 4. Add **Open Studio** to launch or focus the native studio window using macOS Launch Services.
 
-How it connects: the plugin asks Stream over loopback (`127.0.0.1:32145`) to pair. Stream sends a one-time code only to the running, Elgato-signed Stream Deck app, as `streamdeck://plugins/message/com.joeblau.stream-studio/pair?code=…`, without bringing Stream Deck forward. Stream Deck routes it to the plugin, which returns the code on the same connection and receives its token. Another local process that asks never sees the code, and the token never appears in a URL or log. Stream keeps the token in its Keychain and reuses one **Stream Deck** client; the plugin keeps it only in memory and pairs again after it restarts.
+How it connects: there is no separate native credential or Keychain helper binary. The plugin asks Stream over loopback (`127.0.0.1:32145`) to pair. Stream sends a one-time code only to the running, Elgato-signed Stream Deck app, as `streamdeck://plugins/message/com.joeblau.stream-studio/pair?code=…`, without bringing Stream Deck forward. Stream Deck routes it to the plugin, which returns the code on the same connection and receives its token. Another local process that asks never sees the code, and the token never appears in a URL or log. Stream stores the paired client token in its own Keychain and reuses one **Stream Deck** client; the plugin keeps the token only in memory and pairs again automatically after it restarts.
 
 To disconnect Stream Deck, turn off **Connect Stream Deck Automatically** in Stream Settings › Controllers. That revokes its client and refuses new pairing requests. Revoking the **Stream Deck** client (Settings › Controllers › Paired Clients) while the switch is on only resets it: the plugin pairs again.
 
@@ -49,7 +49,7 @@ npm test
 npm run package
 ```
 
-Dependencies and tooling are pinned in `package-lock.json`. The build bundles the official SDK. It generates the original icons and runtime license notices. `npm run package` builds, validates with Elgato's CLI, and creates the `.streamDeckPlugin` artifact in `dist/`. The source tree excludes binaries, dependencies, packages, credentials, and generated logs.
+Dependencies and tooling are pinned in `package-lock.json`. The build bundles the official SDK 3.0.8, generates the original icons and runtime license notices, and removes any legacy helper binary. `npm run package` builds, validates with Elgato's CLI, creates `dist/com.joeblau.stream-studio.streamDeckPlugin`, verifies its bundled starter profiles and license notice, and copies the archive to `installer/com.joeblau.stream-studio.streamDeckPlugin` for embedding in `Stream.app` (**Stream → Reinstall Stream Deck Plugin…**). The source tree excludes built binaries, dependencies, `dist/` packages, credentials, and generated logs.
 
 `npm test` exercises the production native client over actual TCP sockets and the bundled plugin against a simulated Stream Deck WebSocket service. It verifies discovery/rename/delete/project changes, paused/countdown and connection feedback, incompatible responses, no replay on reconnect, independent keypad and Plus instances, held suppression, tick batching/shared-channel deltas, press/touch, overlay browse-before-activation with global tally, safe settings, page removal, and device removal. The actual inspector script also runs against a DOM/WebSocket fixture to verify missing-resource states and draft editing during live updates. The plugin fixtures play Stream's side of automatic pairing, including the deep-linked code, on an isolated port, so they never reach a running Stream. `apple/scripts/run_studio_local_control_harness.zsh` also checks native value/delta/PDF/marker arguments and rejection through actual Network sockets. `apple/scripts/run_studio_deck_native_harness.zsh` builds the real studio source graph and verifies staged layer/group commands, native gain/mute, and queued-comment Show/Take/Hide feedback without starting outputs.
 
@@ -65,7 +65,7 @@ The development package is installable and passes the official manifest validato
 
 To package by hand, build first, then use `npx streamdeck validate com.joeblau.stream-studio.sdPlugin` and `npx streamdeck pack com.joeblau.stream-studio.sdPlugin --output dist --force`. Exported profiles carry stable bindings only; importing into another project requires explicit rebinding.
 
-Remaining #152 criteria: actual starter-profile import acceptance and package install/update/uninstall/configuration qualification. Generation and protocol tests alone do not close the issue.
+Remaining #152 criteria: full 15-key (`20GAA9901`) starter-profile import acceptance across all three bundled profiles (Stream Deck 7.6.1.23033 requires interactive `ESDProfileImportDialog` confirmation and clipped `stream-15-key` and `record-15-key` to 4×2 on a Stream Deck + `20GBD9901`) and actual package install/update/uninstall/configuration qualification. Generation and protocol tests alone do not close the issue.
 
 Scene and destination/event transport behavior, explicit multi-actions, native ending confirmation, and receipt meanings are described in [Transport actions](docs/transport-actions.md).
 ## Guest, comment, profile and audience controls (D07)
