@@ -11,39 +11,40 @@ struct ShowRundownPanelView: View {
 
     var body: some View {
         DisclosureGroup(isExpanded: $expanded) {
-            VStack(alignment: .leading, spacing: 8) {
-                transport
-                if runtime.playback.current != nil {
-                    Text("Now: \(name(runtime.playback.current?.sceneID))")
-                    Text("Next: \(name(runtime.playback.next?.sceneID))")
-                        .foregroundStyle(.secondary)
-                    if let remaining = runtime.remaining {
-                        Text(remaining.formatted(.number.precision(.fractionLength(1))) + " seconds remaining")
-                            .monospacedDigit()
-                    } else { Text("Waiting for media end or Skip").foregroundStyle(.secondary) }
-                }
-                if let error = runtime.lastError {
-                    Text(error).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
-                }
-                ScrollView {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    transport
+                    if runtime.playback.current != nil {
+                        Text("Now: \(name(runtime.playback.current?.sceneID))")
+                        Text("Next: \(name(runtime.playback.next?.sceneID))")
+                            .foregroundStyle(.secondary)
+                        if let remaining = runtime.remaining {
+                            Text(remaining.formatted(.number.precision(.fractionLength(1))) + " seconds remaining")
+                                .monospacedDigit()
+                        } else { Text("Waiting for media end or Skip").foregroundStyle(.secondary) }
+                    }
+                    if let error = runtime.lastError {
+                        Text(error).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                    }
                     LazyVStack(alignment: .leading, spacing: 6) {
                         ForEach(Array(runtime.document.entries.enumerated()), id: \.element.id) { index, entry in
                             cueRow(entry, index: index)
                         }
                     }
-                }.frame(maxHeight: 230)
-                HStack {
-                    Button("Add Selected Scene", systemImage: "plus") {
-                        guard let scene = sceneStore.selected else { return }
-                        update { $0.entries.append(ShowRundownEntry(cue: RundownCue(sceneID: scene.id.rawValue))) }
-                    }.disabled(runtime.document.entries.count >= 500)
-                    Spacer()
-                }
-                Toggle("Loop", isOn: Binding(get: { runtime.document.loop }, set: { value in update { $0.loop = value } }))
-                Text("Editing stops playback. A manual Take pauses the rundown. Staged edits are preserved.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }.font(.caption)
-            .padding(.top, 6)
+                    HStack {
+                        Button("Add Selected Scene", systemImage: "plus") {
+                            guard let scene = sceneStore.selected else { return }
+                            update { $0.entries.append(ShowRundownEntry(cue: RundownCue(sceneID: scene.id.rawValue))) }
+                        }.disabled(runtime.document.entries.count >= 500)
+                        Spacer()
+                    }
+                    Toggle("Loop", isOn: Binding(get: { runtime.document.loop }, set: { value in update { $0.loop = value } }))
+                    Text("Editing stops playback. A manual Take pauses the rundown. Staged edits are preserved.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }.font(.caption)
+                .padding(.top, 6)
+            }
+            .frame(height: runtime.document.entries.isEmpty ? 150 : 230)
         } label: {
             HStack {
                 Label("Rundown", systemImage: "list.number")

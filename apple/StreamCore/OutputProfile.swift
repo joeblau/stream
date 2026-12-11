@@ -217,8 +217,8 @@ public struct OutputCapabilities: Equatable, Sendable {
     /// The highest resolution tier the configured destination accepts.
     public static func destinationTier(for proto: StreamProtocol) -> ResolutionTier {
         switch proto {
-        // Traditional and enhanced RTMP ingests (Restream, Twitch, YouTube)
-        // document 1080p as their maximum accepted resolution.
+        // Conservative defaults for unidentified ingests. Studio destination
+        // profiles can supply provider-specific limits, including 4K RTMPS.
         case .rtmp, .rtmps, .whip: return .fullHD1080
         case .srt: return .uhd4K
         }

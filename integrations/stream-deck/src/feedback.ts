@@ -1,3 +1,4 @@
+import glyphs from "./action-icons.json" with { type: "json" };
 import type { Capability, Snapshot } from "./studio-client.js";
 export type Binding = { commandID?: string; projectID?: string; text?: string };
 export type KeyFeedback = { title: string; badge: string; color: string; unavailable: boolean };
@@ -177,7 +178,16 @@ function escapeXML(value: string): string {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 }
 export function keyImage(value: KeyFeedback): string {
-  const warning = value.unavailable ? '<text x="72" y="28" text-anchor="middle" fill="#ffcf8d" font-family="sans-serif" font-size="10" font-weight="bold">UNAVAILABLE</text>' : "";
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144"><rect width="144" height="144" rx="16" fill="${value.color}"/><rect x="10" y="10" width="124" height="124" rx="10" fill="none" stroke="#e1edf4" stroke-width="3"/>${warning}<text x="72" y="56" text-anchor="middle" fill="#ffffff" font-family="sans-serif" font-size="${value.badge.length > 10 ? 12 : 17}" font-weight="bold">${escapeXML(value.badge)}</text></svg>`;
+  const warning = value.unavailable && value.badge !== "UNAVAILABLE"
+    ? '<text x="72" y="28" fill="#dfba86" font-size="11">UNAVAILABLE</text>' : "";
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" text-anchor="middle" font-family="sans-serif"><rect width="144" height="144" fill="black"/>${warning}<circle cx="72" cy="45" r="4" fill="${value.color}"/><text x="72" y="72" fill="white" font-size="${value.badge.length > 10 ? 13 : 18}" font-weight="600">${escapeXML(value.badge)}</text></svg>`;
+  return `data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`;
+}
+
+export function actionImage(name: string, value: KeyFeedback): string {
+  const path = glyphs[name as keyof typeof glyphs] ?? glyphs.command;
+  const active = ["MUTED", "SLOT PGM", "PLAYING"].includes(value.badge);
+  const stroke = active ? (value.badge === "PLAYING" ? "#83dda0" : "#ff7979") : value.unavailable ? "#b8b8b8" : "white";
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 72 72"><rect width="72" height="72" fill="black"/><path transform="translate(18 10) scale(1.5)" d="${path}" fill="none" stroke="${stroke}" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/></svg>`;
   return `data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`;
 }

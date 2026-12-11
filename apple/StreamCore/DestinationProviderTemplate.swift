@@ -117,12 +117,14 @@ public enum DestinationProviderTemplate: String, CaseIterable, Codable, Sendable
             return StreamDestination(name: name, transport: selected, isEnabled: false,
                                      providerTemplateID: rawValue)
         }
+        let ceiling = self == .restream ? OutputCapabilities.ResolutionTier.uhd4K : .fullHD1080
         let portrait = self == .instagram || self == .tiktok
         let profile = OutputProfile(canvasWidth: portrait ? 720 : 1280, canvasHeight: portrait ? 1280 : 720, frameRate: 30)
         return StreamDestination(name: name, transport: selected, isEnabled: false, followsProgramProfile: false,
             outputProfile: profile, videoCodec: .h264, videoBitrate: self == .amazonLive ? 2_800_000 : (self == .x ? 9_000_000 : 4_000_000),
             audioBitrate: 128_000,
-            ingestLimits: .init(source: .customOverride, maxWidth: 1920, maxHeight: 1080, maxFrameRate: 30,
+            ingestLimits: .init(source: .customOverride, maxWidth: ceiling.longEdge, maxHeight: ceiling.shortEdge,
+                                maxFrameRate: self == .restream ? 60 : 30,
                                 codecs: [.h264], maxKeyframeSeconds: self == .x ? 3 : 2, maxAudioBitrate: 128_000),
             keyframeSeconds: self == .x ? 3 : 2, providerTemplateID: rawValue)
     }

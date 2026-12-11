@@ -560,16 +560,26 @@ import Foundation
                 self.setMediaDeadline(peer, after: self.negotiationTimeout, epoch: current)
                 let queued = peer.incoming; peer.incoming.removeAll(); peer.incomingBytes = 0
                 for (signal, _) in queued { self.accept(signal, peer: peer) }
-                peer.expiry = Task { [weak self] in
-                    try? await Task.sleep(for: .seconds(max(0, relay.expires.timeIntervalSince(self?.clock() ?? Date()))))
-                    guard !Task.isCancelled, let self, self.epoch == current, self.peers[id] === peer else { return }
-                    self.failPeer(id, .expired)
-                }
+                self.schedulePeerExpiry(peer, id: id, expires: relay.expires, epoch: current)
             } catch {
                 if self.epoch == current, self.peers[id] === peer { self.failPeer(id, self.safe(error)) }
             }
         }
         return true
+    }
+    private func schedulePeerExpiry(_ peer: Peer, id: UUID, expires: Date, epoch current: UUID) {
+        peer.expiry?.cancel()
+        peer.expiry = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(max(0, expires.timeIntervalSince(self?.clock() ?? Date()))))
+            guard !Task.isCancelled, let self, self.epoch == current, self.peers[id] === peer else { return }
+            // If fresh TURN credentials were already obtained before this deadline,
+            // extend the peer's expiry instead of terminating an active guest call.
+            if let latest = self.relay, latest.expires > expires {
+                self.schedulePeerExpiry(peer, id: id, expires: latest.expires, epoch: current)
+                return
+            }
+            self.failPeer(id, .expired)
+        }
     }
     private func media(_ event: NativeInterviewMediaEvent, id: UUID, context: NativeInterviewPeerLease) {
         guard let peer = peers[id], peer.context == context, snapshot.phase == .connected else { return }
@@ -685,6 +695,9 @@ import Foundation
         let value = try await task.value; try requireCurrent(current)
         guard value.expires > clock(), value.refreshAt > clock() else { throw NativeInterviewError.expired }
         relay = value
+        for (peerID, activePeer) in peers where activePeer.host != nil {
+            schedulePeerExpiry(activePeer, id: peerID, expires: value.expires, epoch: current)
+        }
         relayRefreshTask?.cancel()
         relayRefreshTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(max(0, value.refreshAt.timeIntervalSince(self?.clock() ?? Date()))))

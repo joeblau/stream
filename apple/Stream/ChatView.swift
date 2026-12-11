@@ -5,6 +5,7 @@ import SwiftUI
 /// Settings sheet (`SettingsView.chatSection`); this view only renders the feed.
 struct ChatFeedView: View {
     var chat: RestreamChat
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// Whether the feed is currently parked at the bottom. Gates the animated
     /// auto-follow so new messages only pull the view down when the user is already
@@ -88,7 +89,7 @@ struct ChatFeedView: View {
             // The newest ID keeps changing after the bounded history reaches 500 rows.
             .onChange(of: chat.messages.last?.id) {
                 guard isAtBottom, let last = chat.messages.last else { return }
-                withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo(last.id, anchor: .bottom) }
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) { proxy.scrollTo(last.id, anchor: .bottom) }
             }
         }
     }
@@ -109,7 +110,7 @@ private struct MessageBubble: View {
                     .font(.footnote)
                     .fontWeight(.semibold)
                 if let platform = message.platform, !platform.isEmpty {
-                    Text(platform.capitalized)      // "youtube" -> "Youtube"
+                    Text(Self.displayPlatformName(platform))
                 }
             }
             .font(.caption)
@@ -129,6 +130,22 @@ private struct MessageBubble: View {
         // Fold the whole line into ONE VoiceOver stop: "Ada on twitch: hello there".
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilityLabel)
+    }
+
+    private static func displayPlatformName(_ raw: String) -> String {
+        switch raw.lowercased() {
+        case "youtube": "YouTube"
+        case "twitch": "Twitch"
+        case "kick": "Kick"
+        case "x", "twitter": "X"
+        case "tiktok": "TikTok"
+        case "linkedin": "LinkedIn"
+        case "facebook": "Facebook"
+        case "dlive": "DLive"
+        case "discord": "Discord"
+        case "rumble": "Rumble"
+        default: raw.capitalized
+        }
     }
 
     // "Ada on twitch: hello there" — platform woven in only when present.

@@ -12,10 +12,8 @@ private struct RecordingSessionGroup: Identifiable {
 /// deliberate local controls, never a second required production window.
 struct RecordingLibraryView: View {
     @ObservedObject var recorder: RecordingController
-    var openRequest: Binding<Bool>? = nil
     let addMarker: (String) -> Void
     @StateObject private var model = RecordingLibraryModel()
-    @State private var presented = false
     @State private var selected: URL?
     @State private var player: AVPlayer?
     @State private var markerTitle = ""
@@ -31,17 +29,10 @@ struct RecordingLibraryView: View {
     private var selectedEntry: RecordingLibraryEntry? { model.entries.first { $0.url == selected } }
 
     var body: some View {
-        Button("Recording Library", systemImage: "film.stack") { presented.toggle() }
-            .labelStyle(.iconOnly)
-            .help("Recording library, markers, and clip export")
-            .onChange(of: openRequest?.wrappedValue ?? false, initial: true) { _, requested in
-                if requested { presented = true; openRequest?.wrappedValue = false }
-            }
-            .studioPopover(isPresented: $presented, arrowEdge: .bottom) {
-                library
-                    .task { await reload() }
-                    .onDisappear { player?.pause(); player = nil }
-            }
+        library
+            .task(id: recorder.context) { await reload() }
+            .onChange(of: selected) { _, _ in selectRecording() }
+            .onDisappear { player?.pause() }
     }
 
     private var library: some View {
@@ -59,7 +50,10 @@ struct RecordingLibraryView: View {
                     Button("Add Marker", systemImage: "bookmark") { createMarker() }
                 }
             }
-            HStack(alignment: .top, spacing: 12) {
+            if let entry = selectedEntry {
+                Button("All Recordings", systemImage: "chevron.backward") { selected = nil }
+                ScrollView { detail(entry).frame(maxWidth: .infinity, alignment: .leading) }
+            } else {
                 List(selection: $selected) {
                     ForEach(groups) { group in
                         Section {
@@ -73,32 +67,17 @@ struct RecordingLibraryView: View {
                         }
                     }
                 }
-                .frame(width: 315, height: 430)
                 .overlay {
                     if model.loading { ProgressView() }
                     else if model.entries.isEmpty { Text("No recordings in this view.").foregroundStyle(.secondary) }
-                }
-                .onChange(of: selected) { _, _ in selectRecording() }
-                .onChange(of: recorder.context) { _, _ in selected = nil; selectRecording() }
-                if let entry = selectedEntry {
-                    ScrollView { detail(entry) }.frame(width: 385, height: 430, alignment: .topLeading)
-                } else {
-                    Text("Select a recording to inspect its media, markers, and recovery status.")
-                        .foregroundStyle(.secondary)
-                        .frame(width: 385, height: 430)
                 }
             }
             if let error = accessError ?? model.error {
                 Text(error).font(.caption).foregroundStyle(.orange).textSelection(.enabled)
             }
-            HStack {
-                Text(recorder.folderLabel).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                Spacer()
-                Button("Done") { presented = false }
-            }
+            Text(recorder.folderLabel).font(.caption).foregroundStyle(.secondary).lineLimit(1)
         }
-        .padding(16)
-        .frame(width: 740)
+        .padding(12)
     }
 
     @ViewBuilder private func detail(_ entry: RecordingLibraryEntry) -> some View {
@@ -121,9 +100,9 @@ struct RecordingLibraryView: View {
                 TextField("Start", value: $clipStart, format: .number).frame(width: 65)
                 Text("to").font(.caption)
                 TextField("End", value: $clipEnd, format: .number).frame(width: 65)
-                Button(model.exporting ? "Exporting…" : "Export Clip…") { saveClip(entry) }
-                    .disabled(!entry.canExport || model.exporting)
             }
+            Button(model.exporting ? "Exporting…" : "Export Clip…") { saveClip(entry) }
+                .disabled(!entry.canExport || model.exporting)
             ScrollView {
                 VStack(alignment: .leading, spacing: 4) {
                     ForEach(entry.markers) { marker in

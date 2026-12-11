@@ -61,6 +61,16 @@ public struct StreamDestination: Codable, Equatable, Identifiable, Sendable {
         providerTemplateID.flatMap(DestinationProviderTemplate.init(rawValue:))
     }
 
+    public var effectiveIngestLimits: DestinationIngestLimits {
+        if let ingestLimits { return ingestLimits }
+        var limits = DestinationIngestLimits.conservative(for: transport)
+        if providerTemplate == .restream, DestinationProviderTemplate.restream.transports.contains(transport) {
+            limits.maxWidth = OutputCapabilities.ResolutionTier.uhd4K.longEdge
+            limits.maxHeight = OutputCapabilities.ResolutionTier.uhd4K.shortEdge
+        }
+        return limits
+    }
+
     public var codecNotice: String? {
         if !transport.supports(videoCodec) {
             return "\(transport.displayName) does not support \(videoCodec.displayName). Choose H.264."
@@ -174,7 +184,7 @@ public enum DestinationValidator {
         if profile.frameRate > capabilities.hardwareMaxFrameRate {
             errors.append("This Mac's estimated hardware limit is \(capabilities.hardwareMaxFrameRate) fps.")
         }
-        let limits = destination.ingestLimits ?? .conservative(for: destination.transport)
+        let limits = destination.effectiveIngestLimits
         errors += limits.errors(profile: profile, codec: destination.videoCodec,
                                 keyframeSeconds: destination.keyframeSeconds ?? 2, audioBitrate: destination.audioBitrate)
         if let template = destination.providerTemplate, !template.transports.contains(destination.transport) {

@@ -1,3 +1,4 @@
+import Accelerate
 import AVFoundation
 import Combine
 import CoreMedia
@@ -8,8 +9,7 @@ private let audioInputLog = Logger(subsystem: "com.joeblau.StreamMac", category:
 
 /// Captures the microphone(s) with `AVCaptureSession` + `AVCaptureAudioDataOutput`
 /// (macOS has no `AVAudioSession`), forwards LPCM `CMSampleBuffer`s to the
-/// audio engine, enumerates audio input devices, and publishes a smoothed
-/// 0...1 RMS meter level at ~10 Hz for SwiftUI.
+/// audio engine, enumerates audio input devices, and meters each input on its sample queue.
 ///
 /// A05 (issue #84): beyond the DEFAULT microphone (the `.microphone(deviceUID:
 /// nil)` channel — `start()`/`start(device:)` below, unchanged), any number of
@@ -33,8 +33,6 @@ private let audioInputLog = Logger(subsystem: "com.joeblau.StreamMac", category:
 /// never substituted silently (relink is the explicit settings/mixer path).
 @MainActor
 final class MacAudioInput: ObservableObject {
-    /// Smoothed 0...1 microphone level. Published on change only, at ~10 Hz.
-    @Published private(set) var level: Float = 0
     /// Audio capture devices from the most recent `refreshDevices()`.
     @Published private(set) var devices: [AVCaptureDevice] = []
     /// Human-readable description of the last start failure (missing device,
@@ -60,8 +58,6 @@ final class MacAudioInput: ObservableObject {
     /// A05: per-device start/configuration failures, by device UID.
     @Published private(set) var additionalInputErrors: [String: String] = [:]
 
-    /// Called with each microphone sample buffer, hopped to the main actor.
-    var onMicSample: ((CMSampleBuffer) -> Void)?
     /// A01 (issue #82): real-time mic hand-off that fires DIRECTLY on the
     /// capture sample queue — no main-actor hop — so the audio engine's
     /// format conversion and insert chain never run on the main thread.
@@ -78,7 +74,22 @@ final class MacAudioInput: ObservableObject {
     /// sample-buffer delegate weakly.
     private var outputShim: AudioCaptureShim?
     private var activeDevice: AVCaptureDevice?
-    private var lastLevelPublishAt: UInt64 = 0
+    var capturingDeviceUID: String? { activeDevice?.uniqueID }
+    private var primaryMeter: MicLevelMeter?
+    private let primaryMapper = AudioDeviceChannelMapper(mapping: .all)
+    private var configuredMappings: [String: AudioInputMapping] = [:]
+
+    private func updatePrimaryMapping(for device: AVCaptureDevice) {
+        let selected = configuredMappings[device.uniqueID] ?? .all
+        let mapping: AudioInputMapping = selected == .all && Self.inputChannelCount(of: device) > 2
+            ? .stereo(0, 1) : selected
+        primaryMapper.setMapping(mapping)
+    }
+
+    func meter(for uid: String) -> MicLevelMeter? {
+        if activeDevice?.uniqueID == uid { return primaryMeter }
+        return deviceCaptures[uid]?.meter
+    }
     /// C10 (issue #79): the input the user/pipeline last chose. Survives an
     /// unplug-driven stop so capture can resume when the SAME device returns
     /// — a different device is never substituted silently.
@@ -215,7 +226,7 @@ final class MacAudioInput: ObservableObject {
         defaultRequest = UUID()
         isAwaitingDeviceReturn = false
         guard let session else {
-            level = 0
+            primaryMeter = nil
             return
         }
         self.session = nil
@@ -223,8 +234,7 @@ final class MacAudioInput: ObservableObject {
         activeDevice = nil
         let box = UncheckedSendableBox(session)
         sessionQueue.async { box.value.stopRunning() }
-        level = 0
-        lastLevelPublishAt = 0
+        primaryMeter = nil
     }
 
     /// Re-enumerates audio input devices (built-in mic plus wired/USB inputs).
@@ -255,6 +265,8 @@ final class MacAudioInput: ObservableObject {
     /// never also open as its own channel.
     func startAdditionalInputs(_ selections: [AudioInputSelection],
                                excludingDeviceUID: String? = nil) {
+        configuredMappings = Dictionary(selections.map { ($0.deviceUID, $0.mapping) }, uniquingKeysWith: { _, last in last })
+        if let activeDevice { updatePrimaryMapping(for: activeDevice) }
         additionalRequest = UUID()
         additionalInputsArmed = permissionAvailable
         additionalInputs = selections.filter {
@@ -388,10 +400,13 @@ final class MacAudioInput: ObservableObject {
         let offMain = onDeviceSampleOffMain
         let captureQueue = DispatchQueue(label: "com.joeblau.StreamMac.mic-samples.\(uid)",
                                          qos: .userInitiated)
-        let shim = AdditionalAudioCaptureShim { sample in
+        let meter = MicLevelMeter()
+        let shim = AudioCaptureShim { sample in
             // Channel mapping runs here, on the device's own sample queue,
             // then straight to the engine — never the main thread.
-            offMain?(uid, mapper.process(sample.value))
+            let mapped = mapper.process(sample.value)
+            offMain?(uid, mapped)
+            meter.record(mapped)
         }
         let output = AVCaptureAudioDataOutput()
         output.setSampleBufferDelegate(shim, queue: captureQueue)
@@ -406,7 +421,7 @@ final class MacAudioInput: ObservableObject {
 
         deviceCaptures[uid] = AdditionalMicCapture(session: session,
                                                    shim: shim,
-                                                   mapper: mapper)
+                                                   mapper: mapper, meter: meter)
         additionalInputErrors[uid] = nil
         let box = UncheckedSendableBox(session)
         sessionQueue.async { box.value.startRunning() }
@@ -477,13 +492,13 @@ final class MacAudioInput: ObservableObject {
 
         let output = AVCaptureAudioDataOutput()
         let offMain = onMicSampleOffMain
-        let shim = AudioCaptureShim { [weak self] sample, rawLevel in
-            offMain?(sample.value)
-            Task { @MainActor in
-                guard let self else { return }
-                self.onMicSample?(sample.value)
-                if let rawLevel { self.publishLevel(rawLevel) }
-            }
+        let meter = MicLevelMeter()
+        updatePrimaryMapping(for: device)
+        let mapper = primaryMapper
+        let shim = AudioCaptureShim { sample in
+            let mapped = mapper.process(sample.value)
+            offMain?(mapped)
+            meter.record(mapped)
         }
         output.setSampleBufferDelegate(shim, queue: sampleQueue)
         guard session.canAddOutput(output) else {
@@ -497,23 +512,13 @@ final class MacAudioInput: ObservableObject {
 
         self.session = session
         outputShim = shim
+        primaryMeter = meter
         activeDevice = device
         errorMessage = nil
 
         let box = UncheckedSendableBox(session)
         sessionQueue.async { box.value.startRunning() }
         audioInputLog.info("Mic capture started: \(device.localizedName, privacy: .public)")
-    }
-
-    /// Attack/decay smoothing, gated to ~10 Hz so SwiftUI isn't invalidated per
-    /// audio buffer (~47/s). Skips the write when the level didn't change.
-    private func publishLevel(_ raw: Float) {
-        let now = DispatchTime.now().uptimeNanoseconds
-        guard now &- lastLevelPublishAt >= 100_000_000 else { return }
-        lastLevelPublishAt = now
-        var next = raw >= level ? level * 0.3 + raw * 0.7 : max(raw, level * 0.82)
-        if next < 0.005 { next = 0 }
-        if next != level { level = next }
     }
 
     private func handleDeviceChange() {
@@ -534,8 +539,7 @@ final class MacAudioInput: ObservableObject {
                 let box = UncheckedSendableBox(session)
                 sessionQueue.async { box.value.stopRunning() }
             }
-            level = 0
-            lastLevelPublishAt = 0
+            primaryMeter = nil
             isAwaitingDeviceReturn = true
         } else if isAwaitingDeviceReturn, session == nil,
            let uid = lastRequestedDeviceUID,
@@ -554,8 +558,9 @@ final class MacAudioInput: ObservableObject {
 private struct AdditionalMicCapture {
     let session: AVCaptureSession
     /// Retained: `AVCaptureAudioDataOutput` holds its delegate weakly.
-    let shim: AdditionalAudioCaptureShim
+    let shim: AudioCaptureShim
     let mapper: AudioDeviceChannelMapper
+    let meter: MicLevelMeter
 }
 
 /// Transfers non-Sendable callback values (CMSampleBuffer, AVCaptureSession)
@@ -568,12 +573,9 @@ private final class UncheckedSendableBox<Value>: @unchecked Sendable {
     }
 }
 
-/// A05: receives one ADDITIONAL device's `AVCaptureAudioDataOutput` buffers
-/// on its serial sample queue and forwards them (through the channel mapper,
-/// applied by the caller's closure) off-main. No metering here — the mix
-/// engine meters the channel itself.
-private final class AdditionalAudioCaptureShim: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate,
-                                                @unchecked Sendable {
+/// Invokes the input's handler directly on its serial capture queue.
+private final class AudioCaptureShim: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate,
+                                      @unchecked Sendable {
     private let handler: @Sendable (UncheckedSendableBox<CMSampleBuffer>) -> Void
 
     init(handler: @escaping @Sendable (UncheckedSendableBox<CMSampleBuffer>) -> Void) {
@@ -588,36 +590,36 @@ private final class AdditionalAudioCaptureShim: NSObject, AVCaptureAudioDataOutp
     }
 }
 
-/// Receives `AVCaptureAudioDataOutput` buffers on the serial sample queue,
-/// computes a throttled RMS level, and forwards both into a MainActor closure.
-private final class AudioCaptureShim: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate,
-                                      @unchecked Sendable {
-    private let meter = MicLevelMeter()
-    private let handler: @Sendable (UncheckedSendableBox<CMSampleBuffer>, Float?) -> Void
+/// A fast-attack RMS envelope in display units (−60…0 dBFS). The capture
+/// queue writes every buffer. Drawing samples the release curve independently.
+final class MicLevelMeter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var measured = 0.0
+    private var envelope = 0.0
+    private var lastTime = 0.0
 
-    init(handler: @escaping @Sendable (UncheckedSendableBox<CMSampleBuffer>, Float?) -> Void) {
-        self.handler = handler
+    private func fractionLocked(at time: Double) -> Double {
+        let elapsed = max(0, time - lastTime)
+        // Follow sustained sound, fall 48 dB per second, and decay to silence
+        // if the device stops delivering buffers.
+        return max(0, envelope - elapsed * 0.8, measured - max(0, elapsed - 0.1) * 0.8)
     }
 
-    nonisolated func captureOutput(_ output: AVCaptureOutput,
-                                   didOutput sampleBuffer: CMSampleBuffer,
-                                   from connection: AVCaptureConnection) {
-        guard sampleBuffer.isValid else { return }
-        handler(UncheckedSendableBox(sampleBuffer), meter.measure(sampleBuffer))
+    func fraction() -> Double {
+        lock.lock(); defer { lock.unlock() }
+        return fractionLocked(at: ProcessInfo.processInfo.systemUptime)
     }
-}
 
-/// Throttled (~10 Hz) RMS level for LPCM sample buffers. Returns nil for
-/// non-PCM formats — metering is skipped rather than crashing on formats it
-/// can't read — and for buffers inside the throttle window.
-private final class MicLevelMeter: @unchecked Sendable {
-    private var lastMeasurementAt: UInt64 = 0
+    func record(_ buffer: CMSampleBuffer) {
+        guard let raw = Self.measure(buffer) else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock(); defer { lock.unlock() }
+        envelope = max(Double(raw), fractionLocked(at: now))
+        measured = Double(raw)
+        lastTime = now
+    }
 
-    func measure(_ sampleBuffer: CMSampleBuffer) -> Float? {
-        let now = DispatchTime.now().uptimeNanoseconds
-        guard now &- lastMeasurementAt >= 100_000_000 else { return nil }
-        lastMeasurementAt = now
-
+    private static func measure(_ sampleBuffer: CMSampleBuffer) -> Float? {
         guard let description = CMSampleBufferGetFormatDescription(sampleBuffer)
                 .flatMap(CMAudioFormatDescriptionGetStreamBasicDescription) else { return nil }
         let asbd = description.pointee
@@ -660,25 +662,27 @@ private final class MicLevelMeter: @unchecked Sendable {
             guard let data = buffer.mData else { continue }
             if isFloat, asbd.mBitsPerChannel == 32 {
                 let count = Int(buffer.mDataByteSize) / MemoryLayout<Float>.size
+                guard count > 0 else { continue }
                 let samples = data.assumingMemoryBound(to: Float.self)
-                for index in 0..<count {
-                    let value = Double(samples[index])
-                    sumOfSquares += value * value
-                }
+                var sumSq: Float = 0
+                vDSP_svesq(samples, 1, &sumSq, vDSP_Length(count))
+                sumOfSquares += Double(sumSq)
                 sampleCount += count
             } else if asbd.mBitsPerChannel == 16 {
                 let count = Int(buffer.mDataByteSize) / MemoryLayout<Int16>.size
                 let samples = data.assumingMemoryBound(to: Int16.self)
+                let inv = 1.0 / Double(Int16.max)
                 for index in 0..<count {
-                    let value = Double(samples[index]) / Double(Int16.max)
+                    let value = Double(samples[index]) * inv
                     sumOfSquares += value * value
                 }
                 sampleCount += count
             } else if asbd.mBitsPerChannel == 32 {
                 let count = Int(buffer.mDataByteSize) / MemoryLayout<Int32>.size
                 let samples = data.assumingMemoryBound(to: Int32.self)
+                let inv = 1.0 / Double(Int32.max)
                 for index in 0..<count {
-                    let value = Double(samples[index]) / Double(Int32.max)
+                    let value = Double(samples[index]) * inv
                     sumOfSquares += value * value
                 }
                 sampleCount += count

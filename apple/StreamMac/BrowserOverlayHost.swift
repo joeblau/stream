@@ -579,6 +579,8 @@ final class BrowserOverlayHost: NSObject, ObservableObject {
                 kCVPixelBufferHeightKey as String: height,
                 kCVPixelBufferCGImageCompatibilityKey as String: true,
                 kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
+                kCVPixelBufferMetalCompatibilityKey as String: true,
                 kCVPixelBufferBytesPerRowAlignmentKey as String: 64
             ]
             var pool: CVPixelBufferPool?

@@ -38,7 +38,7 @@ import StreamCore
         let original = runtime.previewProgram.programScene
         let credentials = MemoryCredentials()
         let pairings = StudioControlPairingStore(url: directory.appendingPathComponent("visual-clients.json"), credentials: credentials)
-        pairings.pair(name: "Visual SDK boundary")
+        pairings.pair(name: StudioLocalControlServer.streamDeckClientName)
         guard let pairing = pairings.pairing else { throw NSError(domain: "VisualDeck", code: 1) }
         let defaults = UserDefaults(suiteName: "stream.visual.\(UUID())")!
         let server = StudioLocalControlServer(defaults: defaults, pairingStore: pairings, port: 0)
@@ -48,7 +48,7 @@ import StreamCore
         guard let port = server.listeningPort else { throw NSError(domain: "VisualDeck", code: 2) }
         let client = WireClient(port: port)
         defer { client.connection.cancel() }
-        let auth = try await client.request(.init(type: .authenticate, id: UUID(), clientID: pairing.client.id, token: pairing.token))
+        let auth = try await client.request(.init(type: .authenticate, id: UUID(), clientID: pairing.client.id, token: pairing.token, responseChunks: true))
         guard let session = auth.sessionID else { throw NSError(domain: "VisualDeck", code: 3) }
         let changed = try await client.request(.init(type: .command, id: UUID(), sessionID: session, commandID: selector, text: b.id.rawValue.uuidString))
         try require(changed.result?.succeeded == true && runtime.previewProgram.stagedScene?.layers.first?.sourceID == b.id, "Typed source UUID did not traverse actual local server/shared dispatcher")
@@ -82,7 +82,18 @@ import StreamCore
         try require(removed.result?.succeeded == false, "Deleted source UUID remained executable")
         try require(dispatcher.execute(.setLayerLocked(screen.id, locked: true, in: scene.id)).error == nil, "Lock visual target")
         try require(dispatcher.availabilityError(for: .bindLayerSource(screen.id, to: nil, in: scene.id)) != nil, "Locked target source picker remained enabled")
+        let project = directory.lastPathComponent
+        let subscribed = try await client.request(.init(type: .subscribe, id: UUID(), sessionID: session,
+            scenePreviewIDs: [scene.id.rawValue], previewProjectID: project))
+        try require(subscribed.type == "snapshot", "Scene preview subscription was rejected")
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        var preview = try await client.read(deadline: deadline)
+        while preview.type != "scenePreviews" { preview = try await client.read(deadline: deadline) }
+        let image = preview.scenePreviews?[scene.id.rawValue.uuidString.lowercased()].flatMap(NSBitmapImageRep.init(data:))
+        try require(preview.previewProjectID == project && preview.scenePreviews?.count == 1 && image?.pixelsWide == 144,
+                    "Stream Deck subscription must deliver only the requested project and scene JPEG")
         try require(!runtime.controller.outputSessionActive, "Visual actions started capture or publishing")
+        print("PASS: paired Stream Deck received a decodable 144-pixel scene preview over native IPC")
         print("PASS: actual native IPC source UUID binding with Preview/Program receipts, type/deletion/lock/disconnected-device fences, bounded catalog, PIP visibility, per-layer/shared effects and running scene/global animation replay; no capture or output started")
     }
     static func maximumVisualReceipts(_ runtime: StudioRuntime) throws {
@@ -211,6 +222,10 @@ import StreamCore
         runtime.chat.enqueue(message.id); runtime.chat.createSlot()
         guard let slot = runtime.chat.selectedSlot else { throw NSError(domain: "DeckNativeHarness", code: 6) }
         let programBeforeComment = runtime.previewProgram.programScene
+        let newest = Data(String(decoding: event, as: UTF8.self).replacingOccurrences(of: "native-comment", with: "newest-comment").utf8)
+        runtime.chat.receive(newest)
+        try run("comments.showLast")
+        try require(runtime.chat.queue.featuredID == runtime.chat.queue.messages.last?.id && runtime.chat.queue.featuredID != message.id, "Show Last used queue selection instead of latest message")
         try run("comments.show")
         try require(runtime.previewProgram.stagedScene?.layers.first(where: { $0.id == slot })?.isVisible == true, "Native comment was not staged")
         try require(runtime.previewProgram.programScene == programBeforeComment && dispatcher.controllerChatSnapshot()?.programVisible == false, "Comment feedback invented Program publication")
@@ -228,6 +243,13 @@ import StreamCore
         let runID = "scene.\(alternate.id.rawValue.uuidString).run"
         try run("scene.\(scene.id.rawValue.uuidString).run")
         try require(runtime.previewProgram.programScene?.id == scene.id, "Run scene failed to publish target")
+        let thumbnails = await dispatcher.sceneKeyImages(for: [scene.id.rawValue, alternate.id.rawValue])
+        let programKey = thumbnails[scene.id.rawValue.uuidString.lowercased()].flatMap(NSBitmapImageRep.init(data:))
+        let alternateKey = thumbnails[alternate.id.rawValue.uuidString.lowercased()].flatMap(NSBitmapImageRep.init(data:))
+        try require(programKey?.pixelsWide == 144 && alternateKey?.pixelsHigh == 144, "Both scene keys need a decodable square thumbnail")
+        let tally = programKey?.colorAt(x: 1, y: 72)?.usingColorSpace(.deviceRGB)
+        let standby = alternateKey?.colorAt(x: 1, y: 72)?.usingColorSpace(.deviceRGB)
+        try require((tally?.redComponent ?? 0) > 0.65 && (standby?.redComponent ?? 1) < 0.3, "Only the program key should carry the tally border")
         try require(dispatcher.execute(.renameScene(alternate.id, to: "Renamed Transport Scene")).error == nil, "Rename run target")
         try require(dispatcher.catalogueActions().first(where: { $0.id == runID })?.title.contains("Renamed Transport Scene") == true, "Run binding lost renamed scene")
         try run(runID)
@@ -239,6 +261,10 @@ import StreamCore
         try require(runtime.previewProgram.stagedScene == runtime.previewProgram.programScene, "Revert failed to restore authoritative Program")
         try run("studio.scene.previous"); try run("studio.scene.next")
         try require(runtime.previewProgram.stagedScene?.id == alternate.id, "Next scene did not select the adjacent scene")
+        try run("scene.runPrevious")
+        try require(runtime.previewProgram.programScene?.id != alternate.id, "Previous Scene did not change Program")
+        try run("scene.runNext")
+        try require(runtime.previewProgram.programScene?.id == alternate.id, "Next Scene did not return to the adjacent Program scene")
         try run("studio.directLive.enable")
         try require(dispatcher.state.directLiveEditing, "Direct Live action did not set native editing policy")
         try run("studio.directLive.disable")

@@ -470,12 +470,19 @@ private struct PermissionSheetIcon: View {
 
     private struct TileBackground: ViewModifier {
         let shape: RoundedRectangle
+        @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+        @Environment(\.studioIncreaseContrast) private var increasedContrast
+        @Environment(\.colorSchemeContrast) private var systemContrast
 
         func body(content: Content) -> some View {
-            if #available(macOS 26, *) {
-                content.glassEffect(.regular.tint(Color.accentColor.opacity(0.18)), in: shape)
+            if reduceTransparency || increasedContrast || systemContrast == .increased {
+                content
+                    .background(Color.accentColor.opacity(0.22), in: shape)
+                    .overlay(shape.stroke(Color.accentColor.opacity(0.55), lineWidth: 1))
             } else {
-                content.background(Color.accentColor.opacity(0.15), in: shape)
+                content
+                    .background(Color.accentColor.opacity(0.14), in: shape)
+                    .overlay(shape.stroke(Color.accentColor.opacity(0.24), lineWidth: 0.5))
             }
         }
     }

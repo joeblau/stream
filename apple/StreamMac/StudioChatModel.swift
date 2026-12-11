@@ -2,8 +2,13 @@ import Foundation
 import CryptoKit
 
 enum StudioChatMessageIdentity {
+    private static let lock = NSLock()
+    private static let encoder = JSONEncoder()
+
     static func make(provider: String, messageID: String) -> String {
-        let data = try! JSONEncoder().encode([provider.lowercased(), messageID])
+        let data: Data = lock.withLock {
+            try! encoder.encode([provider.lowercased(), messageID])
+        }
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 }
@@ -138,6 +143,19 @@ enum StudioRestreamDecoder {
            ["connecting", "connected", "error"].contains(state) {
             return .connection(id: id, uuid: uuid, platform: platform(payload["eventSourceId"] as? Int), state: state)
         }
+        let seconds = object["timestamp"] as? Double
+        let validTime = seconds.flatMap { $0.isFinite && $0 > 0 && $0 < 253_402_300_800 ? Date(timeIntervalSince1970: $0) : nil }
+        if action == "reply_created" {
+            guard let replyID = bounded(payload["replyUuid"], limit: 256), !replyID.isEmpty,
+                  let text = bounded(payload["text"], limit: 16_384), !text.isEmpty,
+                  let source = payload["eventSourceId"] as? Int,
+                  let targets = payload["connectionIdentifiers"] as? [String] else { return nil }
+            let connection = targets.count == 1 ? bounded(targets[0], limit: 256) : nil
+            return .message(.init(id: StudioChatMessageIdentity.make(provider: "Restream reply", messageID: replyID),
+                connectionID: connection ?? "restream", platform: "Restream", author: source == 1 ? "Restream.io" : "You",
+                roles: ["Owner"], text: text, timestamp: validTime ?? receivedAt,
+                timestampIsReceiptTime: validTime == nil, kind: "Text", avatarURL: nil))
+        }
         guard action == "event", let event = payload["eventPayload"] as? [String: Any],
               let connection = bounded(payload["connectionIdentifier"], limit: 256),
               let type = payload["eventTypeId"] as? Int,
@@ -156,8 +174,6 @@ enum StudioRestreamDecoder {
         if let providerID {
             identity = StudioChatMessageIdentity.make(provider: name.0, messageID: providerID)
         } else { identity = UUID().uuidString }
-        let seconds = object["timestamp"] as? Double
-        let validTime = seconds.flatMap { $0.isFinite && $0 > 0 && $0 < 253_402_300_800 ? Date(timeIntervalSince1970: $0) : nil }
         var roles: [String] = []
         for (key, label) in [("isChatOwner", "Owner"), ("isChatModerator", "Moderator"), ("isChatSponsor", "Member"), ("isVerified", "Verified")] {
             if author[key] as? Bool == true { roles.append(label) }
@@ -191,69 +207,112 @@ struct StudioChatQueue: Sendable {
     private(set) var selectedID: String?
     private(set) var featuredID: String?
     private(set) var readingID: String?
-    mutating func retainReadingPosition(_ id: String?) { readingID = id.flatMap { message($0)?.id } }
+    private var indexByID: [String: Int] = [:]
+    private var queueSet: Set<String> = []
     private var seen: Set<String> = []
     private var seenOrder: [String] = []
+    private var seenHead = 0
+
+    mutating func retainReadingPosition(_ id: String?) {
+        let resolved = id.flatMap { indexByID[$0] != nil ? $0 : nil }
+        if readingID != resolved { readingID = resolved }
+    }
     var current: StudioChatMessage? { selectedID.flatMap(message) }
+    var lastComment: StudioChatMessage? {
+        messages.last { $0.activity == .text || $0.activity == .emotes || $0.audienceEvent == .superChat }
+    }
     var featured: StudioChatMessage? { featuredID.flatMap(message) }
     var next: StudioChatMessage? {
         guard let selectedID else { return queue.first.flatMap(message) }
         guard let index = queue.firstIndex(of: selectedID), index + 1 < queue.count else { return nil }
         return message(queue[index + 1])
     }
-    func message(_ id: String) -> StudioChatMessage? { messages.first { $0.id == id } }
+    func containsMessage(_ id: String) -> Bool { indexByID[id] != nil }
+    func wouldAccept(_ id: String) -> Bool { indexByID[id] == nil && !seen.contains(id) }
+    func isQueued(_ id: String) -> Bool { queueSet.contains(id) }
+    func message(_ id: String) -> StudioChatMessage? {
+        guard let index = indexByID[id], index < messages.count else { return nil }
+        return messages[index]
+    }
+    private mutating func rebuildIndex() {
+        indexByID.removeAll(keepingCapacity: true)
+        for (index, item) in messages.enumerated() {
+            indexByID[item.id] = index
+        }
+    }
+    private mutating func trimSeenIfNeeded() {
+        while seenOrder.count - seenHead > 4_000 {
+            seen.remove(seenOrder[seenHead])
+            seenHead += 1
+        }
+        if seenHead >= 512 {
+            seenOrder.removeFirst(seenHead)
+            seenHead = 0
+        }
+    }
     @discardableResult mutating func receive(_ message: StudioChatMessage) -> Bool {
-        guard self.message(message.id) == nil, seen.insert(message.id).inserted else { return false }
+        guard indexByID[message.id] == nil, seen.insert(message.id).inserted else { return false }
         seenOrder.append(message.id)
-        if seenOrder.count > 4_000 { seen.remove(seenOrder.removeFirst()) }
+        trimSeenIfNeeded()
+        indexByID[message.id] = messages.count
         messages.append(message)
+        var evicted = false
         while messages.count > 1_000 {
-            if let index = messages.firstIndex(where: { !favorites.contains($0.id) && !queue.contains($0.id) && $0.id != featuredID && $0.id != readingID }) {
+            if let index = messages.firstIndex(where: { !favorites.contains($0.id) && !queueSet.contains($0.id) && $0.id != featuredID && $0.id != readingID }) {
                 messages.remove(at: index)
+                evicted = true
             } else { break }
         }
+        if evicted { rebuildIndex() }
         return true
     }
     mutating func favorite(_ id: String) {
-        guard message(id) != nil else { return }
+        guard indexByID[id] != nil else { return }
         if favorites.contains(id) { favorites.remove(id) }
         else if favorites.count < 200 { favorites.insert(id) }
     }
     mutating func enqueue(_ id: String) {
-        guard queue.count < 100, message(id) != nil, !queue.contains(id) else { return }
+        guard queue.count < 100, indexByID[id] != nil, queueSet.insert(id).inserted else { return }
         queue.append(id)
         if selectedID == nil { selectedID = id }
     }
     mutating func remove(_ id: String) {
+        guard queueSet.remove(id) != nil else { return }
         queue.removeAll { $0 == id }
         if selectedID == id { selectedID = queue.first }
     }
-    mutating func select(_ id: String) { if queue.contains(id) { selectedID = id } }
+    mutating func select(_ id: String) { if queueSet.contains(id) { selectedID = id } }
     mutating func advance(_ direction: Int) {
         guard !queue.isEmpty else { selectedID = nil; return }
         let index = selectedID.flatMap { queue.firstIndex(of: $0) } ?? 0
         selectedID = queue[max(0, min(queue.count - 1, index + direction))]
     }
-    mutating func show(_ id: String) { if message(id) != nil { featuredID = id } }
+    mutating func show(_ id: String) { if indexByID[id] != nil { featuredID = id } }
     mutating func hide() { featuredID = nil }
     /// Keep tombstones in the bounded identity cache, so reconnect replay cannot
     /// resurrect a moderated message. Queue/favorites never retain removed text.
     mutating func discard(_ ids: [String]) {
         let removed = Set(ids.prefix(4_000))
+        let previousCount = messages.count
         messages.removeAll { removed.contains($0.id) }
-        favorites.subtract(removed); queue.removeAll { removed.contains($0) }
+        if messages.count != previousCount { rebuildIndex() }
+        favorites.subtract(removed)
+        if !queueSet.isDisjoint(with: removed) {
+            queueSet.subtract(removed)
+            queue.removeAll { removed.contains($0) }
+        }
         if let id = selectedID, removed.contains(id) { selectedID = queue.first }
         if let id = featuredID, removed.contains(id) { featuredID = nil }
         if let id = readingID, removed.contains(id) { readingID = nil }
         for id in removed where seen.insert(id).inserted { seenOrder.append(id) }
-        while seenOrder.count > 4_000 { seen.remove(seenOrder.removeFirst()) }
+        trimSeenIfNeeded()
     }
     func filtered(search: String, platform: String? = nil, connectionID: String? = nil, author: String? = nil, kind: String? = nil, audienceEvent: StudioAudienceEventKind? = nil, favoritesOnly: Bool = false) -> [StudioChatMessage] {
         messages.filter {
             (!favoritesOnly || favorites.contains($0.id)) && (platform == nil || $0.platform == platform)
                 && (connectionID == nil || $0.connectionID == connectionID) && (author == nil || $0.author == author) && (kind == nil || $0.kind == kind)
                 && (audienceEvent == nil || $0.audienceEvent == audienceEvent)
-                && (search.isEmpty || "\($0.author) \($0.text)".localizedCaseInsensitiveContains(search))
+                && (search.isEmpty || $0.author.localizedCaseInsensitiveContains(search) || $0.text.localizedCaseInsensitiveContains(search))
         }
     }
 }

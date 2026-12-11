@@ -1066,27 +1066,38 @@ final class SceneStore: ObservableObject {
         }
     }
 
+    private static let autosaveWriteQueue = DispatchQueue(label: "com.joeblau.StreamMac.sceneAutosave", qos: .utility)
+
     /// Writes any pending debounced autosaves NOW (app termination).
     func flushPendingWrites() {
         sceneAutosaveTask?.cancel()
         browserAutosaveTask?.cancel()
-        writeSceneDocument()
-        writeBrowserDocument()
+        writeSceneDocument(synchronous: true)
+        writeBrowserDocument(synchronous: true)
     }
 
-    private func writeSceneDocument() {
-        guard let url = Self.fileURL(Self.fileNameV2, directory: directory),
-              let data = try? JSONEncoder().encode(document) else { return }
-        try? ProjectDocumentHistory.write(data, to: url)
+    private func writeSceneDocument(synchronous: Bool = false) {
+        guard let url = Self.fileURL(Self.fileNameV2, directory: directory) else { return }
+        let snapshot = document
+        let work = {
+            guard let data = try? JSONEncoder().encode(snapshot) else { return }
+            try? ProjectDocumentHistory.write(data, to: url)
+        }
+        if synchronous { Self.autosaveWriteQueue.sync(execute: work) }
+        else { Self.autosaveWriteQueue.async(execute: work) }
     }
 
-    private func writeBrowserDocument() {
-        let document = SceneBrowserDocument(folders: folders,
+    private func writeBrowserDocument(synchronous: Bool = false) {
+        let snapshot = SceneBrowserDocument(folders: folders,
                                             membership: sceneMembership,
                                             lockedSceneIDs: Array(lockedSceneIDs))
-        guard let url = Self.fileURL(Self.browserFileName, directory: directory),
-              let data = try? JSONEncoder().encode(document) else { return }
-        try? ProjectDocumentHistory.write(data, to: url)
+        guard let url = Self.fileURL(Self.browserFileName, directory: directory) else { return }
+        let work = {
+            guard let data = try? JSONEncoder().encode(snapshot) else { return }
+            try? ProjectDocumentHistory.write(data, to: url)
+        }
+        if synchronous { Self.autosaveWriteQueue.sync(execute: work) }
+        else { Self.autosaveWriteQueue.async(execute: work) }
     }
 }
 

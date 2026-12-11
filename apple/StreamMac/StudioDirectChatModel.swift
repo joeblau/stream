@@ -51,11 +51,12 @@ enum StudioDirectChatDecoder {
               !value.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return nil }
         return value
     }
+    private static let isoFractional = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+    private static let isoPlain = Date.ISO8601FormatStyle(includingFractionalSeconds: false)
     static func date(_ value: Any?) -> Date? {
         guard let value = text(value, limit: 64) else { return nil }
-        let formatter = ISO8601DateFormatter(); formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = formatter.date(from: value) { return date }
-        formatter.formatOptions = [.withInternetDateTime]; return formatter.date(from: value)
+        if let parsed = try? isoFractional.parse(value) { return parsed }
+        return try? isoPlain.parse(value)
     }
     static func object(_ data: Data, limit: Int = 262_144) throws -> [String: Any] {
         guard data.count <= limit, let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {

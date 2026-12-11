@@ -10,6 +10,7 @@ import { resolve } from "node:path";
 import { createRequire } from "node:module";
 import { build } from "esbuild";
 import type { Capability, Snapshot } from "../src/studio-client.ts";
+import { answerPairing, deepLinkFrame } from "./pairing-fixture.ts";
 const { WebSocketServer } = createRequire(import.meta.url)("ws");
 async function waitUntil(check: () => boolean): Promise<void> {
   for (let i = 0; i < 500; ++i) { if (check()) return; await new Promise(resolve => setTimeout(resolve, 10)); }
@@ -45,8 +46,13 @@ for (const configuration of configurations) test(`bundled SDK ${configuration.la
       while ((newline = buffer.indexOf("\n")) >= 0) {
         const request = JSON.parse(buffer.slice(0, newline)); buffer = buffer.slice(newline + 1);
         const send = (type: string, payload: object = {}) => socket.write(JSON.stringify({ version: 1, type, id: request.id, sessionID, ...payload }) + "\n");
+        if (answerPairing(request, send, url => sdPeer.send(deepLinkFrame(url)), pairing)) continue;
         if (request.type === "authenticate") send("authenticated", { snapshot: state });
         if (request.type === "subscribe" || request.type === "snapshot") send("snapshot", { snapshot: state });
+        if (request.type === "subscribe" && request.scenePreviewIDs?.length) {
+          socket.write(JSON.stringify({ version: 1, type: "scenePreviews", sessionID, previewProjectID: projectID,
+            scenePreviews: Object.fromEntries(request.scenePreviewIDs.map((id: string) => [id, "/9j/2Q=="])) }) + "\n");
+        }
         if (request.type === "capabilities") send("capabilities", { commands, totalCommands: commands.length });
         if (request.type === "command") {
           mutations.push(request); ++executions; dispatched.push(request.commandID);
@@ -68,11 +74,13 @@ for (const configuration of configurations) test(`bundled SDK ${configuration.la
     peer.on("message", (frame: Buffer) => {
       const message = JSON.parse(frame.toString()); received.push(message);
       if (message.event === "getSettings") send("didReceiveSettings", message.context, settings.get(message.context), undefined, message.id);
-      if (message.event === "setSettings") { settings.set(message.context, message.payload); send("didReceiveSettings", message.context, message.payload); }
+      // Real Elgato Stream Deck updates the Property Inspector on plugin-initiated
+      // `setSettings` without echoing `didReceiveSettings` back to the plugin.
+      if (message.event === "setSettings") { settings.set(message.context, message.payload); }
     });
   });
-  const action = "com.joeblau.stream-studio.command";
-  const send = (event: string, context: string, binding: unknown = settings.get(context), customPayload?: object, id?: string) => sdPeer.send(JSON.stringify({ event, action, context,
+  const actionForKey = new Map<string, string>();
+  const send = (event: string, context: string, binding: unknown = settings.get(context), customPayload?: object, id?: string) => sdPeer.send(JSON.stringify({ event, action: actionForKey.get(context) ?? "com.joeblau.stream-studio.command", context,
     device: context === "key-a" ? "device-a" : "device-b", ...(id ? { id } : {}),
     payload: customPayload ?? { controller: "Keypad", coordinates: { column: 0, row: 0 }, isInMultiAction: false, settings: binding } }));
   let child: ReturnType<typeof spawn> | undefined;
@@ -83,18 +91,20 @@ for (const configuration of configurations) test(`bundled SDK ${configuration.la
     await writeFile(resolve(directory, "package.json"), '{"type":"module"}');
     await build({ entryPoints: ["src/plugin.ts"], bundle: true, platform: "node", format: "esm", target: "node24", outfile: resolve(directory, "bin/plugin.js"),
       banner: { js: 'import {createRequire} from "node:module"; const require = createRequire(import.meta.url);' } });
-    // Fixture credentials replace the helper inside this isolated plugin; tests never touch the user's Keychain.
-    await writeFile(resolve(directory, "bin/keychain-helper"), `#!/usr/bin/env node\nif (process.argv[2] === "read") process.stdout.write(${JSON.stringify(JSON.stringify(pairing))});\n`, { mode: 0o755 });
     const info = { application: { version: "7.1.0", platform: "mac", platformVersion: "15.0", language: "en", font: "Arial" },
       devices: ["device-a", "device-b"].map(id => ({ id, name: id, type: configuration.type, size: { columns: configuration.columns, rows: configuration.rows } })), plugin: { version: "0.1.0", uuid: "com.joeblau.stream-studio" } };
     async function launch() {
       const registered = received.filter(message => message.event === "registerPlugin").length;
       child = spawn(process.execPath, [resolve(directory, "bin/plugin.js"), "-port", String(sd.address().port), "-pluginUUID", "plugin-instance", "-registerEvent", "registerPlugin", "-info", JSON.stringify(info)],
-        { cwd: directory, stdio: ["ignore", "pipe", "pipe"] });
+        { cwd: directory, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, STREAM_STUDIO_PORT: String(pairing.port) } });
       child.stdout?.on("data", data => { childOutput += data.toString(); }); child.stderr?.on("data", data => { childOutput += data.toString(); });
       await waitUntil(() => received.filter(message => message.event === "registerPlugin").length > registered);
     }
     await launch();
+    // An inspector left open across a plugin start or reinstall never gets a
+    // propertyInspectorDidAppear; its own message must still get an answer.
+    send("willAppear", "key-a"); send("sendToPlugin", "key-a", undefined, { operation: "refresh" });
+    await waitUntil(() => received.some(message => message.event === "sendToPropertyInspector" && message.context === "key-a" && message.payload.status));
     if (configuration.type === 3 || configuration.type === 5) {
       // Generic starter profiles intentionally contain no projectID. Even a
       // configured/persisted command cannot run before an explicit live rebind.
@@ -190,6 +200,47 @@ for (const configuration of configurations) test(`bundled SDK ${configuration.la
     assert(received.filter(message=>message.event==="setSettings").every(message=>!["authority","scope","bindingIntent"].some(key=>key in message.payload)),"Only stable binding settings persist");
     state.projectID=projectID;publish();await new Promise(resolve=>setTimeout(resolve,650));
     await bind("key-a",commandID);await bind("key-b",commandID);
+    if (configuration.type === 0 && scenario === "scene") {
+      const runID = `scene.${sceneID}.run`, secondSceneID = randomUUID(), runSecondID = `scene.${secondSceneID}.run`;
+      const fixedCommands = ["scene.runNext", "scene.runPrevious", "comments.show", "comments.showLast", "comments.hide", "audio.microphone.mute"];
+      commands.push({ id: runID, title: "Run Opening", category: "Scenes", available: true },
+        { id: runSecondID, title: "Run Demo", category: "Scenes", available: true },
+        ...fixedCommands.map(id => ({ id, title: id, category: id.startsWith("comments.") ? "Comments" : id.startsWith("audio.") ? "Audio" : "Scenes", available: true })));
+      state.chat = { queuedCount: 1, selectedID: "comment-a", ready: true, stagedVisible: false, programVisible: false };
+      publish();
+      actionForKey.set("relative", "com.joeblau.stream-studio.next-scene");
+      actionForKey.set("picked", "com.joeblau.stream-studio.run-scene");
+      send("willAppear", "relative", {});
+      send("willAppear", "picked", {});
+      await waitUntil(() => settings.get("relative")?.commandID === "scene.runNext");
+      send("keyDown", "relative");
+      await waitUntil(() => dispatched.at(-1) === "scene.runNext");
+      await bind("picked", runID);
+      await waitUntil(() => received.some(message => message.context === "picked" && message.event === "setImage"
+        && message.payload.image === "data:image/jpeg;base64,/9j/2Q=="));
+      assert.ok(received.some(message => message.context === "picked" && message.event === "setTitle" && message.payload.title === "Opening"));
+      send("keyDown", "picked");
+      await waitUntil(() => dispatched.at(-1) === runID);
+      send("keyUp", "picked");
+      // Rebinding an existing Run Scene key without a `didReceiveSettings` echo
+      // must execute the newly selected scene immediately.
+      await bind("picked", runSecondID);
+      send("keyDown", "picked");
+      await waitUntil(() => dispatched.at(-1) === runSecondID);
+      send("keyUp", "picked");
+      for (const [action, command] of [["previous-scene", "scene.runPrevious"], ["show-comment", "comments.show"],
+        ["show-last-comment", "comments.showLast"], ["hide-comment", "comments.hide"], ["mute-mic", "audio.microphone.mute"]]) {
+        const context = `fixed-${action}`;
+        actionForKey.set(context, `com.joeblau.stream-studio.${action}`);
+        send("willAppear", context, {});
+        await waitUntil(() => settings.get(context)?.commandID === command && settings.get(context)?.projectID === projectID);
+        const before = executions;
+        send("keyDown", context);
+        await waitUntil(() => executions === before + 1);
+        assert.equal(dispatched.at(-1), command);
+        send("keyUp", context);
+      }
+    }
     send("willDisappear", "key-a"); await new Promise(resolve => setTimeout(resolve, 50));
     const afterDisappear = received.length; state.stream = "live"; ++state.revision;
     for (const [peer, sessionID] of nativePeers) peer.write(JSON.stringify({ version: 1, type: "event", sessionID, snapshot: state }) + "\n");

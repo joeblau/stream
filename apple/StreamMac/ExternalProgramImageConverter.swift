@@ -5,7 +5,8 @@ import StreamCore
 
 /// One converter per bounded program subscription, called serially off-main.
 final class ExternalProgramImageConverter: @unchecked Sendable {
-    private let context = CIContext(options: [.cacheIntermediates: false, .outputColorSpace: CGColorSpace(name: CGColorSpace.sRGB)!])
+    private static let sharedContext = CIContext(options: [.cacheIntermediates: false, .outputColorSpace: CGColorSpace(name: CGColorSpace.sRGB)!])
+    private let context = ExternalProgramImageConverter.sharedContext
     func image(_ frame: CompositedFrame) -> CGImage? {
         guard let buffer = frame.pixelBuffer else { return nil }
         // The broker completed any selected-canvas aspect-fit/letterbox into

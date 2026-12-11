@@ -29,7 +29,7 @@ struct OverlayPanelView: View {
     @EnvironmentObject private var previewProgram: PreviewProgramModel
     @EnvironmentObject private var capturePool: CaptureSourcePool
 
-    @State private var isExpanded = true
+    @State private var isExpanded = false
     /// Rename alert state: the overlay being renamed plus the field draft.
     @State private var renameTarget: LayerNode?
     @State private var draftName = ""
@@ -63,8 +63,11 @@ struct OverlayPanelView: View {
             }
             .padding(.vertical, 6)
         } label: {
-            Label("Overlays & Background", systemImage: "square.3.layers.3d")
-                .font(.callout.weight(.semibold))
+            Label(
+                sceneStore.overlays.isEmpty ? "Overlays & Background" : "Overlays & Background · \(sceneStore.overlays.count)",
+                systemImage: "square.3.layers.3d"
+            )
+            .font(.callout.weight(.semibold))
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 4)

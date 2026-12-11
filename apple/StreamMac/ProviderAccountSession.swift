@@ -281,13 +281,19 @@ final class ProviderAccountSession: ObservableObject {
                 guard isCurrent(provider, generation) else { return }
                 try await vault.accept(token, provider: provider, generation: credentialGeneration)
                 if provider == .youtube, isCurrent(provider, generation), !closed { managedReadRevision = UUID() }
-                if provider == .twitch { try await vault.validateTwitch() }
+                if provider == .twitch {
+                    try await vault.validateTwitch()
+                    lastTwitchValidatedAt = ProcessInfo.processInfo.systemUptime
+                }
                 let scopes = await vault.scopes(provider)
                 guard isCurrent(provider, generation) else { return }
                 accounts[provider]?.hasCredential = true; accounts[provider]?.scopes = scopes
                 accounts[provider]?.localCredentialFailure = nil
                 finish(provider, generation)
                 refresh(provider)
+                if StudioDirectChatManager.canRead(provider, scopes: scopes) {
+                    directChat?.connect(provider)
+                }
             } catch { finish(provider, generation, error: error) }
         }
     }
@@ -355,7 +361,7 @@ final class ProviderAccountSession: ObservableObject {
         let expected = await vault.generation(provider)
         guard !closed, endingEpoch(provider) == epoch, lease.isCurrent(),
               chatIdentityAttempts[provider] == attempt, !Task.isCancelled else { throw CancellationError() }
-        if provider == .twitch { try await vault.validateTwitch() }
+        if provider == .twitch { try await validateTwitchIfStale() }
         let vault = vault
         let boundary = ProviderAPI { requested, request in
             guard requested == provider else { throw ProviderFailure(.invalidRequest) }
@@ -372,15 +378,24 @@ final class ProviderAccountSession: ObservableObject {
         if accounts[provider]?.failure?.kind == .authorization { accounts[provider]?.failure = nil }
         return .init(channelID: channels[0].id, scopes: scopes)
     }
+    private var lastTwitchValidatedAt: TimeInterval = -.infinity
+    private func validateTwitchIfStale(maxAge: TimeInterval = 30) async throws {
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - lastTwitchValidatedAt < maxAge { return }
+        try await vault.validateTwitch()
+        lastTwitchValidatedAt = ProcessInfo.processInfo.systemUptime
+    }
     func refresh(_ provider: ManagedProvider) {
         guard canRequest(provider), [.youtube, .twitch, .restream].contains(provider) else { return }
         let generation = begin(provider, action: "Reading authorized channels and events")
         jobs[provider] = Task { [weak self] in
             guard let self else { return }
             do {
-                if provider == .twitch { try await vault.validateTwitch() }
-                let api = api(), channels = try await api.channels(provider)
-                let events = provider == .twitch ? [] : try await api.upcoming(provider)
+                if provider == .twitch { try await validateTwitchIfStale() }
+                let api = api()
+                async let channelsTask = api.channels(provider)
+                async let eventsTask: [ProviderEvent] = provider == .twitch ? [] : api.upcoming(provider)
+                let (channels, events) = try await (channelsTask, eventsTask)
                 let scopes = provider == .restream ? (restream.providerGrantedScopes ?? []).sorted() : await vault.scopes(provider)
                 guard isCurrent(provider, generation) else { return }
                 accounts[provider]?.channels = channels

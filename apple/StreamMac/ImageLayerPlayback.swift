@@ -145,11 +145,9 @@ enum ImageAssetClassifier {
 /// pixel aspect preserved. Stateless and thread-safe; the caller holds (or
 /// the decoder starts) the security-scope grant.
 enum ImageLayerDecoder {
-    /// Raster decode ceiling (pixels per side): beyond it the image decodes
-    /// through the thumbnail path at the ceiling instead of allocating an
-    /// unbounded bitmap on the render tick. 12K per side is far past any
-    /// realistic overlay/logo asset.
-    static let maximumRasterPixelSize = 12_000
+    /// Raster decode ceiling (pixels per side): matches 4K canvas ceiling so a
+    /// pathological image cannot allocate hundreds of megabytes of RGBA backing.
+    static let maximumRasterPixelSize = 4_096
     /// PDFs are vector: rasterize at 4× the 72-dpi media box so a logo stays
     /// crisp scaled up to full-frame 4K.
     static let vectorRasterizationDPI = 288.0
@@ -169,7 +167,7 @@ enum ImageLayerDecoder {
             let width = (properties?[kCGImagePropertyPixelWidth as String] as? Int) ?? 0
             let height = (properties?[kCGImagePropertyPixelHeight as String] as? Int) ?? 0
             guard max(width, height) > maximumRasterPixelSize else {
-                return CGImageSourceCreateImageAtIndex(source, 0, nil)
+                return CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
             }
             // Oversized raster: decode a bounded thumbnail (alpha and color
             // space preserved) rather than an unbounded bitmap.
@@ -226,9 +224,10 @@ final class ImageLayerImageStore: @unchecked Sendable {
     /// thread-safe; the renderer's Metal-backed context bakes it on first
     /// paint.
     private var images: [String: CIImage] = [:]
-    /// Bounded like the renderer's generated cache: a replace/relink churns
-    /// keys, so the store clears itself past the cap rather than growing
-    /// without bound.
+    private var order: [String] = []
+    private var bookmarkDigestCache: [Data: String] = [:]
+    private var failedBookmarks: Set<String> = []
+    /// Bounded LRU cache: evicts oldest entries without wiping every live image.
     private let cacheLimit = 64
 
     /// Publishes (or replaces) the decoded image for a payload cache key.
@@ -236,37 +235,70 @@ final class ImageLayerImageStore: @unchecked Sendable {
     /// back to paint-nothing, not keep showing stale pixels.
     func publish(_ image: CIImage?, forKey key: String) {
         os_unfair_lock_lock(&lock)
-        if images.count >= cacheLimit {
-            images.removeAll()
+        if let image {
+            images[key] = image
+            order.removeAll { $0 == key }
+            order.append(key)
+            while order.count > cacheLimit {
+                images.removeValue(forKey: order.removeFirst())
+            }
+            failedBookmarks.remove(key)
+        } else {
+            images.removeValue(forKey: key)
+            order.removeAll { $0 == key }
         }
-        images[key] = image
         os_unfair_lock_unlock(&lock)
+    }
+
+    private func bookmarkKeyLocked(for bookmark: Data) -> String {
+        if let cached = bookmarkDigestCache[bookmark] { return cached }
+        let key = "bookmark/\(AssetContentHasher.sha256(of: bookmark))"
+        if bookmarkDigestCache.count >= 256 { bookmarkDigestCache.removeAll() }
+        bookmarkDigestCache[bookmark] = key
+        return key
     }
 
     /// The decoded image for a payload: the published library/coordinator
     /// image (keyed by `payload.cacheKey`) wins; otherwise the payload's own
-    /// bookmark decodes on demand and caches under the BOOKMARK key (never
-    /// the asset key, so a stale self-contained decode can't clobber a
-    /// library replace's republish). Nil — paint nothing — when neither
-    /// resolves.
+    /// bookmark decodes on demand and caches under the BOOKMARK key (checked
+    /// here too so asset+bookmark payloads never re-decode at 60 fps).
     func image(for payload: ImageSourcePayload) -> CIImage? {
+        let primaryKey = payload.assetIdentifier.map { "asset/\($0)" }
+        let bookmarkKey: String?
         os_unfair_lock_lock(&lock)
-        if let image = images[payload.cacheKey] {
+        if let primaryKey, let image = images[primaryKey] {
             os_unfair_lock_unlock(&lock)
             return image
         }
+        if let bookmark = payload.bookmarkData {
+            let bKey = bookmarkKeyLocked(for: bookmark)
+            bookmarkKey = bKey
+            if let image = images[bKey] {
+                os_unfair_lock_unlock(&lock)
+                return image
+            }
+            if failedBookmarks.contains(bKey) {
+                os_unfair_lock_unlock(&lock)
+                return nil
+            }
+        } else {
+            bookmarkKey = nil
+        }
         os_unfair_lock_unlock(&lock)
 
-        // Self-contained fallback (A02's pattern): the payload's own
-        // security-scoped bookmark. Covers layers imported before the asset
-        // library was wired and library copies whose registry is unavailable.
-        guard let bookmark = payload.bookmarkData,
-              let resolved = AssetBookmarkCodec.resolve(bookmark),
+        guard let bookmark = payload.bookmarkData, let bookmarkKey else { return nil }
+        guard let resolved = AssetBookmarkCodec.resolve(bookmark),
               let probed = try? Self.probeSync(url: resolved.url),
               let cgImage = ImageLayerDecoder.decode(url: resolved.url, flavor: probed.flavor)
-        else { return nil }
+        else {
+            os_unfair_lock_lock(&lock)
+            if failedBookmarks.count >= 128 { failedBookmarks.removeAll() }
+            failedBookmarks.insert(bookmarkKey)
+            os_unfair_lock_unlock(&lock)
+            return nil
+        }
         let image = CIImage(cgImage: cgImage)
-        publish(image, forKey: "bookmark/\(AssetContentHasher.sha256(of: bookmark))")
+        publish(image, forKey: bookmarkKey)
         return image
     }
 
@@ -311,6 +343,7 @@ final class ImageLayerCoordinator: ObservableObject {
         self.assetLibrary = assetLibrary
         cancellables.removeAll()
         assetLibrary.$assets
+            .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.republishLibraryImages()
             }
@@ -330,23 +363,24 @@ final class ImageLayerCoordinator: ObservableObject {
     /// its own bookmark regardless, so a library-less import still renders.
     func importImage(at url: URL) async -> Result<ImageSourcePayload, ImageAssetFormatError> {
         let accessing = url.startAccessingSecurityScopedResource()
+        defer { if accessing { url.stopAccessingSecurityScopedResource() } }
         let probed: ProbedImageAsset
         switch ImageAssetClassifier.probe(url: url) {
-        case .failure(let error):
-            if accessing { url.stopAccessingSecurityScopedResource() }
-            return .failure(error)
+        case .failure(let error): return .failure(error)
         case .success(let value): probed = value
         }
         guard var payload = ImageAssetClassifier.payload(forPickedFile: url, probed: probed) else {
-            if accessing { url.stopAccessingSecurityScopedResource() }
             return .failure(ImageAssetFormatError("Access to the picked file couldn't be persisted."))
         }
-        if accessing { url.stopAccessingSecurityScopedResource() }
+        let image = await Task.detached(priority: .userInitiated) {
+            ImageLayerDecoder.decode(url: url, flavor: probed.flavor)
+        }.value
+        guard let image else { return .failure(ImageAssetFormatError("The image could not be decoded.")) }
 
         if let asset = await assetLibrary?.importFile(at: url, mode: .copy) {
             payload.assetIdentifier = asset.id.rawValue.uuidString
         }
-        publishDecode(forKey: payload.cacheKey, url: url, flavor: probed.flavor)
+        ImageLayerImageStore.shared.publish(CIImage(cgImage: image), forKey: payload.cacheKey)
         return .success(payload)
     }
 

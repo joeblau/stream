@@ -8,15 +8,16 @@ type Room = { expires: number; capacity: number; locked: boolean; ended: boolean
 const protocol = 'stream-interview-v1';
 const json = (value: unknown, status = 200) => Response.json(value, { status, headers: { 'Cache-Control': 'no-store' } });
 const fail = (status: number, error: string) => json({ error }, status);
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
 const hex = (bytes: Uint8Array) => [...bytes].map(b => b.toString(16).padStart(2, '0')).join('');
 const token = () => hex(crypto.getRandomValues(new Uint8Array(32)));
-const digest = async (value: string) => hex(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))));
+const digest = async (value: string) => hex(new Uint8Array(await crypto.subtle.digest('SHA-256', textEncoder.encode(value))));
 async function authorized(request: Request, secret: string | undefined) {
   if (!secret) return false;
   const incoming = request.headers.get('Authorization')?.replace(/^Bearer /, '') ?? '';
   if (incoming.length > 1024) return false;
-  const bytes = (value: string) => new TextEncoder().encode(value);
-  return crypto.subtle.timingSafeEqual(bytes(await digest(incoming)), bytes(await digest(secret)));
+  return crypto.subtle.timingSafeEqual(textEncoder.encode(await digest(incoming)), textEncoder.encode(await digest(secret)));
 }
 async function body(request: Request | Response): Promise<Record<string, unknown>> {
   const reader = request.body?.getReader();
@@ -30,7 +31,7 @@ async function body(request: Request | Response): Promise<Record<string, unknown
   } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
   const data = new Uint8Array(size); let offset = 0;
   for (const chunk of chunks) { data.set(chunk, offset); offset += chunk.length; }
-  const parsed: unknown = JSON.parse(new TextDecoder().decode(data));
+  const parsed: unknown = JSON.parse(textDecoder.decode(data));
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Expected object');
   return parsed as Record<string, unknown>;
 }
@@ -104,7 +105,17 @@ export class InterviewRoom extends DurableObject<Env> {
   }
   private room(): Room | undefined { return this.ctx.storage.sql.exec<{value: string}>('SELECT value FROM settings WHERE id=1').toArray().map(row => JSON.parse(row.value) as Room)[0]; }
   private save(room: Room) { this.ctx.storage.sql.exec('INSERT OR REPLACE INTO settings (id,value) VALUES (1,?)', JSON.stringify(room)); }
-  private peers() { return this.ctx.getWebSockets().map(socket => ({ socket, peer: socket.deserializeAttachment() as Peer })).filter(({peer}) => this.ctx.storage.sql.exec<{generation: string}>('SELECT generation FROM sessions WHERE id=?', peer.id).toArray()[0]?.generation === peer.generation); }
+  private peers() {
+    const sockets = this.ctx.getWebSockets();
+    if (!sockets.length) return [];
+    // Single SQLite query instead of N+1 per-peer queries on every WS frame.
+    const active = new Map<string, string>();
+    for (const row of this.ctx.storage.sql.exec<{id: string; generation: string}>('SELECT id, generation FROM sessions').toArray()) {
+      active.set(row.id, row.generation);
+    }
+    return sockets.map(socket => ({ socket, peer: socket.deserializeAttachment() as Peer }))
+      .filter(({peer}) => active.get(peer.id) === peer.generation);
+  }
   private emit(socket: WebSocket, value: unknown) {
     const peer = socket.deserializeAttachment() as Peer;
     if (peer.deliveries.length >= 32) {
@@ -171,7 +182,6 @@ export class InterviewRoom extends DurableObject<Env> {
       if (!this.env.TURN_KEY_ID || !this.env.TURN_KEY_API_TOKEN) return fail(503, 'TURN service is not configured');
       const previous = this.ctx.storage.sql.exec<{requested: number}>('SELECT requested FROM turn_limits WHERE hash=?', invite.hash).toArray()[0];
       if (previous && Date.now() - previous.requested < 60_000) return fail(429, 'TURN refresh rate exceeded');
-      this.ctx.storage.sql.exec('INSERT OR REPLACE INTO turn_limits(hash,requested) VALUES(?,?)', invite.hash, Date.now());
       let response: Response;
       try {
         response = await fetch(`https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(this.env.TURN_KEY_ID)}/credentials/generate-ice-servers`, { method: 'POST', headers: { Authorization: `Bearer ${this.env.TURN_KEY_API_TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ ttl: 600 }), signal: AbortSignal.timeout(8000) });
@@ -181,7 +191,11 @@ export class InterviewRoom extends DurableObject<Env> {
         const data = await body(response);
         const currentRoom = this.room(); const currentInvite = await this.lookup(secret);
         if (!currentRoom || currentRoom.ended || currentRoom.expires <= Date.now() || !currentInvite || !this.peers().some(({peer}) => peer.hash === invite.hash && peer.generation === connected.generation)) return fail(401, 'Peer authorization changed');
-        return json(relayConfiguration(data));
+        const config = relayConfiguration(data);
+        // Record the rate-limit timestamp only after valid credentials are issued
+        // so upstream 503/timeout blips do not lock the peer out for 60 seconds.
+        this.ctx.storage.sql.exec('INSERT OR REPLACE INTO turn_limits(hash,requested) VALUES(?,?)', invite.hash, Date.now());
+        return json(config);
       } catch { return fail(502, 'Invalid TURN response'); }
     }
     if (!url.pathname.endsWith('/socket') || request.method !== 'GET' || request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return fail(405, 'WebSocket upgrade required');
@@ -217,7 +231,7 @@ export class InterviewRoom extends DurableObject<Env> {
     if (!room || room.ended || room.expires <= Date.now()) { socket.close(4000, 'Room expired'); return; }
     const invite = this.ctx.storage.sql.exec<Invite>('SELECT * FROM invites WHERE id=?', peer.id).toArray()[0];
     if (!invite || invite.revoked || !this.peers().some(item => item.peer.generation === peer.generation)) { socket.close(4003, 'Invite revoked'); return; }
-    if (typeof message !== 'string' || new TextEncoder().encode(message).length > 65536) { socket.close(1009, 'Message exceeds limit'); return; }
+    if (typeof message !== 'string' || (message.length * 3 > 65536 && textEncoder.encode(message).length > 65536)) { socket.close(1009, 'Message exceeds limit'); return; }
     if (Date.now() - peer.window > 1000) { peer.window = Date.now(); peer.count = 0; peer.ackCount = 0; }
     let data: Record<string, unknown>;
     try { const value: unknown = JSON.parse(message); if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(); data = value as Record<string, unknown>; } catch {
@@ -281,7 +295,7 @@ export class InterviewRoom extends DurableObject<Env> {
     }
     socket.close(code === 1005 ? 1000 : code, reason); this.roster();
   }
-  webSocketError(socket: WebSocket) { socket.close(1011, 'Connection failed'); this.webSocketClose(socket, 1011, 'Connection failed', false); }
+  webSocketError(socket: WebSocket) { this.webSocketClose(socket, 1011, 'Connection failed', false); }
   private async end() {
     const room = this.room(); if (room) { room.ended = true; room.program = false; room.recording = false; this.save(room); }
     this.ctx.storage.sql.exec('UPDATE invites SET revoked=1');

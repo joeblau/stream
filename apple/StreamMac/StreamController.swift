@@ -73,11 +73,18 @@ final class StreamController: ObservableObject {
     @Published private(set) var previewResourceLevel: DesktopResourceBudget.PreviewLevel = .normal
     @Published private var monitorDeliveryFailures: [String: String] = [:]
     var previewResourceNotice: String? { monitorDeliveryFailures.values.sorted().first ?? previewResourceLevel.notice }
-    /// The latest STAGED composition for the PREVIEW monitor, ~30 fps (W03:
-    /// rendered by the preview engine, so staged edits never touch program).
-    @Published private(set) var previewImage: CGImage?
-    /// The latest PROGRAM composition for the PROGRAM monitor, ~30 fps.
-    @Published private(set) var programImage: CGImage?
+    /// Isolated high-frequency frame sink (30–60 fps). Keeping video frames off
+    /// `@Published` prevents full-window SwiftUI redraw storms on every frame.
+    let monitorFrames = MonitorFrameStore()
+    var previewImage: CGImage? { monitorFrames.previewImage }
+    var programImage: CGImage? { monitorFrames.programImage }
+    /// True only when an on-screen preview monitor is visibly needed (off-air
+    /// annotation or secondary preview). Avoids running a duplicate GPU
+    /// composition engine during single-monitor direct-live editing.
+    private var primaryPreviewMonitorDemanded = false
+    private var previewEngineDemanded: Bool {
+        previewState == .active && (primaryPreviewMonitorDemanded || secondaryMonitorsEnabled)
+    }
     @Published var errorMessage: String?
     @Published private(set) var isRehearsing = false
     private var rehearsalOwnsPreview = false
@@ -142,6 +149,7 @@ final class StreamController: ObservableObject {
     /// monotonic host clock the video engines anchor on, and fans the program
     /// mix out to the publisher and the recorder through independent bounded
     /// taps. Runs with the W02 pipeline demand.
+    private let audioCaptureHoldbackToken = UUID()
     private let audioEngine: AudioMixEngine
     /// A07 (issue #119): headphone monitoring — plays the engine's MONITOR
     /// bus (same routing as program, own master gain, A04 solo-in-place) to
@@ -193,8 +201,8 @@ final class StreamController: ObservableObject {
     /// monitor only. Same source providers, independent tick — preview work
     /// can never delay or re-anchor the program engine.
     private let previewEngine: CompositionEngine
-    @Published private(set) var secondaryPreviewImage: CGImage?
-    @Published private(set) var secondaryProgramImage: CGImage?
+    var secondaryPreviewImage: CGImage? { monitorFrames.secondaryPreviewImage }
+    var secondaryProgramImage: CGImage? { monitorFrames.secondaryProgramImage }
     @Published private(set) var activeSecondaryProfile = OutputProfile(canvasWidth: 720, canvasHeight: 1280, frameRate: 24)
     private var secondaryMonitorsEnabled = false
     private var secondaryPreviewSubscription: OptionalMonitorDelivery?
@@ -1250,10 +1258,10 @@ final class StreamController: ObservableObject {
     }
     private func setMonitorImage(_ value: CGImage?, for endpoint: MonitorEndpoint) {
         switch endpoint {
-        case .preview: previewImage = value
-        case .program: programImage = value
-        case .secondaryPreview: secondaryPreviewImage = value
-        case .secondaryProgram: secondaryProgramImage = value
+        case .preview: monitorFrames.previewImage = value
+        case .program: monitorFrames.programImage = value
+        case .secondaryPreview: monitorFrames.secondaryPreviewImage = value
+        case .secondaryProgram: monitorFrames.secondaryProgramImage = value
         }
     }
     private func retireMonitor(_ endpoint: MonitorEndpoint) {
@@ -1264,7 +1272,7 @@ final class StreamController: ObservableObject {
     }
     private func configureMonitor(_ endpoint: MonitorEndpoint, engine: CompositionEngine,
                                   size: CGSize, canvas: OutputCanvas, plane: StableFrameDomainID.Plane,
-                                  replacePending: Bool = false) {
+                                  replacePending: Bool = false, deckOnly: Bool = false) {
         let width = Int(size.width.rounded()), height = Int(size.height.rounded())
         if let existing = monitorDelivery(endpoint), existing.width == width, existing.height == height,
            !replacePending || existing.installTask == nil { return }
@@ -1302,7 +1310,7 @@ final class StreamController: ObservableObject {
                     width: width, height: height, sourceSize: actualSize, canvas: canvas)
                 monitor.delivery = delivery
                 try await delivery.install(shouldTransfer: {
-                    converter.admitsFrame(throttleNanoseconds: throttle.nanoseconds)
+                    converter.admitsFrame(throttleNanoseconds: deckOnly ? 1_000_000_000 : throttle.nanoseconds)
                 }) { frame in
                     if let image = converter.makeImage(frame) { handoff.enqueue(image) }
                 }
@@ -1320,10 +1328,52 @@ final class StreamController: ObservableObject {
             }
         }
     }
+    func sceneThumbnailFrames() -> SourceFrameLookup {
+        let sources = capturePool.frames
+        let guests = guestVideoFrames
+        return SourceFrameLookup(camera: { sources.cameraFrame(for: $0) },
+            screen: { sources.screenFrame(for: $0) }, media: { sources.thumbnailMediaFrame(for: $0) },
+            pdf: { sources.mediaFrame(for: $0, canvasSize: $1) },
+            guest: { payload, time in
+                guard let slot = payload.slotID else { return nil }
+                return guests.pixels(slot: slot, role: payload.role == .camera ? .camera : .screen, at: time, program: false)
+            })
+    }
+
+    private var deckProgramMonitorActive = false
+
+    func updateDeckProgramMonitor(needed: Bool) {
+        guard previewState != .active else { return }
+        if needed && isPipelineRunning {
+            deckProgramMonitorActive = true
+            configureMonitor(.program, engine: engine, size: activeProfile.canvasSize, canvas: .program, plane: .program, deckOnly: true)
+        } else if deckProgramMonitorActive {
+            retireMonitor(.program)
+            deckProgramMonitorActive = false
+        }
+    }
+
+    func setPreviewMonitorDemand(_ needed: Bool) {
+        guard primaryPreviewMonitorDemanded != needed else { return }
+        primaryPreviewMonitorDemanded = needed
+        refreshPrimaryMonitors()
+        syncPreviewEngineDemand()
+    }
+    private func syncPreviewEngineDemand() {
+        if previewEngineDemanded && isPipelineRunning {
+            startPreviewEngine()
+        } else {
+            schedulePreviewGeometry { await $0.stop() }
+        }
+    }
     private func refreshPrimaryMonitors(replacePending: Bool = false) {
         guard previewState == .active else { return }
-        configureMonitor(.preview, engine: previewEngine, size: resourcePreviewSize(activeProfile.canvasSize),
-                         canvas: .program, plane: .preview, replacePending: replacePending)
+        if primaryPreviewMonitorDemanded {
+            configureMonitor(.preview, engine: previewEngine, size: resourcePreviewSize(activeProfile.canvasSize),
+                             canvas: .program, plane: .preview, replacePending: replacePending)
+        } else {
+            retireMonitor(.preview)
+        }
         configureMonitor(.program, engine: engine, size: activeProfile.canvasSize,
                          canvas: .program, plane: .program, replacePending: replacePending)
     }
@@ -1334,13 +1384,14 @@ final class StreamController: ObservableObject {
         guard previewState == .idle else { return }
         settings = settingsStore.load()
         applyOutputProfile(settings.outputProfile)
+        updateDeckProgramMonitor(needed: false)
         previewState = .active
         refreshPrimaryMonitors()
         refreshSecondaryMonitors()
         if isPipelineRunning {
             // The pipeline is already up for a stream/recording — join it with
-            // the preview engine (startPipeline covers the 0 → 1 case below).
-            startPreviewEngine()
+            // the preview engine only when a preview monitor is actually needed.
+            syncPreviewEngineDemand()
         }
         updatePipelineDemand()
     }
@@ -1354,15 +1405,19 @@ final class StreamController: ObservableObject {
         retireMonitor(.program)
         previewState = .idle
         refreshSecondaryMonitors()
-        previewImage = nil
-        programImage = nil
+        monitorFrames.previewImage = nil
+        monitorFrames.programImage = nil
         schedulePreviewGeometry { await $0.stop() }
         updatePipelineDemand()
     }
 
     /// (Re)starts the preview engine on the current staged composition. Only
-    /// called while the monitors are visible and the pipeline is running.
+    /// called while a preview monitor is visibly needed and the pipeline runs.
     private func startPreviewEngine() {
+        guard previewEngineDemanded else {
+            schedulePreviewGeometry { await $0.stop() }
+            return
+        }
         let staged = previewProgram.stagedScene
         let canvasSize = resourcePreviewSize(activeProfile.canvasSize)
         let fps = min(encodeFrameRate, previewResourceLevel.maximumFrameRate)
@@ -1423,6 +1478,7 @@ final class StreamController: ObservableObject {
         secondaryMonitorsEnabled = enabled
         updateSecondaryGeometryIfIdle()
         refreshSecondaryMonitors()
+        syncPreviewEngineDemand()
         reconcileSourceDemand()
     }
     private func refreshSecondaryMonitors(replacePending: Bool = false) {
@@ -2128,7 +2184,7 @@ final class StreamController: ObservableObject {
             facts.destinationErrors += errors.map { "\(destination.name): \($0)" }
             let canvasProfile = destination.canvas == .secondary ? activeSecondaryProfile : settings.outputProfile
             let profile = destination.effectiveProfile(program: canvasProfile)
-            facts.profileErrors += (destination.ingestLimits ?? .conservative(for: destination.transport))
+            facts.profileErrors += destination.effectiveIngestLimits
                 .errors(profile: profile, codec: destination.videoCodec,
                         keyframeSeconds: destination.keyframeSeconds ?? 2, audioBitrate: destination.audioBitrate)
             if !destination.transport.supports(destination.videoCodec) {
@@ -2402,6 +2458,9 @@ final class StreamController: ObservableObject {
         mediaAudioChannelIDs = []; mediaAudioDemand.replace([:])
         let micBox = channelFXBoxes[micID]!
         Task {
+            // Hardware and screen capture deliver timestamped PCM in batches.
+            // Let callbacks fill the ring before reading it, preserving the original A/V clock.
+            await audioEngine.reserveCaptureHoldback(token: audioCaptureHoldbackToken, milliseconds: 40)
             await audioEngine.run()
             await audioEngine.setBusGain(.program, gain: self.privacySlateActive ? 0 : self.programBusGain)
             await audioEngine.addChannel(micID, resetInsert: { micBox.reset() }) { sample in
@@ -2536,6 +2595,7 @@ final class StreamController: ObservableObject {
         guestProgramReturnAuthority.change(active: false)
         guestReturnVideoSink?.stopProgramReturn()
         isPipelineRunning = false
+        updateDeckProgramMonitor(needed: false)
         resilienceTask?.cancel(); resilienceTask = nil
         failureTracker.resetObservations()
         resilientFrames.clear()
@@ -2739,7 +2799,10 @@ final class StreamController: ObservableObject {
                 ?? resilience.policy.defaultSourceMode
             return "\(source.name): \(mode.label)\(reported.contains(sourceKey) ? " (unavailable)" : " (restore when ready)")"
         }
-        sourceFailoverStatus = status.isEmpty && !failures.isEmpty ? ["\(failures.count) inline sources use their configured fallback."] : status
+        let nextFailover = status.isEmpty && !failures.isEmpty ? ["\(failures.count) inline sources use their configured fallback."] : status
+        if sourceFailoverStatus != nextFailover {
+            sourceFailoverStatus = nextFailover
+        }
         let registry = SceneGraph.index(sceneStore.scenes)
         let watched = fallbackOriginalScene ?? previewProgram.programScene
         let watchedLayers = watched.map { SceneGraph.flattenedVisibleLayers(of: $0, in: registry) } ?? []
@@ -3113,7 +3176,9 @@ extension StreamController {
         diagnostics.howlRiskByChannel = risks
         diagnostics.routeIssues = FeedbackRouteAnalyzer.issues(for: input)
         diagnostics.voiceIsolationActive = voiceIsolationActive
-        feedbackDiagnostics = diagnostics
+        if feedbackDiagnostics != diagnostics {
+            feedbackDiagnostics = diagnostics
+        }
 
         let signature = (diagnostics.routeIssues.map(\.id)
             + risks.filter { $0.value.isWarning }.map { "howl.\($0.key)" }).sorted()

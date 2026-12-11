@@ -45,9 +45,19 @@ enum SceneBrowserReordering {
 /// Native menu-bar navigation provides a keyboard path without intercepting
 /// text editing or introducing global shortcuts. Resolve selection on invoke.
 struct SceneBrowserReorderingCommands: Commands {
-    @ObservedObject var store: SceneStore
-    @ObservedObject var dispatcher: StudioCommandDispatcher
+    let store: SceneStore
+    let dispatcher: StudioCommandDispatcher
     let isCurrentRuntime: () -> Bool
+    /// Observed instead of the dispatcher, which republishes every preview
+    /// frame; this changes only when the selection or its movability does.
+    @ObservedObject var menu: StudioMenuState
+
+    init(store: SceneStore, dispatcher: StudioCommandDispatcher, isCurrentRuntime: @escaping () -> Bool, menu: StudioMenuState? = nil) {
+        self.store = store
+        self.dispatcher = dispatcher
+        self.isCurrentRuntime = isCurrentRuntime
+        _menu = ObservedObject(wrappedValue: menu ?? StudioMenuState(dispatcher: dispatcher, store: store))
+    }
 
     var body: some Commands {
         CommandMenu("Scene") {

@@ -3,38 +3,9 @@ import SwiftUI
 import StreamCore
 import UniformTypeIdentifiers
 
-/// The persistent studio shell (W01): one window with three columns —
-///
-///     ┌──────────┬────────────────────────────────────┬────────────┐
-///     │  Scenes  │  PROGRAM — the screen on air       │  Comments  │
-///     │  browser │  ────────────────────────────────  │            │
-///     │  (S02)   │  Layers              [Properties]  │            │
-///     │          │  ────────────────────────────────  │            │
-///     │          │  Transport bar                     │            │
-///     └──────────┴────────────────────────────────────┴────────────┘
-///
-/// Scenes sit on the left, the screens and the layer editor in the middle,
-/// and comments on the right. Everything else — sources, destinations,
-/// outputs, audio, mixer, sound, guests, macros, assets, controllers,
-/// diagnostics, help — lives in the settings page (`StudioSettingsPage`,
-/// ⌘,): a macOS-style list of groups with the selected group beside it. The
-/// window-modal sheet edits the shared
-/// `SettingsSession` draft for its draft-backed groups (applied only via the
-/// explicit Apply), and Escape/Done dismisses it and returns keyboard focus
-/// to the previously focused panel (W04).
-///
-/// The side columns are `HSplitView` panes, so they resize by dragging and
-/// collapse/restore from the toolbar toggles; pane visibility persists in
-/// `UserDefaults` (`@AppStorage`). The canvas is ONE screen: the program
-/// output, edited in place. The studio always runs W03 direct-live editing —
-/// every scene selection and edit is an implicit take — so there is no
-/// Preview monitor, Take, or Revert in this shell. Under the screen sits the
-/// layer list; the scene and selected-layer properties open from its
-/// Properties button. W02 session
-/// states surface in the status strip (StatsHUD + recording status) and the
-/// transport bar (acknowledged-connection LIVE badge, per-state Go Live
-/// button); window close while an output is active is confirmed in-window
-/// via `WindowCloseGuard`.
+/// The studio window shows the scene browser, Program monitor, and inspector.
+/// Each scene's disclosure opens its layer list and actions in the sidebar.
+/// Selecting a scene sends it to Program through the command dispatcher.
 struct MainWindowView: View {
     @EnvironmentObject private var workspace: StudioWorkspace
     @EnvironmentObject private var sceneStore: SceneStore
@@ -63,7 +34,6 @@ struct MainWindowView: View {
     /// Shared Restream chat connection: the sidebar shows it and the settings
     /// pane edits its credentials (W04 — one instance, one sign-in).
     private var chat: RestreamChat { workspace.runtime.chat.restream }
-    @State private var showPreflight = false
 
     /// W06 first-run gating (persisted by the app): while false, the studio
     /// window presents the setup-guide sheet.
@@ -82,11 +52,22 @@ struct MainWindowView: View {
     @AppStorage("studio.showDiagnostics") private var showDiagnostics = true
     /// The settings group shown when the page opens (restored across launches).
     @AppStorage("studio.settingsPane") private var settingsPaneID = StudioSettingsPane.general.rawValue
-    /// Height of the layer editor under the monitors (dragged by its handle).
-    @AppStorage("studio.layerEditorHeight") private var layerEditorHeight = MainWindowView.defaultLayerEditorHeight
-    private static let defaultLayerEditorHeight = 280.0
+    /// Corner radius of the program screen.
+    private static let monitorCornerRadius: CGFloat = 12
+    @State private var noticeText: String?
+    @State private var noticeID = UUID()
+
+    private enum InspectorTab: String, CaseIterable {
+        case chat = "Chat"
+        case options = "Options"
+        case library = "Library"
+    }
+    @State private var inspectorTab = InspectorTab.chat
+    @Namespace private var inspectorTabSelection
     /// The scene / selected-layer properties popover of the layer editor.
     @State private var showLayerProperties = false
+    @State private var imagePickerPresented = false
+    @State private var monitorDropTargeted = false
 
     /// Keyboard-focus tracking per panel, so dismissing settings returns
     /// focus to wherever it was (W04 acceptance).
@@ -94,11 +75,34 @@ struct MainWindowView: View {
         case scenes, canvas, chat, settings
     }
     @FocusState private var focusedPanel: StudioPanel?
-    @State private var dragStartEditorHeight: Double?
+    private enum StreamConfirmation {
+        case start, end
+
+        var title: String { self == .start ? "Go live?" : "End the stream?" }
+        var actionTitle: String { self == .start ? "Go Live" : "End Stream" }
+        var message: String {
+            self == .start ? "Studio will start publishing to your enabled destinations."
+                           : "Studio will stop sending your live feed to all active destinations."
+        }
+    }
+    @State private var streamConfirmation: StreamConfirmation?
+    @State private var showLayerEditor = false
     @State private var panelBeforeSettings: StudioPanel?
 
     var body: some View {
         studioPanels
+        .alert(streamConfirmation?.title ?? "", isPresented: Binding(
+            get: { streamConfirmation != nil },
+            set: { if !$0 { streamConfirmation = nil } }
+        ), presenting: streamConfirmation) { confirmation in
+            Button("Cancel", role: .cancel) {}
+                .keyboardShortcut(.defaultAction)
+            Button(confirmation.actionTitle, role: confirmation == .end ? .destructive : nil) {
+                dispatcher.execute(confirmation == .start ? .startStream : .stopStream)
+            }
+        } message: { confirmation in
+            Text(confirmation.message)
+        }
         .background(StudioFocusAttachment(coordinator: nativeFocus))
         .background(ManagedStartSheetHost(controller: controller, willPresent: {
             panelBeforeSheet = focusedPanel; nativeFocus.remember("controller-sheet")
@@ -116,50 +120,85 @@ struct MainWindowView: View {
     }
 
     private var studioPanels: some View {
-        HSplitView {
-            if showScenesPanel {
-                SceneBrowserView()
-                    .studioGlassNavigation()
-                    .studioPanelSurface()
-                    .frame(minWidth: 180, idealWidth: 220, maxWidth: 320)
-                    .focusable()
-                    .focused($focusedPanel, equals: .scenes)
-                    .accessibilityElement(children: .contain)
-                    .accessibilityLabel("Scenes panel")
-                    .accessibilitySortPriority(5)
-            }
-            canvasPanel
+        StudioWindowSplit(
+            scenesVisible: panelVisibility(.scenes),
+            inspectorVisible: panelVisibility(.chat),
+            newScene: {
+                dispatcher.execute(.addScene)
+            },
+            newFolder: { dispatcher.execute(.addSceneFolder(named: nil)) },
+            sidebar: SceneBrowserView(openLayerEditor: { showLayerEditor = true },
+                                      openProperties: { showLayerProperties = true },
+                                      importImage: { url, id in await addImageLayer(from: url, to: id) })
+                .focusable()
+                .focused($focusedPanel, equals: .scenes)
+                .focusEffectDisabled()
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("Scenes panel")
+                .accessibilitySortPriority(5),
+            canvas: canvasPanel
                 .studioPanelSurface()
-                .frame(minWidth: 480)
-                .layoutPriority(1)
                 .focusable()
                 .focused($focusedPanel, equals: .canvas)
+                .focusEffectDisabled()
                 .accessibilityElement(children: .contain)
-                .accessibilityLabel("Preview and program panel")
-                .accessibilitySortPriority(4)
-            if showChatPanel {
-                ChatSidebarView(coordinator: workspace.runtime.chat)
-                    .studioGlassNavigation()
-                    .studioPanelSurface()
-                    .frame(maxWidth: 420)
-                    .focusable()
-                    .focused($focusedPanel, equals: .chat)
-                    .accessibilityElement(children: .contain)
-                    .accessibilityLabel("Chat panel")
-                    .accessibilitySortPriority(3)
+                .accessibilityLabel("Program panel")
+                .accessibilitySortPriority(4),
+            inspector: inspectorContent
+                .focusable()
+                .focused($focusedPanel, equals: .chat)
+                .focusEffectDisabled()
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("Studio inspector")
+                .accessibilitySortPriority(3),
+            transport: transportControls
+        )
+        .ignoresSafeArea(.container, edges: .top)
+        .studioSheet(isPresented: $showLayerEditor) {
+            VStack(alignment: .trailing) {
+                LayerPanelView { imagePickerPresented = true }
+                    .fileImporter(isPresented: $imagePickerPresented, allowedContentTypes: ImageAssetClassifier.allowedContentTypes) { result in
+                        if case .success(let url) = result { Task { await addImageLayer(from: url) } }
+                    }
+                Button("Done") { showLayerEditor = false }.padding(12)
             }
+            .frame(width: 420, height: 520)
+        }
+        .studioSheet(isPresented: $showLayerProperties) {
+            VStack(alignment: .trailing) {
+                layerInspector
+                Button("Done") { showLayerProperties = false }.padding(12)
+            }
+            .frame(width: 420, height: 520)
         }
         .background(StudioShortcutWindowAttachment(shortcuts: shortcuts))
-        .studioSheet(isPresented: $session.isPresented) {
-            settingsPane
-                .frame(width: 900, height: 600)
-                .accessibilityLabel("Settings")
-                .studioSheet(isPresented: $shortcuts.palettePresented, onDismiss: paletteDidDismiss) {
-                    StudioCommandPalette(shortcuts: shortcuts, actions: commandActions)
-                }
-                .studioSheet(isPresented: $shortcuts.editorPresented, onDismiss: restoreCommandFocus) {
-                    StudioShortcutEditor(shortcuts: shortcuts, actions: commandActions)
-                }
+        .background {
+            StudioSettingsWindow(isPresented: $session.isPresented) {
+                settingsPane
+                    .frame(minWidth: 720, minHeight: 460)
+                    .ignoresSafeArea(.container, edges: .top)
+                    .studioSheet(isPresented: $shortcuts.palettePresented, onDismiss: paletteDidDismiss) {
+                        StudioCommandPalette(shortcuts: shortcuts, actions: commandActions)
+                    }
+                    .studioSheet(isPresented: $shortcuts.editorPresented, onDismiss: restoreCommandFocus) {
+                        StudioShortcutEditor(shortcuts: shortcuts, actions: commandActions)
+                    }
+                    .environmentObject(workspace)
+                    .environmentObject(sceneStore)
+                    .environmentObject(controller)
+                    .environmentObject(controller.capturePool)
+                    .environmentObject(controller.deviceMonitor)
+                    .environmentObject(session)
+                    .environmentObject(permissions)
+                    .environmentObject(recorder)
+                    .environmentObject(dispatcher)
+                    .environmentObject(previewProgram)
+                    .environmentObject(localControl)
+                    .environmentObject(dispatcher.assetLibrary)
+                    .environment(\.assetLibraryStore, dispatcher.assetLibrary)
+                    .environment(\.providerAccounts, workspace.runtime.providerAccounts)
+                    .modifier(StudioInterfaceModifier())
+            }
         }
         .studioSheet(isPresented: Binding(get: { !session.isPresented && shortcuts.palettePresented },
                                     set: { shortcuts.palettePresented = $0 }), onDismiss: paletteDidDismiss) {
@@ -196,7 +235,6 @@ struct MainWindowView: View {
                 },
                 stopPreview: { dispatcher.execute(.stopPreview) })
         }
-        .toolbar { panelToggles }
         .onAppear {
             workspace.runtime.chat.restream.autoConnect()
             if !controller.ending.isBound {
@@ -205,7 +243,7 @@ struct MainWindowView: View {
             if controller.managedStart == nil { controller.bindManagedStart(accounts: workspace.runtime.providerAccounts) }
             shortcuts.actions = { commandActions }
             shortcuts.onExecute = { action in
-                if let command = action.command { dispatcher.execute(command) }
+                if let command = action.command { performStudioCommand(command) }
             }
             localControl.interactionBlocked = { [weak workspace] in
                 guard let workspace else { return true }
@@ -275,6 +313,13 @@ struct MainWindowView: View {
         .onChange(of: showScenesPanel) { _, visible in
             if !visible && focusedPanel == .scenes { focusedPanel = .canvas }
         }
+        .onChange(of: workspace.showRecordingLibrary, initial: true) { _, requested in
+            if requested {
+                inspectorTab = .library
+                showChatPanel = true
+                workspace.showRecordingLibrary = false
+            }
+        }
         .onChange(of: showChatPanel) { _, visible in
             if !visible && focusedPanel == .chat { focusedPanel = .canvas }
         }
@@ -328,29 +373,6 @@ struct MainWindowView: View {
         shortcuts.restoreCommandFocus()
     }
 
-    // MARK: - Toolbar
-
-    @ToolbarContentBuilder
-    private var panelToggles: some ToolbarContent {
-        ToolbarItem(placement: .navigation) {
-            Button {
-                panelVisibility(.scenes).wrappedValue.toggle()
-            } label: {
-                Label(showScenesPanel ? "Hide Scenes" : "Show Scenes", systemImage: "sidebar.left")
-            }
-            .help(showScenesPanel ? "Hide the scenes panel" : "Show the scenes panel")
-        }
-
-        ToolbarItem(placement: .primaryAction) {
-            Button {
-                panelVisibility(.chat).wrappedValue.toggle()
-            } label: {
-                Label(showChatPanel ? "Hide Comments" : "Show Comments", systemImage: "sidebar.right")
-            }
-            .help(showChatPanel ? "Hide the comments panel" : "Show the comments panel")
-        }
-    }
-
     private func panelVisibility(_ panel: StudioPanel) -> Binding<Bool> {
         Binding(get: {
             switch panel {
@@ -395,7 +417,6 @@ struct MainWindowView: View {
                            session: session,
                            shortcuts: shortcuts,
                            chat: chat,
-                           showPreflight: $showPreflight,
                            showStatusStrip: $showDiagnostics,
                            onClose: { dispatcher.execute(.closeSettings) },
                            onResetLayout: resetPanelLayout,
@@ -410,8 +431,8 @@ struct MainWindowView: View {
     private func resetPanelLayout() {
         showScenesPanel = true
         showChatPanel = true
+        inspectorTab = .chat
         showDiagnostics = true
-        layerEditorHeight = Self.defaultLayerEditorHeight
     }
 
     /// W06 just-in-time gating: when the selected scene starts using a source
@@ -437,95 +458,72 @@ struct MainWindowView: View {
 
     // MARK: - Canvas panel
 
+    /// The program canvas and its transient notices.
     private var canvasPanel: some View {
         GeometryReader { proxy in
-            VStack(spacing: 0) {
-                monitorsRow
-                    .padding(12)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .layoutPriority(1)
-                layerEditorResizeHandle(available: proxy.size.height)
-                layerEditor
-                    .frame(height: fittedLayerEditorHeight(available: proxy.size.height))
-                if showStatusStrip {
-                    Divider()
-                    statusStrip
-                }
-                Divider()
-                transportBar
-                    .background { StudioGlassBackdrop(shape: Rectangle()) }
-            }
+            monitorPanel
             .frame(width: proxy.size.width, height: proxy.size.height)
-        }
-    }
-
-    // MARK: - Layer editor
-
-    /// The layer editor never takes more than half the column, so the
-    /// monitors and transport stay usable at the smallest window size.
-    private func fittedLayerEditorHeight(available: CGFloat) -> CGFloat {
-        let ceiling = max(Self.minimumLayerEditorHeight, available * 0.5)
-        return min(max(layerEditorHeight, Self.minimumLayerEditorHeight), ceiling)
-    }
-    private static let minimumLayerEditorHeight = 120.0
-
-    /// Drag to trade height between the monitors and the layer editor; the
-    /// named accessibility actions do the same in steps.
-    private func layerEditorResizeHandle(available: CGFloat) -> some View {
-        let ceiling = max(Self.minimumLayerEditorHeight, available * 0.5)
-        func resize(to height: Double) {
-            layerEditorHeight = min(max(height, Self.minimumLayerEditorHeight), ceiling)
-        }
-        return LayerEditorResizeGrip(onChanged: { upward in
-            let start = dragStartEditorHeight ?? fittedLayerEditorHeight(available: available)
-            dragStartEditorHeight = start
-            resize(to: start + upward)
-        }, onEnded: { dragStartEditorHeight = nil })
-            .frame(maxWidth: .infinity)
-            .frame(height: 7)
-            .overlay { Divider().allowsHitTesting(false) }
-            .accessibilityElement()
-            .accessibilityLabel("Layer editor height")
-            .accessibilityValue("\(Int(fittedLayerEditorHeight(available: available))) points")
-            .accessibilityAction(named: "Taller") { resize(to: fittedLayerEditorHeight(available: available) + 40) }
-            .accessibilityAction(named: "Shorter") { resize(to: fittedLayerEditorHeight(available: available) - 40) }
-    }
-
-    /// The layer editor under the screen: the S03 layer outline (z-order,
-    /// groups, visibility, locks, add/remove/rename/duplicate). The scene and
-    /// selected-layer properties open from its Properties button.
-    private var layerEditor: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text("Layers")
-                    .studioTextStyle(.headline)
-                    .accessibilityAddTraits(.isHeader)
-                Spacer()
-                let profile = dispatcher.state.activeProfile
-                Button {
-                    dispatcher.execute(.openSettings(.video))
-                } label: {
-                    Label(canvasLabel(for: profile), systemImage: "aspectratio")
-                }
-                .help("Change the final Program frame size and orientation")
-                Button {
-                    showLayerProperties.toggle()
-                } label: {
-                    Label("Properties", systemImage: "slider.horizontal.3")
-                }
-                .help("Edit the scene and the selected layer")
-                .studioPopover(isPresented: $showLayerProperties, arrowEdge: .top) {
-                    layerInspector
-                        .frame(width: 420, height: 520)
+            .overlay(alignment: .bottomLeading) {
+                if showDiagnostics { StatsHUDView(stream: controller).padding(10) }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if let noticeText {
+                    Label(noticeText, systemImage: "exclamationmark.triangle.fill")
+                        .studioTextStyle(.callout)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background { StudioGlassBackdrop(shape: RoundedRectangle(cornerRadius: 10)) }
+                        .padding(10)
+                        .allowsHitTesting(false)
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            Divider()
-            LayerPanelView()
+            .clipped()
         }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Layer editor")
+        .onReceive(recorder.$lastError) { if let error = $0 { presentNotice(error) } }
+        .onReceive(recorder.$warning) { if let warning = $0 { presentNotice(warning) } }
+        .onChange(of: dispatcher.lastRejection?.sequence) { _, _ in
+            if let rejection = dispatcher.lastRejection {
+                presentNotice("\(rejection.command): \(rejection.message)")
+            }
+        }
+        .task(id: noticeID) {
+            guard noticeText != nil else { return }
+            do {
+                try await Task.sleep(for: .seconds(5))
+                noticeText = nil
+            } catch { }
+        }
+    }
+
+    private func presentNotice(_ message: String) {
+        noticeText = message
+        noticeID = UUID()
+    }
+
+    /// The screen, as large as the column allows, with the canvas format
+    /// under its bottom-left corner.
+    private var monitorPanel: some View {
+        let profile = dispatcher.state.activeProfile
+        let canvas = profile.canvasSize
+        return monitorsRow
+            .aspectRatio(canvas.width / max(1, canvas.height), contentMode: .fit)
+            .overlay(alignment: .bottomLeading) {
+                HStack(spacing: 10) {
+                    Button {
+                        dispatcher.execute(.openSettings(.video))
+                    } label: {
+                        Text(canvasLabel(for: profile))
+                    }
+                    .help("Change the final Program frame size and orientation")
+                }
+                .buttonStyle(.plain)
+                .studioTextStyle(.caption)
+                .foregroundStyle(.studioSecondary)
+                .fixedSize()
+                .alignmentGuide(.bottom) { $0[.top] - 8 }
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 34)
     }
 
     private func canvasLabel(for profile: OutputProfile) -> String {
@@ -547,13 +545,17 @@ struct MainWindowView: View {
     /// never reaches the composed output.
     private var monitorsRow: some View {
         liveMonitor
-            // G01 (issue #81): Finder drag/drop of an image file (PNG/JPEG/
-            // HEIF/TIFF/PDF) onto the monitor adds an image layer to the
-            // scene — the drop half of the add-asset acceptance (the file
-            // sheet is in ImageLayerSectionView). Only image/PDF UTIs
-            // activate the drop; the import pipeline validates the rest.
-            .onDrop(of: [.image, .pdf], isTargeted: nil) { providers in
-                handleImageFileDrop(providers)
+            // Accept both Finder image/PDF drops (adds an image layer) and
+            // dragged Chat messages (shows the message on the active comment overlay).
+            .onDrop(of: [.image, .pdf, .utf8PlainText], isTargeted: $monitorDropTargeted) { providers in
+                handleMonitorDrop(providers)
+            }
+            .overlay {
+                if monitorDropTargeted {
+                    RoundedRectangle(cornerRadius: Self.monitorCornerRadius, style: .continuous)
+                        .strokeBorder(Color.accentColor, lineWidth: 2)
+                        .allowsHitTesting(false)
+                }
             }
     }
 
@@ -565,7 +567,8 @@ struct MainWindowView: View {
         let annotatingOffAir = annotations.activeTool != nil && !annotations.stagedInProgram
         let isLive = dispatcher.state.stream.isLive
         return PreviewView(
-            image: annotatingOffAir ? controller.previewImage : controller.programImage,
+            frames: controller.monitorFrames,
+            channel: annotatingOffAir ? .preview : .program,
             label: annotatingOffAir ? "ANNOTATING · NOT ON AIR" : "PROGRAM",
             accent: annotatingOffAir ? .yellow : (isLive ? .red : Color.secondary.opacity(0.3)),
             isHighlighted: annotatingOffAir || isLive,
@@ -576,90 +579,45 @@ struct MainWindowView: View {
                 imageRect: imageRect,
                 canvasSize: dispatcher.state.activeProfile.canvasSize)
         }
+        .monitorChrome(cornerRadius: Self.monitorCornerRadius, labelAlignment: .topTrailing, showsBorder: false)
+        .onAppear { controller.setPreviewMonitorDemand(annotatingOffAir) }
+        .onChange(of: annotatingOffAir) { _, needed in controller.setPreviewMonitorDemand(needed) }
     }
 
-    // MARK: - Status strip
-
-    /// True while the recorder or a rejected command has something to say.
-    private var hasStatusNotice: Bool {
-        dispatcher.lastRejection != nil || recorder.state.isActive
-            || recorder.lastRecordingURL != nil || recorder.lastPartialRecordingURL != nil
-            || recorder.warning != nil || recorder.lastError != nil
-    }
-
-    /// The strip appears for the live stats (a Diagnostics setting) and
-    /// always for recorder status and rejected commands.
-    private var showStatusStrip: Bool { showDiagnostics || hasStatusNotice }
-
-    /// Live uplink health + recording status (W02 session states); this strip
-    /// never opens a separate window. Rejected W05 commands surface here
-    /// transiently (the dispatcher auto-clears the notice after a few
-    /// seconds) — visible but never modal. Full diagnostics live in
-    /// Settings › Diagnostics.
-    private var statusStrip: some View {
-        HStack(spacing: 16) {
-            if showDiagnostics { StatsHUDView(stream: controller) }
-
-            if let rejection = dispatcher.lastRejection {
-                Label("\(rejection.command): \(rejection.message)",
-                      systemImage: "exclamationmark.octagon.fill")
-                    .foregroundStyle(.orange)
-                    .studioTextStyle(.caption)
-                    .lineLimit(1)
-                    .id(rejection.sequence)
-                    .transition(.opacity)
-            }
-
-            Spacer()
-
-            if recorder.state == .preparing {
-                Label(recorder.countdownRemaining > 0 ? "Recording in \(recorder.countdownRemaining)…" : "Preparing recording…", systemImage: "record.circle")
-                    .foregroundStyle(.orange)
-                    .studioTextStyle(.callout, weight: .semibold)
-            } else if recorder.state.isRecording {
-                Label("Recording", systemImage: "record.circle")
-                    .foregroundStyle(.red)
-                    .studioTextStyle(.callout, weight: .semibold)
-            } else if recorder.state == .paused {
-                Label("Recording paused", systemImage: "pause.circle")
-                    .foregroundStyle(.orange)
-                    .studioTextStyle(.callout, weight: .semibold)
-            } else if recorder.state == .stopping {
-                Label("Stopping…", systemImage: "record.circle")
-                    .foregroundStyle(.orange)
-                    .studioTextStyle(.callout, weight: .semibold)
-            }
-            if let url = recorder.lastRecordingURL {
-                Button {
-                    NSWorkspace.shared.activateFileViewerSelecting([url])
-                } label: {
-                    Label(url.lastPathComponent, systemImage: "film")
-                        .lineLimit(1)
-                }
-                .help("Reveal the finished recording in Finder")
-            }
-            if let warning = recorder.warning {
-                Label(warning, systemImage: "externaldrive.badge.exclamationmark")
-                    .foregroundStyle(.orange)
-                    .studioTextStyle(.caption)
-                    .lineLimit(1)
-                    .help(warning)
-            }
-            if let url = recorder.lastPartialRecordingURL {
-                Button("Reveal partial recording") {
-                    NSWorkspace.shared.activateFileViewerSelecting([url])
-                }
-                .help("Preserved fragments may be readable; arbitrary damaged files cannot be recovered.")
-            }
-            if let error = recorder.lastError {
-                Label(error, systemImage: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
-                    .studioTextStyle(.caption)
-                    .lineLimit(1)
-            }
+    @ViewBuilder
+    private var recordingStatus: some View {
+        if recorder.state == .preparing {
+            Label(recorder.countdownRemaining > 0 ? "Recording in \(recorder.countdownRemaining)…" : "Preparing recording…", systemImage: "record.circle")
+                .foregroundStyle(.orange)
+                .studioTextStyle(.callout, weight: .semibold)
+        } else if recorder.state.isRecording {
+            Label("Recording", systemImage: "record.circle")
+                .foregroundStyle(.red)
+                .studioTextStyle(.callout, weight: .semibold)
+        } else if recorder.state == .paused {
+            Label("Recording paused", systemImage: "pause.circle")
+                .foregroundStyle(.orange)
+                .studioTextStyle(.callout, weight: .semibold)
+        } else if recorder.state == .stopping {
+            Label("Stopping…", systemImage: "record.circle")
+                .foregroundStyle(.orange)
+                .studioTextStyle(.callout, weight: .semibold)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        if let url = recorder.lastRecordingURL {
+            Button {
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            } label: {
+                Label(url.lastPathComponent, systemImage: "film")
+                    .lineLimit(1)
+            }
+            .help("Reveal the finished recording in Finder")
+        }
+        if let url = recorder.lastPartialRecordingURL {
+            Button("Reveal partial recording") {
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            }
+            .help("Preserved fragments may be readable; arbitrary damaged files cannot be recovered.")
+        }
     }
 
     // MARK: - G01 image drops (issue #81)
@@ -669,32 +627,44 @@ struct MainWindowView: View {
     /// file surfaces its reason in the window's error alert, never reaches a
     /// scene); the new layer lands as a bottom-right logo-style bug the user
     /// repositions on canvas.
+    private func handleMonitorDrop(_ providers: [NSItemProvider]) -> Bool {
+        if handleImageFileDrop(providers) { return true }
+        guard let provider = providers.first(where: {
+            $0.hasItemConformingToTypeIdentifier(UTType.utf8PlainText.identifier)
+                || $0.canLoadObject(ofClass: NSString.self)
+        }) else { return false }
+        _ = provider.loadObject(ofClass: NSString.self) { object, _ in
+            guard let id = object as? String, !id.isEmpty else { return }
+            Task { @MainActor in
+                _ = workspace.runtime.chat.dropMessage(id)
+            }
+        }
+        return true
+    }
+
     private func handleImageFileDrop(_ providers: [NSItemProvider]) -> Bool {
         guard let provider = providers.first(where: {
             $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
         }) else { return false }
         _ = provider.loadObject(ofClass: URL.self) { url, _ in
             guard let url else { return }
-            Task { @MainActor in
-                switch await imageLayers.importImage(at: url) {
-                case .failure(let error):
-                    controller.errorMessage = error.message
-                case .success(let payload):
-                    guard var scene = previewProgram.stagedScene else { return }
-                    let layer = LayerNode(
-                        name: url.deletingPathExtension().lastPathComponent,
-                        payload: .image(payload),
-                        transform: LayerTransform(
-                            position: GraphPoint(x: 0.98, y: 0.98),
-                            size: GraphSize(width: 0.2, height: 0.2),
-                            anchor: .bottomRight))
-                    scene.layers.append(layer)
-                    dispatcher.execute(.updateScene(scene))
-                    imageLayers.noteUsage(of: payload, from: layer.id)
-                }
-            }
+            Task { @MainActor in await addImageLayer(from: url) }
         }
         return true
+    }
+
+    @MainActor private func addImageLayer(from url: URL, to target: SceneID? = nil) async {
+        guard let sceneID = target ?? previewProgram.stagedScene?.id else { return }
+        switch await imageLayers.importImage(at: url) {
+        case .failure(let error):
+            controller.errorMessage = error.message
+        case .success(let payload):
+            if dispatcher.execute(.insertSceneLayer(.image(payload), sourceID: nil, in: sceneID)).error == nil,
+               let scene = previewProgram.stagedScene?.id == sceneID ? previewProgram.stagedScene : sceneStore.scene(withID: sceneID),
+               let layer = scene.layers.last {
+                imageLayers.noteUsage(of: payload, from: layer.id)
+            }
+        }
     }
 
     // MARK: - Scene and layer properties
@@ -799,70 +769,121 @@ struct MainWindowView: View {
             })
     }
 
-    // MARK: - Transport bar
+    // MARK: - Transport (window toolbar)
 
-    /// Every button routes through the W05 dispatcher and every label reads
-    /// the published `StudioState` — this bar is the reference subscriber.
-    private var transportBar: some View {
-        StudioControlRow(accessibilityLabel: "Recording and streaming controls") {
-            // Record, Preview and Go Live carry titles; the secondary
-            // recording controls are icons so the bar fits the narrowest
-            // canvas without scrolling.
-            HStack(spacing: 12) {
-                Button {
-                    dispatcher.execute(recorder.canStop
-                                       ? .stopRecording : .startRecording)
-                } label: {
-                    Label(recorder.canStop ? "Stop Recording"
-                          : dispatcher.state.recording == .stopping ? "Stopping…" : "Record",
-                          systemImage: dispatcher.state.recording.isRecording ? "stop.circle.fill" : "record.circle")
-                }
-                .tint(dispatcher.state.recording.isRecording ? .red : nil)
-                .disabled(dispatcher.state.recording == .stopping)
-
-                Button {
-                    dispatcher.execute(recorder.state == .paused ? .resumeRecording : .pauseRecording)
-                } label: {
-                    Label(recorder.state == .paused ? "Resume" : "Pause", systemImage: recorder.state == .paused ? "play.fill" : "pause.fill")
-                }
-                .labelStyle(.iconOnly)
-                .help(recorder.state == .paused ? "Resume recording" : "Pause recording")
-                .disabled(recorder.state != .recording && recorder.state != .paused)
-
-                Button("New File", systemImage: "doc.badge.plus") {
-                    dispatcher.execute(.startNewRecordingFile)
-                }
-                .labelStyle(.iconOnly)
-                .help("Continue recording in a new file")
-                .disabled(!dispatcher.canExecute(.startNewRecordingFile))
-
-                RecordingOptionsView(recorder: recorder)
-                RecordingLibraryView(recorder: recorder, openRequest: $workspace.showRecordingLibrary) { title in
-                    dispatcher.execute(.addRecordingMarker(title))
-                }
-
-                Button {
-                    dispatcher.execute(dispatcher.state.preview == .active
-                                       ? .stopPreview : .startPreview)
-                } label: {
-                    Label(dispatcher.state.preview == .active ? "Stop Preview" : "Preview",
-                          systemImage: dispatcher.state.preview == .active ? "eye.slash" : "eye")
-                }
-                .help(dispatcher.state.preview == .active
-                      ? "Stop the on-screen preview (an active stream or recording keeps running)"
-                      : "Start the on-screen preview")
-
-                Spacer()
-
+    /// Go Live and Record, centered above the screen. Every button routes
+    /// through the W05 dispatcher and every label reads the published
+    /// `StudioState` — this is the reference subscriber. The quieter
+    /// recording and preview controls sit in the Options tab.
+    private var transportControls: some View {
+        StudioGlassGroup(spacing: 8) {
+            HStack(spacing: 8) {
                 streamStatusBadge
                 if controller.isRehearsing {
                     Label("LOCAL REHEARSAL", systemImage: "record.circle").foregroundStyle(.orange)
                 }
                 goLiveButton
+                recordButton
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .animation(reduceMotion ? nil : .default, value: dispatcher.state.stream)
+        }
+        .animation(reduceMotion ? nil : .default, value: dispatcher.state.stream)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Recording and streaming controls")
+    }
+
+    private var recordButton: some View {
+        let title = recorder.state == .stopping ? "Stopping…" : "Record"
+        let recording = Binding(
+            get: { recorder.state.isActive },
+            set: { enabled in
+                dispatcher.execute(enabled ? .startRecording : .stopRecording)
+            }
+        )
+        return HStack(spacing: 8) {
+            Text(title)
+                .studioTextStyle(.headline)
+                .onTapGesture { recording.wrappedValue.toggle() }
+                .accessibilityHidden(true)
+            Toggle(title, isOn: recording)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .tint(.red)
+        }
+        .fixedSize()
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .studioInteractiveGlass(in: Capsule())
+        .disabled(recorder.state == .stopping)
+        .help(recorder.canStop ? "Stop recording" : "Start recording")
+    }
+
+    private var inspectorContent: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                ForEach(InspectorTab.allCases, id: \.self) { tab in
+                    Button {
+                        inspectorTab = tab
+                    } label: {
+                        Text(tab.rawValue)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4)
+                            .background {
+                                if inspectorTab == tab {
+                                    Capsule()
+                                        .fill(Color.primary.opacity(0.15))
+                                        .matchedGeometryEffect(id: "selectedTab", in: inspectorTabSelection)
+                                }
+                            }
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(inspectorTab == tab ? .isSelected : [])
+                }
+            }
+            .padding(2)
+            .studioInteractiveGlass(in: Capsule())
+            .animation(reduceMotion ? nil : .snappy(duration: 0.25, extraBounce: 0), value: inspectorTab)
+            .padding(10)
+
+            switch inspectorTab {
+            case .chat:
+                ChatSidebarView(coordinator: workspace.runtime.chat)
+            case .options:
+                sessionControls
+                    .padding(.horizontal, 12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .leading, spacing: 4) { recordingStatus }
+                    .padding(.horizontal, 12)
+                RecordingOptionsPanel(recorder: recorder)
+            case .library:
+                RecordingLibraryView(recorder: recorder) { title in
+                    dispatcher.execute(.addRecordingMarker(title))
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+
+    private var sessionControls: some View {
+        Menu("Session Controls") {
+            Button(recorder.state == .paused ? "Resume Recording" : "Pause Recording",
+                   systemImage: recorder.state == .paused ? "play.fill" : "pause.fill") {
+                dispatcher.execute(recorder.state == .paused ? .resumeRecording : .pauseRecording)
+            }
+            .disabled(recorder.state != .recording && recorder.state != .paused)
+            Button("Continue in a New File", systemImage: "doc.badge.plus") {
+                dispatcher.execute(.startNewRecordingFile)
+            }
+            .disabled(!dispatcher.canExecute(.startNewRecordingFile))
+            Divider()
+            Button(dispatcher.state.preview == .active ? "Stop Preview" : "Start Preview",
+                   systemImage: dispatcher.state.preview == .active ? "eye.slash" : "eye") {
+                dispatcher.execute(dispatcher.state.preview == .active ? .stopPreview : .startPreview)
+            }
+            .help(dispatcher.state.preview == .active
+                  ? "Stop the on-screen preview (an active stream or recording keeps running)"
+                  : "Start the on-screen preview")
         }
     }
 
@@ -900,6 +921,14 @@ struct MainWindowView: View {
         .transition(.opacity)
     }
 
+    private func performStudioCommand(_ command: StudioCommand) {
+        switch command {
+        case .startStream: streamConfirmation = .start
+        case .stopStream: streamConfirmation = .end
+        default: dispatcher.execute(command)
+        }
+    }
+
     /// One button per streaming session state: Go Live from idle/failed,
     /// cancel while connecting, End Stream while live/reconnecting.
     @ViewBuilder
@@ -908,72 +937,44 @@ struct MainWindowView: View {
             switch dispatcher.state.stream {
             case .idle, .failed:
                 Button {
-                    dispatcher.execute(.startStream)
+                    performStudioCommand(.startStream)
                 } label: {
-                    Text(dispatcher.state.stream == .idle ? "Public Go Live" : "Retry Public Go Live")
+                    Text(dispatcher.state.stream == .idle ? "Go Live" : "Retry Go Live")
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 5)
+                        .studioInteractiveGlass(in: Capsule(), tint: .green.opacity(0.38))
+                        .contentShape(Capsule())
                 }
-                .tint(.green)
+                .accessibilityLabel(dispatcher.state.stream == .idle ? "Public Go Live" : "Retry Public Go Live")
+                .buttonStyle(.plain)
             case .connecting:
                 Button {
                     dispatcher.execute(.stopStream)
                 } label: {
                     Text("Cancel")
                 }
+                .modifier(StudioGlassButtonStyle(prominent: true))
                 .tint(.orange)
             case .live, .reconnecting:
                 Button {
-                    dispatcher.execute(.stopStream)
+                    performStudioCommand(.stopStream)
                 } label: {
                     Text("End Stream")
                 }
+                .modifier(StudioGlassButtonStyle(prominent: true))
                 .tint(.red)
             case .stopping:
                 Button {} label: {
                     Text("Stopping…")
                 }
+                .modifier(StudioGlassButtonStyle(prominent: false))
                 .disabled(true)
             }
         }
         .studioTextStyle(.headline)
-        .frame(minWidth: 120)
-        .modifier(StudioGlassButtonStyle(prominent: true))
+        .frame(minWidth: 84)
         .controlSize(.large)
         .disabled(controller.isRehearsing)
-    }
-}
-
-// MARK: - Layer editor resize grip
-
-/// The draggable edge between the monitors and the layer editor. An AppKit
-/// view tracks the mouse itself, so the drag keeps following the pointer
-/// outside the 7-point strip and the resize cursor comes from cursor rects.
-private struct LayerEditorResizeGrip: NSViewRepresentable {
-    /// Points dragged upward from where the drag began.
-    var onChanged: (CGFloat) -> Void
-    var onEnded: () -> Void
-
-    func makeNSView(context: Context) -> GripView { GripView() }
-    func updateNSView(_ view: GripView, context: Context) {
-        view.onChanged = onChanged
-        view.onEnded = onEnded
-    }
-
-    final class GripView: NSView {
-        var onChanged: (CGFloat) -> Void = { _ in }
-        var onEnded: () -> Void = {}
-        private var startY: CGFloat?
-
-        override func resetCursorRects() { addCursorRect(bounds, cursor: .resizeUpDown) }
-        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-        override func mouseDown(with event: NSEvent) { startY = event.locationInWindow.y }
-        override func mouseDragged(with event: NSEvent) {
-            guard let startY else { return }
-            onChanged(event.locationInWindow.y - startY)
-        }
-        override func mouseUp(with event: NSEvent) {
-            startY = nil
-            onEnded()
-        }
     }
 }
 

@@ -603,6 +603,7 @@ final class PDFSourcePlayback: MediaFrameSource, @unchecked Sendable {
         let attributes: [String: Any] = [
             kCVPixelBufferCGImageCompatibilityKey as String: true,
             kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
             kCVPixelBufferMetalCompatibilityKey as String: true,
         ]
         guard CVPixelBufferCreate(kCFAllocatorDefault, pixelWidth, pixelHeight,

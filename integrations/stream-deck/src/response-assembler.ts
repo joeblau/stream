@@ -2,7 +2,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 const CHUNK_BYTES = 24 * 1024;
 const MAX_BYTES = 16 * 1024 * 1024;
-const TYPES = ["authenticated", "capabilities", "snapshot", "event", "result", "error", "pong"];
+const TYPES = ["authenticated", "capabilities", "snapshot", "event", "result", "error", "pong", "scenePreviews"];
 type Transfer = { id?: string; sessionID?: string; responseType: string; revision?: number; count: number; bytes: number; chunks: Map<number, Buffer> };
 /** Reconstruct complete protocol responses, never partial resource state. */
 export class NativeResponseAssembler {

@@ -34,7 +34,7 @@ struct ProviderCredentialRetirementStore: Sendable {
         }, write: { provider, state in
             guard let preferences = preferences(suiteName), let data = try? JSONEncoder().encode(state) else { return false }
             preferences.set(data, forKey: "providerAccounts.retired.v1." + provider.rawValue)
-            return preferences.synchronize()
+            return true
         })
     }
     private static func preferences(_ suiteName: String?) -> UserDefaults? {
@@ -80,6 +80,8 @@ actor ProviderTokenVault {
     private var refreshes: [ManagedProvider: Refresh] = [:]
     private var generations: [ManagedProvider: UUID] = [:]
     private var revokedCredentials: [ManagedProvider: (previous: UUID, empty: UUID)] = [:]
+    private var cachedClientIDs: [ManagedProvider: String] = [:]
+    private var cachedTokens: [ManagedProvider: ProviderOAuthToken] = [:]
     init(keychain: any ProviderCredentialStore, retirement: ProviderCredentialRetirementStore = .memory(),
          transport: @escaping Transport = ProviderTokenVault.network) {
         self.keychain = keychain; self.retirement = retirement; self.transport = transport
@@ -87,7 +89,12 @@ actor ProviderTokenVault {
     static func network(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         try await ProviderHTTP.shared.send(request)
     }
-    func clientID(_ provider: ManagedProvider) -> String { keychain.string(for: .provider(provider, field: .clientID)) ?? "" }
+    func clientID(_ provider: ManagedProvider) -> String {
+        if let cached = cachedClientIDs[provider] { return cached }
+        let loaded = keychain.string(for: .provider(provider, field: .clientID)) ?? ""
+        cachedClientIDs[provider] = loaded
+        return loaded
+    }
     func hasToken(_ provider: ManagedProvider) -> Bool { load(provider) != nil }
     func scopes(_ provider: ManagedProvider) -> [String] { load(provider)?.scopes ?? [] }
     func generation(_ provider: ManagedProvider) -> UUID {
@@ -99,6 +106,7 @@ actor ProviderTokenVault {
         if self.clientID(provider) != clientID {
             guard disconnect(provider) else { throw ProviderCredentialPersistenceFailure() }
             guard keychain.set(clientID, for: .provider(provider, field: .clientID)) else { throw ProviderCredentialPersistenceFailure() }
+            cachedClientIDs[provider] = clientID
         } else {
             // Reauthorization can choose another user under the same client.
             // Fence existing refreshes before capturing the new OAuth grant's
@@ -132,6 +140,7 @@ actor ProviderTokenVault {
         // Actor-local denial survives even when both storage writes fail. Only
         // successful marker persistence establishes denial across relaunch.
         locallyRetired.insert(provider)
+        cachedTokens.removeValue(forKey: provider)
         revokedCredentials[provider] = nil; authorizationRetirements[provider] = nil
         generations[provider] = UUID(); refreshes[provider]?.task.cancel(); refreshes[provider] = nil
         let retired = retirement.write(provider, .init(revision: UUID(), retired: true))
@@ -149,8 +158,12 @@ actor ProviderTokenVault {
         return receipt.empty
     }
     private func load(_ provider: ManagedProvider) -> ProviderOAuthToken? {
-        guard !isRetired(provider), let raw = keychain.string(for: .provider(provider, field: .tokens)), raw.utf8.count <= 65_536 else { return nil }
-        return try? JSONDecoder().decode(ProviderOAuthToken.self, from: Data(raw.utf8))
+        guard !isRetired(provider) else { cachedTokens.removeValue(forKey: provider); return nil }
+        if let cached = cachedTokens[provider] { return cached }
+        guard let raw = keychain.string(for: .provider(provider, field: .tokens)), raw.utf8.count <= 65_536,
+              let decoded = try? JSONDecoder().decode(ProviderOAuthToken.self, from: Data(raw.utf8)) else { return nil }
+        cachedTokens[provider] = decoded
+        return decoded
     }
     private func save(_ token: ProviderOAuthToken, provider: ManagedProvider,
                       retirement expected: ProviderCredentialRetirementStore.State) throws {
@@ -160,6 +173,7 @@ actor ProviderTokenVault {
     private func persist(_ token: ProviderOAuthToken, provider: ManagedProvider) throws {
         let data = try JSONEncoder().encode(token)
         guard data.count <= 65_536, keychain.set(String(decoding: data, as: UTF8.self), for: .provider(provider, field: .tokens)) else { throw ProviderCredentialPersistenceFailure() }
+        cachedTokens[provider] = token
     }
     private func current(_ provider: ManagedProvider, forceRefresh: Bool = false) async throws -> ProviderOAuthToken {
         guard let token = load(provider) else { throw ProviderFailure(.authorization) }

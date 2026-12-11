@@ -129,9 +129,9 @@ actor SessionPublisher: Publisher {
          telemetry: FrameTelemetry = FrameTelemetry()) {
         self.transport = streamProtocol
         self.telemetry = telemetry
-        (events, eventCont) = AsyncStream.makeStream(of: PublisherEvent.self, bufferingPolicy: .unbounded)
-        (micStream, micCont) = AsyncStream.makeStream(of: CMSampleBuffer.self, bufferingPolicy: .unbounded)
-        (appStream, appCont) = AsyncStream.makeStream(of: CMSampleBuffer.self, bufferingPolicy: .unbounded)
+        (events, eventCont) = AsyncStream.makeStream(of: PublisherEvent.self, bufferingPolicy: .bufferingNewest(32))
+        (micStream, micCont) = AsyncStream.makeStream(of: CMSampleBuffer.self, bufferingPolicy: .bufferingNewest(64))
+        (appStream, appCont) = AsyncStream.makeStream(of: CMSampleBuffer.self, bufferingPolicy: .bufferingNewest(64))
         (programStream, programCont) = AsyncStream.makeStream(of: CMSampleBuffer.self, bufferingPolicy: .bufferingNewest(24))
     }
 
@@ -151,6 +151,8 @@ actor SessionPublisher: Publisher {
 
     private func startFrameRepeat() {
         frameRepeatTask?.cancel()
+        frameRepeatTask = nil
+        guard !encodedInput, !usesProgramAudio else { return }
         let fps = UInt64(encodeFrameRate)
         let interval = 1_000_000_000 / fps
         frameRepeatTask = Task { [weak self] in
@@ -456,10 +458,14 @@ actor SessionPublisher: Publisher {
     /// instantly and its connect awaits could throw. Single-flight is still enforced
     /// by requestRecovery's `recoveryInProgress` guard.
     private func launchRecovery(reason: String, immediately: Bool = false) {
-        guard !recoveryInProgress else { return }
+        guard !recoveryInProgress, recoveryTask == nil else { return }
         recoveryTask = Task { [weak self] in
             await self?.requestRecovery(reason: reason, immediately: immediately)
+            await self?.clearRecoveryTask()
         }
+    }
+    private func clearRecoveryTask() {
+        recoveryTask = nil
     }
 
     // MARK: - Path supervision (parity with RTMPPublisher.handlePathUpdate)
@@ -797,6 +803,9 @@ actor SessionPublisher: Publisher {
         guard !encodedInput, isRunning, !isPaused, stream != nil else { return }
         if !usesProgramAudio {
             usesProgramAudio = true
+            frameRepeatTask?.cancel()
+            frameRepeatTask = nil
+            lastVideoBuffer = nil
             lastVideoBuffer = nil
             await applyAudioMixerSettings()
         }

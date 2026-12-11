@@ -10,6 +10,8 @@ import os
 private enum SettingsSection: String, Identifiable, CaseIterable {
     case connection, video, backup, audio, pip, chat
 
+    static let visibleCases: [SettingsSection] = [.connection, .video, .audio, .pip, .chat]
+
     var id: String { rawValue }
 
     var title: String {
@@ -83,10 +85,8 @@ struct SettingsView: View {
 
     // MARK: - Chat credential fields
 
-    @State private var brokerURLField = ""
     /// Forces the credential fields to show even when a Restream app is already
     /// stored, so the user can replace it.
-    @State private var editingChatCredentials = false
 
     // MARK: - Quality presets
 
@@ -176,7 +176,6 @@ struct SettingsView: View {
             }
         }
         .dynamicHeightDetents(detent)
-        .presentationCornerRadius(55)
         // Haptic when a section is opened (push) or closed (pop).
         .sensoryFeedback(.impact(weight: .light), trigger: selected)
         .onAppear {
@@ -235,7 +234,7 @@ struct SettingsView: View {
                 .listRowBackground(Color.clear)
             }
             Section {
-                ForEach(SettingsSection.allCases) { section in
+                ForEach(SettingsSection.visibleCases) { section in
                     Button { open(section) } label: {
                         sectionRow(section)
                     }
@@ -820,19 +819,11 @@ struct SettingsView: View {
                 Button("Cancel Connection") { chat.cancelConnection() }
 
             case .needsCredentials, .signedOut, .failed:
-                if chat.hasCredentials && !editingChatCredentials {
+                if chat.usesAuthorizationService {
                     Button("Connect with Restream") { Haptics.tap(); chat.connect() }
-                    Button("Change Authorization Service") { Haptics.tap(); brokerURLField = chat.configuredBrokerURL; editingChatCredentials = true }
                 } else {
-                    TextField("Trusted HTTPS authorization service URL", text: $brokerURLField)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    Button("Save Service & Connect") {
-                        Haptics.tap()
-                        if chat.saveBrokerURL(brokerURLField) { editingChatCredentials = false; chat.connect() }
-                    }.disabled(brokerURLField.isEmpty)
-
+                    RestreamPersonalSignIn(chat: chat)
                 }
-
                 if case .failed(let message) = chat.status {
                     Button("Forget Stored Authorization", role: .destructive) { chat.signOut() }
                     Label(message, systemImage: "exclamationmark.triangle.fill")
@@ -842,8 +833,7 @@ struct SettingsView: View {
             }
         } header: {
             Text("Chat")
-        } footer: {
-            Text("Restream requires a configured authorization service that holds the confidential application secret and refresh token on its server. Enter only a service URL you trust. No service is provisioned automatically. Legacy native credentials remain preserved and inactive; authorize again through the service.")
+
         }
     }
 }
@@ -870,7 +860,7 @@ private struct LiveStatsCard: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
     /// Red LIVE marker + the elapsed timer. The clock ticks inside its own

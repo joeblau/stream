@@ -590,6 +590,11 @@ struct ImageSourcePayload: Hashable, Codable, Sendable {
 /// scheduled-start overlay, resolved per tick by the StreamMac
 /// `TimerOverlayStore` (runtime state keyed by layer ID, shared by preview
 /// and program — never in this payload, never undoable scene content).
+struct CommentChip: Hashable, Codable, Sendable {
+    var initials: String?
+    var platform: String?
+}
+
 struct TextSourcePayload: Hashable, Codable, Sendable {
     var text: String = ""
     var fontName: String? = nil
@@ -615,6 +620,7 @@ struct TextSourcePayload: Hashable, Codable, Sendable {
     var commentHeaderUTF16Length: Int? = nil
     var commentPageIndex = 0
     var commentAvatarKey: String? = nil
+    var commentChip: CommentChip? = nil
     /// Typed project-slot binding; credentials and remote connection state
     /// remain outside editable scene content.
     var guestBinding: GuestTitleBinding? = nil
@@ -673,6 +679,7 @@ struct TextSourcePayload: Hashable, Codable, Sendable {
         recordingChatMessageID = try container.decodeIfPresent(String.self, forKey: .recordingChatMessageID)
         commentHeaderUTF16Length = try container.decodeIfPresent(Int.self, forKey: .commentHeaderUTF16Length)
         commentPageIndex = try container.decodeIfPresent(Int.self, forKey: .commentPageIndex) ?? 0
+        commentChip = try container.decodeIfPresent(CommentChip.self, forKey: .commentChip)
         commentAvatarKey = try container.decodeIfPresent(String.self, forKey: .commentAvatarKey)
         guestBinding = try container.decodeIfPresent(GuestTitleBinding.self, forKey: .guestBinding)
     }

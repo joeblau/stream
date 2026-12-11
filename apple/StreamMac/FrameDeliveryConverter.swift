@@ -32,9 +32,25 @@ final class FrameDeliveryCameraCadence: @unchecked Sendable {
 /// belongs to the admitted bank; a successful return contains only that bank's
 /// completed private pixels and bounded value metadata.
 final class FrameDeliveryConverter: @unchecked Sendable {
+    private static let sharedContext = CIContext(options: [.cacheIntermediates: false])
     private let context: CIContext?
+    private let formatLock = NSLock()
+    private var cachedFormatKey: FormatCacheKey?
+    private var cachedFormatDescription: CMVideoFormatDescription?
 
-    init() { context = CIContext(options: [.cacheIntermediates: false]) }
+    private struct FormatCacheKey: Equatable {
+        let width: Int
+        let height: Int
+        let bytesPerRow: Int
+        let pixelFormat: OSType
+        let primaries: String?
+        let transfer: String?
+        let matrix: String?
+        let hasColorSpace: Bool
+        let colorSpaceName: String?
+    }
+
+    init() { context = Self.sharedContext }
     private init(copyOnly: Void) { context = nil }
 
     static func copy(source: CMSampleBuffer, into bank: RawVideoResourceBank) throws -> CMSampleBuffer {
@@ -80,9 +96,7 @@ final class FrameDeliveryConverter: @unchecked Sendable {
             duration = CMTime(value: 1, timescale: 30)
             decodeTime = .invalid
         }
-        var description: CMVideoFormatDescription?
-        guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: output,
-            formatDescriptionOut: &description) == noErr, let description else { throw FrameDeliveryTransferError.sampleFailed }
+        let description = try formatDescription(for: output)
         var timing = CMSampleTimingInfo(duration: duration,
             presentationTimeStamp: CMSampleBufferGetPresentationTimeStamp(source),
             decodeTimeStamp: decodeTime)
@@ -97,6 +111,54 @@ final class FrameDeliveryConverter: @unchecked Sendable {
             RecordingChatPaint.attach(RecordingChatPaint.read(source), to: result)
         }
         return result
+    }
+
+    private func formatDescription(for output: CVPixelBuffer) throws -> CMVideoFormatDescription {
+        let hasComplexAttachment =
+            CVBufferCopyAttachment(output, kCVImageBufferICCProfileKey, nil) != nil
+            || CVBufferCopyAttachment(output, kCVImageBufferGammaLevelKey, nil) != nil
+            || CVBufferCopyAttachment(output, kCVImageBufferPixelAspectRatioKey, nil) != nil
+            || CVBufferCopyAttachment(output, kCVImageBufferCleanApertureKey, nil) != nil
+        let key: FormatCacheKey?
+        if !hasComplexAttachment {
+            let primaries = CVBufferCopyAttachment(output, kCVImageBufferColorPrimariesKey, nil) as? String
+            let transfer = CVBufferCopyAttachment(output, kCVImageBufferTransferFunctionKey, nil) as? String
+            let matrix = CVBufferCopyAttachment(output, kCVImageBufferYCbCrMatrixKey, nil) as? String
+            let rawColorSpace = CVBufferCopyAttachment(output, kCVImageBufferCGColorSpaceKey, nil)
+            let colorSpaceName: String?
+            if let rawColorSpace, CFGetTypeID(rawColorSpace) == CGColorSpace.typeID {
+                colorSpaceName = unsafeDowncast(rawColorSpace, to: CGColorSpace.self).name as String?
+            } else {
+                colorSpaceName = nil
+            }
+            let candidate = FormatCacheKey(
+                width: CVPixelBufferGetWidth(output),
+                height: CVPixelBufferGetHeight(output),
+                bytesPerRow: CVPixelBufferGetBytesPerRow(output),
+                pixelFormat: CVPixelBufferGetPixelFormatType(output),
+                primaries: primaries,
+                transfer: transfer,
+                matrix: matrix,
+                hasColorSpace: rawColorSpace != nil,
+                colorSpaceName: colorSpaceName
+            )
+            if let hit = formatLock.withLock({ cachedFormatKey == candidate ? cachedFormatDescription : nil }) {
+                return hit
+            }
+            key = candidate
+        } else {
+            key = nil
+        }
+        var description: CMVideoFormatDescription?
+        guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: output,
+            formatDescriptionOut: &description) == noErr, let description else { throw FrameDeliveryTransferError.sampleFailed }
+        if let key {
+            formatLock.withLock {
+                cachedFormatKey = key
+                cachedFormatDescription = description
+            }
+        }
+        return description
     }
 
     private static func validate(_ image: CVPixelBuffer) throws {
@@ -173,8 +235,9 @@ final class FrameDeliveryConverter: @unchecked Sendable {
     }
 
     private static func copyColorMetadata(_ input: CVPixelBuffer, into output: CVPixelBuffer) throws {
-        // Property-list round-tripping makes these bounded values independent.
-        // In particular, no CMSampleBuffer/CVPixelBuffer attachment can escape.
+        // Construct fresh bounded immutable value copies directly instead of
+        // round-tripping every attachment through binary PropertyListSerialization
+        // on every frame for every subscriber.
         let keys: [CFString] = [kCVImageBufferColorPrimariesKey, kCVImageBufferTransferFunctionKey,
             kCVImageBufferYCbCrMatrixKey, kCVImageBufferGammaLevelKey, kCVImageBufferICCProfileKey,
             kCVImageBufferPixelAspectRatioKey, kCVImageBufferCleanApertureKey]
@@ -182,14 +245,10 @@ final class FrameDeliveryConverter: @unchecked Sendable {
         for key in keys {
             CVBufferRemoveAttachment(output, key)
             guard let raw = CVBufferCopyAttachment(input, key, nil) else { continue }
-            guard boundedPropertyList(raw, depth: 0, remaining: &remaining),
-                  PropertyListSerialization.propertyList(raw, isValidFor: .binary),
-                  let encoded = try? PropertyListSerialization.data(fromPropertyList: raw, format: .binary, options: 0),
-                  encoded.count <= 16_384,
-                  let value = try? PropertyListSerialization.propertyList(from: encoded, options: [], format: nil) else {
+            guard let copied = cloneBoundedPropertyValue(raw, depth: 0, remaining: &remaining) else {
                 throw FrameDeliveryTransferError.unsupportedFormat
             }
-            CVBufferSetAttachment(output, key, value as CFTypeRef, .shouldPropagate)
+            CVBufferSetAttachment(output, key, copied, .shouldPropagate)
         }
         CVBufferRemoveAttachment(output, kCVImageBufferCGColorSpaceKey)
         if let raw = CVBufferCopyAttachment(input, kCVImageBufferCGColorSpaceKey, nil) {
@@ -199,39 +258,50 @@ final class FrameDeliveryConverter: @unchecked Sendable {
             if let name = color.name, CFStringGetLength(name) <= 128, let owned = CGColorSpace(name: name) {
                 CVBufferSetAttachment(output, kCVImageBufferCGColorSpaceKey, owned, .shouldPropagate)
             } else if CFEqual(color, CGColorSpaceCreateDeviceRGB()) {
-                // The compositor's existing working space is DeviceRGB.
-                // Recreate that fixed space instead of flattening to sRGB or
-                // retaining an unbounded arbitrary ICC profile from input.
                 CVBufferSetAttachment(output, kCVImageBufferCGColorSpaceKey, CGColorSpaceCreateDeviceRGB(), .shouldPropagate)
             } else { throw FrameDeliveryTransferError.unsupportedFormat }
         }
     }
 
-    private static func boundedPropertyList(_ value: CFTypeRef, depth: Int, remaining: inout Int) -> Bool {
-        guard depth <= 4, remaining > 0 else { return false }
+    private static func cloneBoundedPropertyValue(_ value: CFTypeRef, depth: Int, remaining: inout Int) -> CFTypeRef? {
+        guard depth <= 4, remaining > 0 else { return nil }
         switch CFGetTypeID(value) {
         case CFDataGetTypeID():
-            let size = CFDataGetLength(unsafeDowncast(value, to: CFData.self))
-            guard size <= 16_384, size <= remaining else { return false }
-            remaining -= size; return true
+            let cfData = unsafeDowncast(value, to: CFData.self)
+            let size = CFDataGetLength(cfData)
+            guard size <= 16_384, size <= remaining else { return nil }
+            remaining -= size
+            if size == 0 { return Data() as CFData }
+            guard let ptr = CFDataGetBytePtr(cfData) else { return nil }
+            return Data(bytes: ptr, count: size) as CFData
         case CFStringGetTypeID():
-            // Bound the native object BEFORE any Swift Data/String bridge or
-            // property-list serialization could allocate a large temporary.
-            let length = CFStringGetLength(unsafeDowncast(value, to: CFString.self))
-            guard length <= 128, length * 4 <= remaining else { return false }
-            remaining -= length * 4; return true
+            let cfString = unsafeDowncast(value, to: CFString.self)
+            let length = CFStringGetLength(cfString)
+            guard length <= 128, length * 4 <= remaining else { return nil }
+            remaining -= length * 4
+            let copy = String(cfString as String)
+            return copy as CFString
         case CFNumberGetTypeID():
+            let cfNumber = unsafeDowncast(value, to: CFNumber.self)
             var number = 0.0
-            guard CFNumberGetValue(unsafeDowncast(value, to: CFNumber.self), .doubleType, &number),
-                  number.isFinite, remaining >= 16 else { return false }
-            remaining -= 16; return true
+            guard CFNumberGetValue(cfNumber, .doubleType, &number),
+                  number.isFinite, remaining >= 16 else { return nil }
+            remaining -= 16
+            if !CFNumberIsFloatType(cfNumber) {
+                var intValue: Int64 = 0
+                if CFNumberGetValue(cfNumber, .sInt64Type, &intValue) {
+                    return NSNumber(value: intValue)
+                }
+            }
+            return NSNumber(value: number)
         case CFBooleanGetTypeID():
-            guard remaining >= 16 else { return false }
-            remaining -= 16; return true
+            guard remaining >= 16 else { return nil }
+            remaining -= 16
+            return CFBooleanGetValue(unsafeDowncast(value, to: CFBoolean.self)) ? kCFBooleanTrue : kCFBooleanFalse
         case CFDictionaryGetTypeID():
             let dictionary = unsafeDowncast(value, to: CFDictionary.self)
             let count = CFDictionaryGetCount(dictionary)
-            guard count <= 16 else { return false }
+            guard count <= 16 else { return nil }
             var keys = [UnsafeRawPointer?](repeating: nil, count: count)
             var values = [UnsafeRawPointer?](repeating: nil, count: count)
             keys.withUnsafeMutableBufferPointer { keyBuffer in
@@ -239,13 +309,19 @@ final class FrameDeliveryConverter: @unchecked Sendable {
                     CFDictionaryGetKeysAndValues(dictionary, keyBuffer.baseAddress, valueBuffer.baseAddress)
                 }
             }
+            var result: [String: Any] = Dictionary(minimumCapacity: count)
             for index in 0..<count {
-                guard let key = keys[index], let child = values[index],
-                      boundedPropertyList(Unmanaged<AnyObject>.fromOpaque(key).takeUnretainedValue(), depth: depth + 1, remaining: &remaining),
-                      boundedPropertyList(Unmanaged<AnyObject>.fromOpaque(child).takeUnretainedValue(), depth: depth + 1, remaining: &remaining) else { return false }
+                guard let keyPointer = keys[index], let valuePointer = values[index] else { return nil }
+                let keyRef = Unmanaged<CFTypeRef>.fromOpaque(keyPointer).takeUnretainedValue()
+                let valueRef = Unmanaged<CFTypeRef>.fromOpaque(valuePointer).takeUnretainedValue()
+                guard CFGetTypeID(keyRef) == CFStringGetTypeID(),
+                      let keyCopy = cloneBoundedPropertyValue(keyRef, depth: depth + 1, remaining: &remaining) as? String,
+                      let valCopy = cloneBoundedPropertyValue(valueRef, depth: depth + 1, remaining: &remaining) else { return nil }
+                result[keyCopy] = valCopy
             }
-            return true
-        default: return false
+            return result as CFDictionary
+        default:
+            return nil
         }
     }
 }

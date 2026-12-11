@@ -1,6 +1,6 @@
 {
   "name": "@stream/studio-stream-deck",
-  "version": "0.1.0",
+  "version": "0.1.6",
   "private": true,
   "type": "module",
   "scripts": {
@@ -10,7 +10,7 @@
     "test:browser": "node tests/inspector-browser.mjs",
     "test:install": "node tests/install-lifecycle.mjs",
     "validate": "streamdeck validate com.joeblau.stream-studio.sdPlugin",
-    "package": "npm run build && npm run validate && streamdeck pack com.joeblau.stream-studio.sdPlugin --output dist --force && npm run test:package",
+    "package": "npm run build && npm run validate && streamdeck pack com.joeblau.stream-studio.sdPlugin --output dist --force && npm run test:package && mkdir -p installer && cp dist/com.joeblau.stream-studio.streamDeckPlugin installer/",
     "profiles": "python3 scripts/generate-profiles.py",
     "profiles:check": "python3 scripts/generate-profiles.py --check",
     "test:package": "python3 scripts/check-profile-package.py"

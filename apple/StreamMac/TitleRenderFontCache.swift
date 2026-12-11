@@ -82,20 +82,22 @@ private final class TitleFontRegistryGeneration: @unchecked Sendable {
         }
         localeObserver = NotificationCenter.default.addObserver(
             forName: NSLocale.currentLocaleDidChangeNotification, object: nil, queue: nil
-        ) { [weak self] _ in self?.advance() }
+        ) { [weak self] _ in self?.refreshLocale() }
     }
 
     func snapshot() -> UInt64 {
-        // The cascade builder uses the preferred-language list when its
-        // language argument is nil. Also compare that list so an environment
-        // change cannot depend solely on notification delivery ordering.
-        let languages = Locale.preferredLanguages
+        // Read the cached generation under a single uncontended lock instead of
+        // querying CFPreferences (`Locale.preferredLanguages`) on every video frame.
         lock.lock(); defer { lock.unlock() }
-        if languages != preferredLanguages {
-            preferredLanguages = languages
-            value &+= 1
-        }
         return value
+    }
+
+    private func refreshLocale() {
+        let languages = Locale.preferredLanguages
+        lock.lock()
+        preferredLanguages = languages
+        value &+= 1
+        lock.unlock()
     }
 
     private func advance() {

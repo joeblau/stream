@@ -44,6 +44,7 @@ struct StudioControlPairing: Identifiable {
     private let url: URL
     private let credentials: any StudioControlCredentials
     private var persistenceBlocked = false
+    private var cachedTokens: [UUID: String] = [:]
     private struct Document: Codable { var version = 1; var clients: [StudioControlClient] }
     init(url: URL? = nil, credentials: (any StudioControlCredentials)? = nil) {
         self.credentials = credentials ?? StudioControlKeychainCredentials()
@@ -59,9 +60,15 @@ struct StudioControlPairing: Identifiable {
             } catch { persistenceBlocked = true; lastError = "Could not read paired-client metadata." }
         }
     }
+    func isPaired(_ id: UUID) -> Bool {
+        clients.contains(where: { $0.id == id })
+    }
     func token(for id: UUID) -> String? {
         guard clients.contains(where: { $0.id == id }) else { return nil }
-        return credentials.read(id)
+        if let cached = cachedTokens[id] { return cached }
+        guard let loaded = credentials.read(id) else { return nil }
+        cachedTokens[id] = loaded
+        return loaded
     }
     func pair(name: String) {
         guard !persistenceBlocked else { return }
@@ -75,14 +82,39 @@ struct StudioControlPairing: Identifiable {
         guard result == errSecSuccess else { lastError = "Could not save the pairing credential in Keychain (error \(result))."; return }
         do {
             try save(clients + [client])
-            clients.append(client); pairing = StudioControlPairing(client: client, token: token); lastError = nil
+            clients.append(client); cachedTokens[client.id] = token; pairing = StudioControlPairing(client: client, token: token); lastError = nil
         } catch { _ = credentials.delete(client.id); lastError = "Could not save client metadata." }
+    }
+    /// Credentials for a client Stream pairs on its own (the Stream Deck plugin).
+    /// Reuses the existing client with this name so reconnects never pile up
+    /// entries, and never presents the manual pairing sheet.
+    func automaticPairing(name: String) -> StudioControlPairing? {
+        guard !persistenceBlocked else { return nil }
+        if let client = clients.first(where: { $0.name == name }) {
+            if let token = credentials.read(client.id), token.utf8.count == 64 {
+                cachedTokens[client.id] = token
+                return StudioControlPairing(client: client, token: token)
+            }
+            // The Keychain item is gone; replace the orphaned entry.
+            guard revoke(client.id) else { return nil }
+        }
+        guard clients.count < 16 else { lastError = "Revoke a paired client so Stream Deck can connect (16 at most)."; return nil }
+        var bytes = [UInt8](repeating: 0, count: 32)
+        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else { return nil }
+        let token = bytes.map { String(format: "%02x", $0) }.joined()
+        let client = StudioControlClient(name: name)
+        let result = credentials.write(token, for: client.id)
+        guard result == errSecSuccess else { lastError = "Could not save the \(name) credential in Keychain (error \(result))."; return nil }
+        do { try save(clients + [client]); clients.append(client); cachedTokens[client.id] = token; lastError = nil }
+        catch { _ = credentials.delete(client.id); lastError = "Could not save client metadata."; return nil }
+        return StudioControlPairing(client: client, token: token)
     }
     @discardableResult func revoke(_ id: UUID) -> Bool {
         guard !persistenceBlocked else { return false }
         let result = credentials.delete(id)
         guard result == errSecSuccess || result == errSecItemNotFound else { lastError = "Could not revoke this client's Keychain credential (error \(result))."; return false }
         clients.removeAll { $0.id == id }
+        cachedTokens.removeValue(forKey: id)
         if pairing?.id == id { pairing = nil }
         do { try save(clients); lastError = nil } catch { lastError = "Credential revoked, but client metadata could not be saved." }
         return true

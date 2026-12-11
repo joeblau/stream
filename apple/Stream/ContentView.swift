@@ -19,6 +19,8 @@ private struct ExternalMicConnection: Equatable, Identifiable {
 /// persisted via `SettingsStore` before ScreenCaptureKit starts the stream.
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     /// The single source of truth for the editable settings, loaded from the
     /// shared App Group suite on launch.
@@ -197,16 +199,18 @@ struct ContentView: View {
         NavigationStack {
             ChatFeedView(chat: chat)
                 .overlay(alignment: .top) {
-                    VStack(spacing: 8) {
-                        if capture.isLive { livePill }
-                        if let banner = externalMicBanner {
-                            externalMicBannerView(banner)
+                    GlassEffectContainer(spacing: 8) {
+                        VStack(spacing: 8) {
+                            if capture.isLive { livePill }
+                            if let banner = externalMicBanner {
+                                externalMicBannerView(banner)
+                            }
                         }
                     }
                     .padding(.top, 8)
                 }
-                .animation(.spring(duration: 0.3, bounce: 0.2), value: capture.isLive)
-                .animation(.spring(duration: 0.35, bounce: 0.25), value: externalMicBanner)
+                .animation(reduceMotion ? nil : .spring(duration: 0.3, bounce: 0.2), value: capture.isLive)
+                .animation(reduceMotion ? nil : .spring(duration: 0.35, bounce: 0.25), value: externalMicBanner)
                 .navigationTitle("Stream")
                 // Kept for VoiceOver/system context only — the principal toolbar
                 // item above replaces the visible title with the mic meter.
@@ -249,7 +253,7 @@ struct ContentView: View {
                         .accessibilityLabel(settings.pipEnabled
                                             ? "Hide camera"
                                             : "Show camera")
-                        .animation(.easeInOut(duration: 0.2),
+                        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2),
                                    value: settings.pipEnabled)
                     }
                     // Keep the volume control in the title's slot, separate
@@ -293,7 +297,7 @@ struct ContentView: View {
                 .transition(.scale.combined(with: .opacity))
             }
         }
-        .animation(.spring(duration: 0.3, bounce: 0.2),
+        .animation(reduceMotion ? nil : .spring(duration: 0.3, bounce: 0.2),
                    value: settings.pipEnabled)
         .task {
             chat.autoConnect()
@@ -431,8 +435,8 @@ struct ContentView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
-        .glassEffect(.regular, in: .capsule)
-        .transition(.scale.combined(with: .opacity))
+        .modifier(FieldGlassCapsule(interactive: false, reduceTransparency: reduceTransparency))
+        .transition(reduceMotion ? .opacity : .scale.combined(with: .opacity))
         // Purely informational: never intercept taps/scroll on the chat beneath it.
         .allowsHitTesting(false)
         // Combine into one element but keep the elapsed time in the label (a static
@@ -458,8 +462,8 @@ struct ContentView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
-        .glassEffect(.regular, in: .capsule)
-        .transition(.move(edge: .top).combined(with: .opacity))
+        .modifier(FieldGlassCapsule(interactive: false, reduceTransparency: reduceTransparency))
+        .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
         .allowsHitTesting(false)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(name) connected")
@@ -483,11 +487,14 @@ struct ContentView: View {
             }
             .font(.footnote)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding()
-            .background(.bar)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .modifier(FieldGlassCapsule(interactive: true, reduceTransparency: reduceTransparency))
+            .padding(.horizontal, 12)
+            .padding(.bottom, 8)
         }
         .buttonStyle(.plain)
-        .foregroundStyle(.secondary)
+        .foregroundStyle(.primary)
     }
 
     /// Explains what's still missing before the Live switch will enable.
@@ -511,6 +518,23 @@ struct ContentView: View {
     private var settingsSheet: some View {
         SettingsView(settings: $settings, chat: chat, capture: capture,
                      onChange: persist, audio: audio, micLevel: micLevel)
+    }
+}
+
+private struct FieldGlassCapsule: ViewModifier {
+    let interactive: Bool
+    let reduceTransparency: Bool
+
+    func body(content: Content) -> some View {
+        if reduceTransparency {
+            content
+                .background(Color(.secondarySystemBackground), in: .capsule)
+                .overlay(Capsule().stroke(Color.primary.opacity(0.18), lineWidth: 1))
+        } else if interactive {
+            content.glassEffect(.regular.interactive(), in: .capsule)
+        } else {
+            content.glassEffect(.regular, in: .capsule)
+        }
     }
 }
 

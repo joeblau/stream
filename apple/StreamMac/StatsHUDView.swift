@@ -18,7 +18,7 @@ struct StatsHUDView: View {
         HStack(spacing: 14) {
             healthPill
             metric("Bitrate", value: stats?.bitRateLabel ?? "—")
-            metric("FPS actual/target", value: stats.map { "\($0.achievedFrameRate) / \($0.frameRate)" } ?? "—")
+            metric("FPS", value: stats.map { "\($0.achievedFrameRate) / \($0.frameRate)" } ?? "—")
                 .help("Measured encoder frames per second / current target. The first polling interval may report zero.")
             if let stats, stats.droppedFrames > 0 {
                 metric("Dropped", value: stats.droppedLabel, tint: .orange)

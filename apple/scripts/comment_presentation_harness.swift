@@ -23,9 +23,10 @@ private func requireComment(_ value: @autoclosure () throws -> Bool, _ reason: S
             "eventPayload": ["liveChatMessageId": "long", "text": body, "author": ["displayName": "Viewer"]]]])
         runtime.chat.receive(envelope)
         let message = runtime.chat.queue.messages.last!
-        runtime.chat.createSlot()
-        let slot = runtime.chat.selectedSlot!
         let before = runtime.previewProgram.programScene
+        try requireComment(runtime.dispatcher.execute(.showLastComment).error == nil, "First Show Last Comment failed")
+        let slot = runtime.chat.selectedSlot!
+        try requireComment(runtime.chat.availableSlots.count == 1, "First Show must create one reusable slot")
         try requireComment(!runtime.chat.dropMessage("untrusted external text"), "Drop accepted arbitrary external text")
         try requireComment(runtime.chat.dropMessage(message.id, into: slot), "Normalized local message drop failed")
         try requireComment(runtime.previewProgram.programScene == before, "Drop changed Program before Take")
@@ -82,6 +83,28 @@ private func requireComment(_ value: @autoclosure () throws -> Bool, _ reason: S
         config.onVideoAccepted = { frame in feed.frame(frame, into: archive) }
         let writer = ProgramRecordingSession(outputURL: program, configuration: config, timeline: timeline, spaceProbe: { _ in 8_000_000_000 })
         let renderer = SceneRenderer(tokenProvider: { ["host": "PRIVATE HOST MUST NOT EXPAND"] })
+        // A short comment hugs its contents and leaves the rest of the lower third clear.
+        var short = stagedSecond
+        short.text = "sable\nFirst time here. This looks great."
+        short.commentHeaderUTF16Length = 6
+        short.commentChip = CommentChip(initials: "sa", platform: "YouTube")
+        var shortLayer = layer
+        shortLayer.payload = .text(short)
+        let shortFrame = renderer.render(scene: Scene(name: "Chip", layers: [shortLayer], background: .solid(colorHex: "#FFFFFF")),
+            overlayContext: .empty, canvasSize: CGSize(width: 1920, height: 1080),
+            frames: .init(camera: { _ in nil }, screen: { _ in nil }), sourcePayloads: [:], scenes: [:],
+            presentationTime: .zero, frameDuration: CMTime(value: 1, timescale: 30), sequence: 0)!
+        let pixels = CMSampleBufferGetImageBuffer(shortFrame.sampleBuffer)!
+        CVPixelBufferLockBaseAddress(pixels, .readOnly)
+        let bytes = CVPixelBufferGetBaseAddress(pixels)!.assumingMemoryBound(to: UInt8.self)
+        func green(_ x: Int, _ y: Int) -> UInt8 { bytes[y * CVPixelBufferGetBytesPerRow(pixels) + 4 * x + 1] }
+        // A pinned comment sits in Program's lower-right corner: the slot spans
+        // x 874...1872 and y 794...1053 at 1080p, and the chip hugs its right edge.
+        let isCompact = green(1865, 1050) > 220 && green(900, 1005) > 220 && green(1770, 800) > 220
+        let blended = green(1758, 1044)
+        CVPixelBufferUnlockBaseAddress(pixels, .readOnly)
+        try requireComment(isCompact && blended > 20 && blended < 180,
+                           "Short chat chip must have rounded, translucent edges at the lower right")
         let box = CGSize(width: layer.transform.size.width * 1920 - stagedSecond.padding * 2 - 64 - stagedSecond.padding,
                          height: layer.transform.size.height * 1080 - stagedSecond.padding * 2)
         let avatarLayout = CommentTextLayout.make(text: stagedSecond.text, headerLength: stagedSecond.commentHeaderUTF16Length!,

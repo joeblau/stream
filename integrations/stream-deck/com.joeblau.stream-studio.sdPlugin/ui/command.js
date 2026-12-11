@@ -1,8 +1,24 @@
-/* Pairing values only cross sendToPlugin, never setSettings/localStorage/logging. */
-let socket, context, actionUUID;
+/* The plugin connects to Stream on its own; this inspector never handles credentials. */
+const STATUS_TEXT = {
+  "Connected": ["Connected to Stream", ""],
+  "Connecting": ["Connecting to Stream…", ""],
+  "Open Stream": ["Stream isn’t running", "Open Stream on this Mac. Stream Deck connects automatically."],
+  "Off in Stream": ["Stream Deck is turned off in Stream", "Turn on Connect Stream Deck automatically in Stream Settings › Controllers."],
+  "Can't Pair": ["Stream couldn’t reach Stream Deck", "Quit and reopen Stream Deck, then try again."],
+  "Incompatible": ["This plugin doesn’t match your version of Stream", "Reinstall the plugin from Stream › Reinstall Stream Deck Plugin…"],
+};
+function isScene() { return actionUUID?.endsWith(".run-scene"); }
+function showStatus(status) {
+  const [title, detail] = STATUS_TEXT[status] ?? [status, ""];
+  element("status").textContent = title; element("status-detail").textContent = detail;
+  element("status").hidden = status === "Connected";
+  element("open-stream").hidden = status !== "Open Stream";
+}
+let socket, context, actionUUID, actionContext;
 let commands = [], settings = {}, currentProject = "", signature = "";
+let optionsSignature = "", sourceOptionsSignature = "";
 let mode = "key", currentStatus = "Disconnected", settingsSignature;
-let draftCommandID, draftSourceID;
+let draftCommandID, draftSourceID, heartbeat;
 const element = id => document.getElementById(id);
 function send(payload) {
   if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ event: "sendToPlugin", context, action: actionUUID, payload }));
@@ -31,9 +47,10 @@ function updateOptions() {
   const query = element("search").value.toLowerCase(), category = element("category").value, resource = element("resource-type").value;
   const matching = commands.filter(c => (!category || c.category === category) && (!resource || resourceType(c) === resource)
     && `${c.title} ${c.category} ${c.id}`.toLowerCase().includes(query));
-  const options = [new Option("Choose a command", "")];
+  const options = [new Option(isScene() ? "Choose a scene" : "Choose a command", "")];
   for (const command of matching) {
-    const option = new Option(`${command.title}${command.available ? "" : " — unavailable now"}`, command.id);
+    const title = isScene() ? command.target?.name ?? command.title.replace(/^Run /, "") : command.title;
+    const option = new Option(`${title}${command.available ? "" : " — unavailable now"}`, command.id);
     if (command.id.startsWith("unavailable.")) option.disabled = true;
     options.push(option);
   }
@@ -43,7 +60,12 @@ function updateOptions() {
     retained.disabled = !known || known.id.startsWith("unavailable.");
     options.push(retained);
   }
-  element("command").replaceChildren(...options); element("command").value = selected;
+  const nextOptionsSignature = JSON.stringify(options.map(o => [o.value, o.textContent, o.disabled]));
+  if (nextOptionsSignature !== optionsSignature) {
+    optionsSignature = nextOptionsSignature;
+    element("command").replaceChildren(...options);
+  }
+  if (element("command").value !== selected) element("command").value = selected;
   element("command").disabled = currentStatus !== "Connected" || !currentProject;
   const command = commands.find(c => c.id === selected);
   element("value-options").hidden = mode !== "key" || command?.kind !== "value";
@@ -60,13 +82,23 @@ function updateOptions() {
   if (selectedSource && !sources.some(source => source.id === selectedSource)) {
     const missing = new Option("Missing or different-kind source — binding retained", selectedSource); missing.disabled = true; sourceRows.push(missing);
   }
-  element("source").replaceChildren(...sourceRows); element("source").value = selectedSource;
+  const nextSourceSignature = JSON.stringify(sourceRows.map(o => [o.value, o.textContent, o.disabled]));
+  if (nextSourceSignature !== sourceOptionsSignature) {
+    sourceOptionsSignature = nextSourceSignature;
+    element("source").replaceChildren(...sourceRows);
+  }
+  if (element("source").value !== selectedSource) element("source").value = selectedSource;
   element("confirmation").hidden = command?.requiresConfirmation !== true;
   // Only a fresh descriptor can widen display scope; settings never carry authority.
   const studioScoped = currentStatus === "Connected" && command?.scope === "studio";
   const differentProject = settings.projectID && settings.projectID !== currentProject && !studioScoped;
+  const needsExplicitBind = mode === "key" && command && !command.id.startsWith("unavailable.")
+    && command.kind !== "value" && !["page", "text", "source"].includes(command.argument ?? "")
+    && (!settings.projectID || differentProject || settings.commandID !== selected);
+  element("apply-command").hidden = !needsExplicitBind;
+  element("apply-command").disabled = currentStatus !== "Connected" || !currentProject || !needsExplicitBind;
   element("binding").textContent = settings.commandID ? `Binding: ${settings.commandID}` : "No resource is bound.";
-  element("availability").textContent = currentStatus !== "Connected" ? "Connect to Stream Studio to check the bound resource."
+  element("availability").textContent = currentStatus !== "Connected" ? "Open Stream — Connect to Stream Studio to check this binding."
     : differentProject ? "This binding cannot run in the current project."
     : selected && !command ? "Missing resource — select another resource to rebind explicitly."
     : command?.argument === "source" && !sources.some(source => source.id === selectedSource) ? selectedSource
@@ -75,6 +107,14 @@ function updateOptions() {
     : command?.argument === "source" && sources.some(source => source.id === selectedSource && !source.available)
       ? "Source disconnected — reconnect the device or explicitly choose another configured source."
     : command?.unavailableReason ?? (command ? command.kind === "feedback" ? "Display only — pressing refreshes authoritative studio state." : command.available ? "Available" : "Unavailable now" : "Choose a command to bind this control.");
+  element("availability").hidden = currentStatus !== "Connected" || !selected || element("availability").textContent === "Available";
+  if (isScene()) {
+    element("availability").textContent = currentStatus !== "Connected" || !selected ? ""
+      : differentProject ? "Choose a scene in this project."
+      : !command ? "Scene removed. Choose another scene."
+      : command.available ? "" : command.unavailableReason ?? "Scene unavailable.";
+    element("apply-command").hidden = !differentProject || !command;
+  }
   element("project").textContent = studioScoped ? "Current show’s saved profiles — available across profiles in this show."
     : differentProject ? "This key belongs to a different project. Select a command to rebind explicitly." : `Project: ${currentProject || "not connected"}`;
   for (const id of ["apply-value", "apply-step", "apply-page", "apply-marker", "apply-source"]) {
@@ -96,7 +136,7 @@ function hydrateSettings() {
 function update(payload) {
   if (payload.error) { element("error").textContent = payload.error; return; }
   currentStatus = payload.status ?? "Disconnected";
-  element("status").textContent = currentStatus;
+  showStatus(currentStatus);
   currentProject = payload.projectID ?? ""; settings = payload.settings ?? settings; mode = payload.mode ?? mode;
   // Live snapshots can arrive while an operator types a page or marker.
   // Only acknowledged binding changes replace those in-progress edits.
@@ -114,39 +154,53 @@ function update(payload) {
 }
 window.connectElgatoStreamDeckSocket = (port, uuid, registerEvent, _info, actionInfo) => {
   context = uuid; const info = JSON.parse(actionInfo); actionUUID = info.action; settings = info.payload.settings ?? {};
+  // Stream Deck may address this inspector by its own UUID or by the key's context.
+  actionContext = info.context;
   socket?.close();
   const connection = new WebSocket(`ws://127.0.0.1:${port}`); socket = connection;
-  commands = []; signature = ""; currentProject = ""; settingsSignature = undefined;
+  const actionName = actionUUID.split(".").pop();
+  const configurable = ["command", "level", "selector", "run-scene", "play-music", "pause-music"].includes(actionName);
+  element("inspector").className = configurable ? (isScene() ? "scene" : "") : "fixed";
+  element("filters").hidden = !["command", "level", "selector"].includes(actionName);
+  // Reset any filter inputs left behind when Stream Deck reuses this WebView
+  // across actions (e.g. switching from Studio Command to Run Scene).
+  element("search").value = "";
+  element("category").value = "";
+  element("resource-type").value = "";
+  element("command-label").textContent = actionName === "run-scene" ? "Scene"
+    : ["play-music", "pause-music"].includes(actionName) ? "Music playlist" : "Studio command";
+  commands = []; signature = ""; optionsSignature = ""; sourceOptionsSignature = ""; currentProject = ""; settingsSignature = undefined;
   mode = actionUUID.endsWith(".level") ? "level" : actionUUID.endsWith(".selector") ? "selector" : "key";
-  currentStatus = "Connecting to Stream Deck…"; element("status").textContent = currentStatus;
+  currentStatus = "Connecting"; showStatus(currentStatus);
   hydrateSettings(); updateOptions();
   connection.onopen = () => {
     if (socket !== connection) return;
     connection.send(JSON.stringify({ event: registerEvent, uuid })); send({ operation: "refresh" });
   };
+  // Check in periodically so a plugin that restarts or is reinstalled while
+  // this inspector stays open learns it is open and answers it.
+  clearInterval(heartbeat);
+  heartbeat = setInterval(() => { if (socket === connection) send({ operation: "hello" }); }, 3000);
+  heartbeat?.unref?.();
   connection.onmessage = event => {
     if (socket !== connection) return;
     let message;
     try { message = JSON.parse(event.data); } catch { element("error").textContent = "Stream Deck sent an unreadable update. Refresh the studio catalog."; return; }
-    if (message.context !== undefined && message.context !== context) return;
+    if (message.context !== undefined && message.context !== context && message.context !== actionContext) return;
     if (message.event === "sendToPropertyInspector" && message.payload) update(message.payload);
     if (message.event === "didReceiveSettings" && message.payload) { settings = message.payload.settings ?? {}; hydrateSettings(); updateOptions(); }
   };
   connection.onclose = () => {
     if (socket !== connection) return;
-    currentStatus = "Stream Deck disconnected"; element("status").textContent = currentStatus; updateOptions();
+    currentStatus = "Stream Deck disconnected"; showStatus(currentStatus); updateOptions();
   };
 };
-element("pair").onclick = () => {
-  try { const credentials = JSON.parse(element("credentials").value); element("credentials").value = ""; send({ operation: "pair", credentials }); }
-  catch { element("error").textContent = "Paste the pairing JSON from Stream Studio."; }
-};
-element("forget").onclick = () => send({ operation: "forget" });
+element("open-stream").onclick = () => send({ operation: "open" });
 element("refresh").onclick = () => send({ operation: "refresh" });
 element("search").oninput = updateOptions; element("category").onchange = updateOptions; element("resource-type").onchange = updateOptions;
 function bindSelected() {
   if (currentStatus !== "Connected" || !currentProject) {
-    element("error").textContent = "Connect to Stream Studio before changing this binding.";
+    element("error").textContent = "Open Stream before changing this binding.";
     return;
   }
   const commandID = element("command").value;
@@ -190,6 +244,7 @@ element("command").onchange = () => {
   if (commands.find(command => command.id === draftCommandID)?.argument !== "source") bindSelected();
 };
 element("source").onchange = () => { draftSourceID = element("source").value; element("error").textContent = ""; updateOptions(); };
+element("apply-command").onclick = bindSelected;
 element("apply-source").onclick = bindSelected;
 element("apply-value").onclick = bindSelected; element("apply-step").onclick = bindSelected;
 element("apply-page").onclick = bindSelected; element("apply-marker").onclick = bindSelected;

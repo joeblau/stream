@@ -12,7 +12,7 @@ struct StudioControlRow<Content: View>: View {
         ScrollView(.horizontal) {
             content().frame(minWidth: viewportWidth)
         }
-        .scrollIndicators(.visible)
+        .scrollIndicators(.automatic)
         .fixedSize(horizontal: false, vertical: true)
         .onGeometryChange(for: CGFloat.self) { proxy in
             max(0, proxy.size.width)

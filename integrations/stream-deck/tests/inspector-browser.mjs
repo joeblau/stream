@@ -154,6 +154,12 @@ try {
   await wait(() => inspector !== oldPeer && frames.filter(frame => frame.event === 'registerPropertyInspector').length === 2, 'new inspector registration');
   update(state); await wait(() => evaluate('document.getElementById("command").value === "scene.stable.select"'), 'persisted binding after reconnect');
   assert.equal(frames.filter(frame => frame.payload?.operation === 'bind').length, binds, 'Reconnect must not rebind or replay an action');
+  await evaluate(`window.connectElgatoStreamDeckSocket(${port}, 'owned-key', 'registerPropertyInspector', '{}', JSON.stringify({action:'com.joeblau.stream-studio.run-scene',payload:{settings:{}}}))`);
+  await wait(() => frames.filter(frame => frame.event === 'registerPropertyInspector').length === 3, 'scene inspector registration');
+  const scene = { id: 'scene.camera.run', title: 'Run Camera', category: 'Scenes', available: true };
+  update({ ...state, commands: [scene], settings: { commandID: scene.id, projectID: state.projectID } });
+  await wait(() => evaluate('document.getElementById("command").selectedOptions[0].textContent === "Camera"'), 'scene name');
+  assert.deepEqual(await evaluate('[...document.body.querySelectorAll("label,select,button,p,hr,small")].filter(el => el.getClientRects().length && el.offsetHeight).map(el => el.id)'), ['command-label', 'command']);
   assert.deepEqual(runtimeErrors, []);
   console.log('PASS: actual Chrome inspector DOM/WebSocket registration, live resource filtering, rename/delete, project changes, UTF-8 validation, draft preservation, confirmation notice, disconnect/reconnect, context isolation and bounded typed source binding.');
 } finally {

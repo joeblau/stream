@@ -14,13 +14,16 @@ enum StudioGuestPublicChatUpdate {
     let guestPublicUpdates = PassthroughSubject<StudioGuestPublicChatUpdate, Never>()
     private(set) var recentRecordingBindings: [RecordingChatBinding] = []
     @Published private(set) var directChat: StudioDirectChatManager?
-    @Published private(set) var queue = StudioChatQueue()
+    // Not `@Published` so updating `readingID` during scroll does not fire
+    // `objectWillChange` on every scrolled row. Visible queue mutations send
+    // `objectWillChange` explicitly before mutating `queue`.
+    private(set) var queue = StudioChatQueue()
     @Published private(set) var connections: [String: Connection] = [:]
     @Published var error: String?
     @Published var selectedSlot: LayerID?
     @Published var includeAuthor = true
     @Published var includePlatform = true
-    @Published var includeAvatar = false
+    @Published var includeAvatar = true
     @Published var staticEmotesEnabled = false { didSet { if !staticEmotesEnabled { cancelStaticEmoteLoads() } } }
     @Published private(set) var staticEmoteLoads = 0
     @Published private(set) var staticEmotePreviewKeys: [String: String] = [:]
@@ -105,15 +108,16 @@ enum StudioGuestPublicChatUpdate {
         guard !closed else { return }
         switch action {
         case .message(let message):
-            if queue.receive(message) {
+            if queue.wouldAccept(message.id) {
+                objectWillChange.send()
+                _ = queue.receive(message)
                 if !staticEmotePreviewKeys.isEmpty {
-                    let retained = Set(queue.messages.map(\.id))
-                    staticEmotePreviewKeys = staticEmotePreviewKeys.filter { retained.contains($0.key) }
+                    staticEmotePreviewKeys = staticEmotePreviewKeys.filter { queue.containsMessage($0.key) }
                 }
                 if message.staticEmote != nil, let source = sourceEpochs[message.connectionID], connections[message.connectionID]?.state == "Connected" {
                     emoteMessageEpochs[message.id] = source
                     if emoteMessageEpochs.count > 1_000 {
-                        let retained = Set(queue.messages.map(\.id)); emoteMessageEpochs = emoteMessageEpochs.filter { retained.contains($0.key) }
+                        emoteMessageEpochs = emoteMessageEpochs.filter { queue.containsMessage($0.key) }
                     }
                 }
                 recordingMessages.send(Self.recordingMessage(message))
@@ -134,6 +138,7 @@ enum StudioGuestPublicChatUpdate {
         case .removed(let ids):
             cancelStaticEmoteLoads(); for id in ids { emoteMessageEpochs[id] = nil }
             if let featured = queue.featuredID, ids.contains(featured) { hide() }
+            objectWillChange.send()
             queue.discard(ids)
             guestPublicUpdates.send(.removed)
             if availableAlertSlots.contains(where: { layer in
@@ -185,11 +190,57 @@ enum StudioGuestPublicChatUpdate {
             receiptTime: message.timestampIsReceiptTime, kind: kind.rawValue,
             truncated: body != message.text || author != message.author || platform != message.platform || roles != message.roles)
     }
-    var availableSlots: [LayerNode] {
+    private var isDirectLive: Bool { previewProgram?.directLiveEditing == true }
+    var availableSceneSlots: [LayerNode] {
         previewProgram?.stagedScene?.layers.filter { slots.contains($0.id) && $0.payload.isText } ?? []
+    }
+    var availableOverlaySlots: [LayerNode] {
+        guard isDirectLive else { return [] }
+        return (dispatcher?.controllerOverlays() ?? []).filter { slots.contains($0.id) && $0.payload.isText }
+    }
+    var availableSlots: [LayerNode] {
+        availableSceneSlots + availableOverlaySlots
+    }
+    func isOverlaySlot(_ id: LayerID) -> Bool {
+        availableOverlaySlots.contains { $0.id == id }
+    }
+    var activeSlotTargetLabel: String {
+        guard let slot = slotForShowingComment else {
+            return isDirectLive ? "All Scenes" : (previewProgram?.stagedScene?.name ?? "Scene")
+        }
+        if isOverlaySlot(slot) { return "All Scenes" }
+        return previewProgram?.stagedScene?.name ?? "This Scene"
+    }
+    var isFeaturedVisibleOnAir: Bool {
+        guard queue.featuredID != nil, let slot = slotForShowingComment,
+              let layer = availableSlots.first(where: { $0.id == slot }), layer.isVisible else { return false }
+        if isOverlaySlot(slot) {
+            return previewProgram?.stagedScene?.hiddenOverlayIDs.contains(slot) != true
+        }
+        return true
     }
     var availableAlertSlots: [LayerNode] {
         previewProgram?.stagedScene?.layers.filter { alertSlots.contains($0.id) && $0.payload.isText } ?? []
+    }
+    private func pruneOrphanedSlots() {
+        guard let existing = dispatcher?.controllerExistingLayerIDs() else { return }
+        let prunedSlots = slots.intersection(existing)
+        let prunedAlerts = alertSlots.intersection(existing)
+        if prunedSlots.count != slots.count || prunedAlerts.count != alertSlots.count {
+            slots = prunedSlots
+            alertSlots = prunedAlerts
+            if let selectedSlot, !slots.contains(selectedSlot) { self.selectedSlot = nil }
+            if let selectedAlertSlot, !alertSlots.contains(selectedAlertSlot) { self.selectedAlertSlot = nil }
+            persistSlots()
+        }
+    }
+    private func persistSlots() {
+        do {
+            try JSONEncoder().encode(SlotPreferences(
+                slots: slots.sorted { $0.description < $1.description },
+                alertSlots: alertSlots.sorted { $0.description < $1.description }
+            )).write(to: slotsURL, options: .atomic)
+        } catch { self.error = "The comment slot could not be saved." }
     }
     func audienceStyle(for kind: StudioAudienceEventKind) -> StudioAudienceEventStyle {
         audienceStyles[kind] ?? kind.defaultStyle
@@ -221,33 +272,101 @@ enum StudioGuestPublicChatUpdate {
         return nil
     }
     func retainReadingPosition(_ id: String?) { queue.retainReadingPosition(id) }
-    func favorite(_ id: String) { queue.favorite(id) }
-    func enqueue(_ id: String) { queue.enqueue(id) }
-    func dequeue(_ id: String) { queue.remove(id) }
-    func select(_ id: String) { queue.select(id) }
-    func advance(_ direction: Int) { queue.advance(direction) }
-    func createSlot() { createSlot(alert: false) }
+    func favorite(_ id: String) {
+        guard queue.containsMessage(id) else { return }
+        objectWillChange.send()
+        queue.favorite(id)
+    }
+    func enqueue(_ id: String) {
+        guard queue.queue.count < 100, queue.containsMessage(id), !queue.isQueued(id) else { return }
+        objectWillChange.send()
+        queue.enqueue(id)
+    }
+    func dequeue(_ id: String) {
+        guard queue.isQueued(id) else { return }
+        objectWillChange.send()
+        queue.remove(id)
+    }
+    func select(_ id: String) {
+        guard queue.isQueued(id), queue.selectedID != id else { return }
+        objectWillChange.send()
+        queue.select(id)
+    }
+    func advance(_ direction: Int) {
+        objectWillChange.send()
+        queue.advance(direction)
+    }
+    func toggleShow(_ id: String) {
+        if queue.featuredID == id && isFeaturedVisibleOnAir {
+            hide()
+        } else {
+            show(id)
+        }
+    }
+    func showNextQueued() {
+        guard !queue.queue.isEmpty else { return }
+        if queue.featuredID != nil && queue.selectedID == queue.featuredID {
+            advance(1)
+        }
+        if let target = queue.current { show(target.id) }
+    }
+    func createSlot() {
+        if isDirectLive { createOverlaySlot() }
+        else { createSlot(alert: false) }
+    }
+    func createSceneSlot() { createSlot(alert: false) }
+    func createOverlaySlot() {
+        guard !closed else { return }
+        pruneOrphanedSlots()
+        guard slots.count + alertSlots.count < 16, let dispatcher else { return }
+        let before = Set(dispatcher.controllerOverlays().map(\.id))
+        var payload = TextSourcePayload(text: "")
+        payload.fontSize = 32; payload.backgroundColorHex = "#101010CC"
+        payload.padding = 20; payload.overflow = .scaleDown; payload.alignment = .trailing
+        guard run(.addOverlay(.text(payload))),
+              let layer = dispatcher.controllerOverlays().first(where: { !before.contains($0.id) }) else { return }
+        guard run(.renameOverlay(layer.id, to: "Comment Overlay")),
+              run(.setOverlayTransform(layer.id, Self.chipFrame)),
+              run(.setOverlayVisibility(layer.id, visible: false)) else { return }
+        slots.insert(layer.id)
+        selectedSlot = layer.id
+        persistSlots()
+    }
     func createAlertSlot() {
+        pruneOrphanedSlots()
         if let reason = alertSlotCreationError { error = reason; return }
         createSlot(alert: true)
     }
+    private static let originalSlotFrame = LayerTransform(position: .init(x: 0.08, y: 0.65), size: .init(width: 0.84, height: 0.28), anchor: .topLeft)
+    /// Where the comment chip sat before pinning moved it: along the bottom, hugging the left.
+    private static let bottomLeftChipFrame = LayerTransform(position: .init(x: 0.025, y: 0.735), size: .init(width: 0.86, height: 0.24), anchor: .topLeft)
+    /// A pinned comment sits in Program's bottom-right corner. The chip hugs
+    /// its text, so the slot's trailing alignment holds it against that corner.
+    private static let chipFrame = LayerTransform(position: .init(x: 0.455, y: 0.735), size: .init(width: 0.52, height: 0.24), anchor: .topLeft)
+    /// A slot still at a placement Stream chose moves to the pinned corner;
+    /// one the producer has moved or resized stays where they put it.
+    private static func usesStockPlacement(_ layer: LayerNode) -> Bool {
+        layer.transform == originalSlotFrame || layer.transform == bottomLeftChipFrame
+    }
+
     private func createSlot(alert: Bool) {
+        guard !closed else { return }
+        pruneOrphanedSlots()
         guard slots.count + alertSlots.count < 16, let scene = previewProgram?.stagedScene else { return }
         let before = Set(scene.layers.map(\.id))
         var payload = TextSourcePayload(text: "")
-        payload.fontSize = 42; payload.backgroundColorHex = "#171717E6"
+        payload.fontSize = alert ? 42 : 32; payload.backgroundColorHex = alert ? "#171717E6" : "#101010CC"
         payload.padding = 20; payload.overflow = .scaleDown
+        if !alert { payload.alignment = .trailing }
         guard run(.addLayer(.text(payload), in: scene.id)),
               let layer = previewProgram?.stagedScene?.layers.first(where: { !before.contains($0.id) }) else { return }
-        let transform = LayerTransform(position: .init(x: 0.08, y: 0.65), size: .init(width: 0.84, height: 0.28), anchor: .topLeft)
+        let transform = alert ? Self.originalSlotFrame : Self.chipFrame
         guard run(.renameLayer(layer.id, to: alert ? "Audience Alert Slot" : "Comment Slot", in: scene.id)),
               run(.setLayerTransform(layer.id, transform, in: scene.id)),
               run(.setLayerVisibility(layer.id, visible: false, in: scene.id)) else { return }
         if alert { alertSlots.insert(layer.id); selectedAlertSlot = layer.id }
         else { slots.insert(layer.id); selectedSlot = layer.id }
-        do { try JSONEncoder().encode(SlotPreferences(slots: slots.sorted { $0.description < $1.description },
-            alertSlots: alertSlots.sorted { $0.description < $1.description })).write(to: slotsURL, options: .atomic) }
-        catch { self.error = "The comment slot could not be saved." }
+        persistSlots()
     }
     @discardableResult func stageAudienceAlert(_ id: String) -> Bool {
         if let slot = selectedAlertSlot { cancelStaticEmoteLoad(in: slot) }
@@ -289,49 +408,99 @@ enum StudioGuestPublicChatUpdate {
     }
     /// Compatibility entry point uses the same explicit, guarded staged alert route.
     func promoteAlert(_ id: String) { _ = stageAudienceAlert(id) }
+    var slotForShowingComment: LayerID? {
+        availableSlots.first(where: { $0.id == selectedSlot })?.id
+            ?? availableSceneSlots.first?.id
+            ?? availableOverlaySlots.first?.id
+    }
+
     func show(_ id: String) {
+        guard queue.containsMessage(id) else { return }
+        if let slot = slotForShowingComment {
+            selectedSlot = slot
+        } else {
+            pruneOrphanedSlots()
+            if !isDirectLive, let reason = alertSlotCreationError { error = reason; return }
+            if slots.count + alertSlots.count >= 16 {
+                error = "Comment and alert slots share a sixteen-slot limit."; return
+            }
+            createSlot()
+        }
         if let slot = selectedSlot { cancelStaticEmoteLoad(in: slot) }
         show(id, staticEmoteKey: nil)
     }
     private func show(_ id: String, staticEmoteKey: String?) {
-        guard let message = queue.message(id), let scene = previewProgram?.stagedScene,
+        guard let message = queue.message(id),
               let slotID = selectedSlot, let layer = availableSlots.first(where: { $0.id == slotID }),
               case .text(var payload) = layer.payload else { error = "Create or select a comment slot in the staged scene first."; return }
-        var caption: [String] = []
-        if includeAuthor { caption.append(message.author) }
-        if includePlatform { caption.append(message.platform) }
-        let header = caption.isEmpty ? "" : caption.joined(separator: " · ") + "\n"
+        let isOverlay = isOverlaySlot(slotID)
+        guard isOverlay || previewProgram?.stagedScene != nil else {
+            error = "Create or select a comment slot in the staged scene first."; return
+        }
+        let sceneID = previewProgram?.stagedScene?.id
+        let header = includeAuthor ? message.author + "\n" : ""
+        payload.commentChip = CommentChip(initials: includeAvatar ? String(message.author.prefix(2)) : nil,
+                                          platform: includePlatform ? message.platform : nil)
         payload.text = header + message.text
         payload.commentHeaderUTF16Length = (header as NSString).length
         payload.commentPageIndex = 0
         payload.commentAvatarKey = staticEmoteKey
         avatarTasks[slotID]?.cancel(); avatarTasks[slotID] = nil
+        var needsAvatarFetchURL: URL?
+        if staticEmoteKey == nil, includeAvatar, let url = message.avatarURL {
+            if let cachedKey = CommentAvatarStore.shared.cachedAvatarKey(for: url) {
+                payload.commentAvatarKey = cachedKey
+            } else {
+                needsAvatarFetchURL = url
+            }
+        }
         payload.boxSizing = .fixed; payload.wraps = true; payload.overflow = .scaleDown
         payload.recordingChatMessageID = message.id
-        let commands: [StudioCommand] = [.setLayerText(slotID, payload, in: scene.id), .setLayerVisibility(slotID, visible: true, in: scene.id)]
+        let relocates = Self.usesStockPlacement(layer)
+        if relocates { payload.alignment = .trailing }
+        var commands: [StudioCommand] = []
+        if isOverlay {
+            if relocates {
+                commands.append(.setOverlayTransform(slotID, Self.chipFrame))
+            }
+            commands += [.setOverlayText(slotID, payload), .setOverlayVisibility(slotID, visible: true)]
+        } else if let sceneID {
+            if relocates {
+                commands.append(.setLayerTransform(slotID, Self.chipFrame, in: sceneID))
+            }
+            commands += [.setLayerText(slotID, payload, in: sceneID), .setLayerVisibility(slotID, visible: true, in: sceneID)]
+        }
         guard let dispatcher else { return }
         for command in commands {
             if let reason = dispatcher.availabilityError(for: command) { error = reason.description; return }
         }
         for command in commands { if !run(command) { return } }
+        objectWillChange.send()
         queue.show(id)
         let binding = RecordingChatBinding(paint: .init(slotID: slotID.description, messageID: message.id,
             fingerprint: RecordingChatPaint.fingerprint(payload.text)), message: Self.recordingMessage(message))
         recentRecordingBindings.append(binding)
         if recentRecordingBindings.count > 128 { recentRecordingBindings.removeFirst() }
         recordingBindings.send(binding)
-        if staticEmoteKey == nil, includeAvatar, message.avatarURL == nil { error = "This message has no public avatar; the comment remains available." }
-        if staticEmoteKey == nil, includeAvatar, let url = message.avatarURL {
+        if let url = needsAvatarFetchURL {
             guard CommentAvatarLoader.accepts(url) else { error = "This public avatar image host is unsupported; the comment remains available."; return }
             avatarTasks[slotID] = Task { @MainActor [weak self] in
                 do {
                     let image = try await CommentAvatarLoader.load(url)
-                    guard let self, !Task.isCancelled, self.includeAvatar,
-                          let staged = self.previewProgram?.stagedScene, staged.id == scene.id,
-                          let current = staged.layers.first(where: { $0.id == slotID }), current.isVisible,
-                          case .text(var content) = current.payload, content.recordingChatMessageID == message.id else { return }
-                    content.commentAvatarKey = CommentAvatarStore.shared.publish(image)
-                    _ = self.run(.setLayerText(slotID, content, in: scene.id))
+                    guard let self, !Task.isCancelled, self.includeAvatar else { return }
+                    let avatarKey = CommentAvatarStore.shared.publish(image, for: url)
+                    if isOverlay {
+                        guard let current = self.availableOverlaySlots.first(where: { $0.id == slotID }), current.isVisible,
+                              case .text(var content) = current.payload, content.recordingChatMessageID == message.id else { return }
+                        content.commentAvatarKey = avatarKey
+                        _ = self.run(.setOverlayText(slotID, content))
+                    } else if let sceneID {
+                        guard let staged = self.previewProgram?.stagedScene, staged.id == sceneID,
+                              let current = staged.layers.first(where: { $0.id == slotID }), current.isVisible,
+                              case .text(var content) = current.payload, content.recordingChatMessageID == message.id else { return }
+                        content.commentAvatarKey = avatarKey
+                        _ = self.run(.setLayerText(slotID, content, in: sceneID))
+                    }
                     self.avatarTasks[slotID] = nil
                 } catch {
                     guard let self, !Task.isCancelled else { return }
@@ -447,8 +616,12 @@ enum StudioGuestPublicChatUpdate {
     @discardableResult func stageStaticEmote(_ id: String, alert: Bool) -> Bool {
         if let reason = staticEmoteStagingError(for: id, alert: alert) { error = reason; return false }
         guard let message = queue.message(id), let metadata = message.staticEmote,
-              let scene = previewProgram?.stagedScene, let slot = alert ? selectedAlertSlot : selectedSlot,
-              let layer = scene.layers.first(where: { $0.id == slot }), let epoch = sourceEpochs[message.connectionID] else { return false }
+              let slot = alert ? selectedAlertSlot : selectedSlot,
+              let layer = (alert ? availableAlertSlots : availableSlots).first(where: { $0.id == slot }),
+              let epoch = sourceEpochs[message.connectionID] else { return false }
+        let isOverlay = !alert && isOverlaySlot(slot)
+        let sceneID = previewProgram?.stagedScene?.id
+        guard isOverlay || sceneID != nil else { return false }
         guard let resolve = staticEmoteResolver() else { return false }
         let load = staticEmoteLoad, ticket = UUID()
         let author = includeAuthor, platform = includePlatform
@@ -478,8 +651,8 @@ enum StudioGuestPublicChatUpdate {
                       !alert || message.audienceEvent.map({ self.audienceStyle(for: $0) }) == style,
                       self.sourceEpochs[message.connectionID] == epoch, self.emoteMessageEpochs[id] == epoch,
                       self.connections[message.connectionID]?.state == "Connected",
-                      self.previewProgram?.stagedScene?.id == scene.id,
-                      self.previewProgram?.stagedScene?.layers.first(where: { $0.id == slot }) == layer,
+                      (isOverlay || self.previewProgram?.stagedScene?.id == sceneID),
+                      (alert ? self.availableAlertSlots : self.availableSlots).first(where: { $0.id == slot }) == layer,
                       (alert ? self.selectedAlertSlot : self.selectedSlot) == slot else {
                     self?.finishStaticEmote(slot, ticket: ticket); return
                 }
@@ -511,23 +684,29 @@ enum StudioGuestPublicChatUpdate {
     private func commentPresentation(for candidate: LayerNode?) -> CommentTextLayout? {
         guard let layer = candidate, case .text(let text) = layer.payload,
               let header = text.commentHeaderUTF16Length else { return nil }
-        let hasAvatar = CommentAvatarStore.shared.image(text.commentAvatarKey) != nil
+        let canvas = dispatcher?.state.activeProfile.canvasSize ?? CGSize(width: 1920, height: 1080)
+        let hasAvatar = text.commentChip?.initials != nil || text.commentChip?.platform != nil || CommentAvatarStore.shared.image(text.commentAvatarKey) != nil
         var key = layer
         if case .text(var canonical) = key.payload {
             canonical.commentPageIndex = 0
             if !hasAvatar { canonical.commentAvatarKey = nil }
             key.payload = .text(canonical)
         }
-        if let cached = commentLayoutCache[key] { return cached }
+        if let cached = commentLayoutCache[key], canvas == cachedCanvasSize { return cached }
+        if canvas != cachedCanvasSize {
+            commentLayoutCache.removeAll(keepingCapacity: true)
+            cachedCanvasSize = canvas
+        }
         let layout = CommentTextLayout.make(text: text.text, headerLength: header, requestedFontSize: CGFloat(text.fontSize),
             minimumFontSize: 24, fontName: text.fontName,
-            box: CGSize(width: max(1, layer.transform.size.width * 1920 - text.padding * 2
+            box: CGSize(width: max(1, layer.transform.size.width * canvas.width - text.padding * 2
                         - (hasAvatar ? 64 + text.padding : 0)),
-                        height: max(1, layer.transform.size.height * 1080 - text.padding * 2)), alignment: text.alignment)
+                        height: max(1, layer.transform.size.height * canvas.height - text.padding * 2)), alignment: text.alignment)
         if commentLayoutCache.count >= 32 { commentLayoutCache.removeAll() }
         commentLayoutCache[key] = layout
         return layout
     }
+    private var cachedCanvasSize: CGSize = CGSize(width: 1920, height: 1080)
     var selectedCommentPage: Int {
         guard let layer = availableSlots.first(where: { $0.id == selectedSlot }), case .text(let text) = layer.payload else { return 0 }
         return text.commentPageIndex
@@ -545,16 +724,20 @@ enum StudioGuestPublicChatUpdate {
         _ = run(.setLayerText(layer.id, text, in: scene.id))
     }
     func advanceCommentPage(_ direction: Int) {
-        guard let scene = previewProgram?.stagedScene,
-              let layer = availableSlots.first(where: { $0.id == selectedSlot }), case .text(var text) = layer.payload,
-              let layout = selectedCommentPresentation, !layout.pages.isEmpty else { return }
+        guard let slot = slotForShowingComment,
+              let layer = availableSlots.first(where: { $0.id == slot }), case .text(var text) = layer.payload,
+              let layout = commentPresentation(for: layer), !layout.pages.isEmpty else { return }
         text.commentPageIndex = min(layout.pages.count - 1, max(0, text.commentPageIndex + direction))
-        _ = run(.setLayerText(layer.id, text, in: scene.id))
+        if isOverlaySlot(layer.id) {
+            _ = run(.setOverlayText(layer.id, text))
+        } else if let scene = previewProgram?.stagedScene {
+            _ = run(.setLayerText(layer.id, text, in: scene.id))
+        }
     }
     func dropMessage(_ id: String, into slotID: LayerID? = nil) -> Bool {
-        guard queue.message(id) != nil else { return false }
+        guard queue.containsMessage(id) else { return false }
         if let slotID { guard availableSlots.contains(where: { $0.id == slotID }) else { return false }; selectedSlot = slotID }
-        guard selectedSlot != nil else { error = "Choose a staged comment slot first."; return false }
+        if selectedSlot == nil && !isDirectLive { error = "Choose a staged comment slot first."; return false }
         show(id)
         return availableSlots.contains { layer in
             guard layer.id == selectedSlot, layer.isVisible, case .text(let text) = layer.payload else { return false }
@@ -562,14 +745,48 @@ enum StudioGuestPublicChatUpdate {
         }
     }
     func hide() {
-        guard let scene = previewProgram?.stagedScene, let slot = selectedSlot else { return }
+        guard let slot = slotForShowingComment ?? selectedSlot else {
+            if queue.featuredID != nil {
+                objectWillChange.send()
+                queue.hide()
+            }
+            return
+        }
         cancelStaticEmoteLoad(in: slot)
         avatarTasks[slot]?.cancel(); avatarTasks[slot] = nil
-        if run(.setLayerVisibility(slot, visible: false, in: scene.id)) { queue.hide() }
+        let hidden: Bool
+        if isOverlaySlot(slot) {
+            hidden = run(.setOverlayVisibility(slot, visible: false))
+        } else if let scene = previewProgram?.stagedScene, scene.layers.contains(where: { $0.id == slot }) {
+            hidden = run(.setLayerVisibility(slot, visible: false, in: scene.id))
+        } else {
+            hidden = true
+        }
+        if hidden {
+            objectWillChange.send()
+            queue.hide()
+        }
     }
     private static func recordingMessage(_ message: StudioChatMessage) -> RecordingChatMessage {
         .init(id: message.id, platform: message.platform, author: message.author, text: message.text,
             providerTimestamp: message.timestamp, timestampIsReceiptTime: message.timestampIsReceiptTime, kind: message.kind)
+    }
+    func openCommentSettings() {
+        _ = run(.openSettings(.chat))
+    }
+    var isAnyChatConnected: Bool {
+        if case .connected = restream.status { return true }
+        if connections.values.contains(where: { $0.state.caseInsensitiveCompare("connected") == .orderedSame }) { return true }
+        if let directChat,
+           directChat.snapshot(.youtube).isConnected || directChat.snapshot(.twitch).isConnected { return true }
+        return false
+    }
+    var isAnyChatConnecting: Bool {
+        if case .connecting = restream.status { return true }
+        if let directChat,
+           directChat.snapshot(.youtube).publicReaderState == "connecting"
+            || directChat.snapshot(.twitch).publicReaderState == "connecting" { return true }
+        return false
     }
     func shutdown() {
         guard !closed else { return }

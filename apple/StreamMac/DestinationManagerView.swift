@@ -7,75 +7,198 @@ struct DestinationManagerView: View {
     var programProfile: OutputProfile
     @EnvironmentObject private var controller: StreamController
     @Environment(\.providerAccounts) private var providerAccounts
-    @State private var guidedSetup: DestinationProviderTemplate?
+    @Binding var path: NavigationPath
+
+    private enum Page: Hashable {
+        case preset(StreamingPreset), guide(DestinationProviderTemplate), edit(UUID)
+        case account(ManagedProvider), options, accounts, live, publishing, resilience, preflight
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Menu {
-                    Menu("Guided Service or Relay…") {
-                        ForEach(DestinationProviderTemplate.allCases) { template in
-                            Button(template.name) { guidedSetup = template }
-                        }
-                    }
-                    Divider()
-                    ForEach(StreamProtocol.allCases, id: \.self) { transport in
-                        Button("Custom \(transport.displayName)") { session.create(transport) }
-                    }
-                } label: { Label("Add Destination", systemImage: "plus") }
-                Spacer()
-                Text("\(session.draft.filter(\.isEnabled).count) enabled")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            if let providerAccounts {
-                DisclosureGroup("Provider Accounts and Events") {
-                    ProviderAccountsView(accounts: providerAccounts, destinations: session)
+        ScrollView { destinationList }
+            .navigationDestination(for: Page.self) { page in
+                ScrollView {
+                    pageContent(page)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(20)
                 }
+                .navigationBarBackButtonHidden()
             }
-            if session.draft.isEmpty {
-                Text("Add a streaming destination. Its endpoint and credentials stay in your Keychain.")
-                    .foregroundStyle(.secondary)
-            } else {
-                Picker("Destination", selection: $session.selectedID) {
+    }
+
+    private var destinationList: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            if !session.draft.isEmpty {
+                Text("Your destinations").font(.headline)
+                VStack(spacing: 0) {
                     ForEach(session.draft) { destination in
-                        Text(destination.name).tag(Optional(destination.id))
+                        if destination.id != session.draft.first?.id { Divider() }
+                        destinationRow(destination)
                     }
                 }
-                if let id = session.selectedID, let index = session.draft.firstIndex(where: { $0.id == id }) {
-                    editor(index, id: id)
-                }
-            }
-            DestinationStatusRows(outputs: controller.destinationOutputs,
-                                  destinations: session.saved,
-                                  onStart: controller.startDestination,
-                                  onStop: controller.stopDestination,
-                                  onRetry: controller.retryDestination)
-            DisclosureGroup("Stop Local / End Remote / End All") {
-                StudioEndingControls(coordinator: controller.ending)
-            }
-            resourceEstimate
-            DisclosureGroup("Session Resilience and Source Failover") {
-                DesktopResilienceView(coordinator: controller.resilience)
+                .background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
             }
             if let error = session.errorMessage {
                 Text(error).font(.caption).foregroundStyle(.red)
             }
-            HStack {
-                Button("Revert Destinations") { session.revert() }.disabled(!session.isDirty)
-                Spacer()
-                Button("Apply Destinations") { session.apply() }
-                    .disabled(!session.canApply)
-                    .modifier(StudioGlassButtonStyle(prominent: true))
+            if session.isDirty {
+                HStack {
+                    Button("Revert Changes") { session.revert() }
+                    Spacer()
+                    Button("Apply Destinations") { session.apply() }
+                        .disabled(!session.canApply)
+                        .modifier(StudioGlassButtonStyle(prominent: true))
+                }
             }
-            Text("Connection edits apply at the next destination start. Duplicate destinations start disabled. Credentials are saved by ID in this Mac's Keychain and excluded from projects.")
-                .font(.caption).foregroundStyle(.secondary)
+            if !session.draft.isEmpty { Divider() }
+            Text("Add a destination").font(.title3.weight(.semibold))
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3), spacing: 10) {
+                ForEach(StreamingPreset.allCases) { preset in
+                    Button {
+                        path.append(Page.preset(preset))
+                    } label: {
+                        HStack(spacing: 10) {
+                            preset.icon
+                            Text(preset.rawValue).font(.headline)
+                            Spacer(minLength: 0)
+                            Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.secondary)
+                        }
+                        .padding(12)
+                        .background(.quaternary, in: RoundedRectangle(cornerRadius: 12))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Set up \(preset.rawValue)")
+                }
+            }
+            Menu("More services and protocols") {
+                ForEach(DestinationProviderTemplate.allCases) { template in
+                    Button(template.name) { path.append(Page.guide(template)) }
+                }
+                Divider()
+                ForEach(StreamProtocol.allCases, id: \.self) { transport in
+                    Button("Custom \(transport.displayName)") { session.create(transport); openSelectedDraft() }
+                }
+            }.fixedSize()
+
+            Divider()
+            pageLink("More destination options", .options)
+            pageLink("Preflight and Local Rehearsal", .preflight)
         }
-        .padding(10)
-        .studioSheet(item: $guidedSetup) { template in
+        .padding(16)
+    }
+
+    private func pageLink(_ title: String, _ page: Page) -> some View {
+        Button { path.append(page) } label: {
+            HStack {
+                Text(title)
+                Spacer()
+                Image(systemName: "chevron.right").foregroundStyle(.secondary)
+            }.contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+
+    private func openSelectedDraft() {
+        if let id = session.selectedID { path.append(Page.edit(id)) }
+    }
+
+    @ViewBuilder private func pageContent(_ page: Page) -> some View {
+        switch page {
+        case .preset(let preset):
+            StreamingPresetSetup(preset: preset, path: $path) { destination, credentials in
+                session.draft.append(destination)
+                session.credentials[destination.id] = credentials
+                session.selectedID = destination.id
+                path = NavigationPath()
+            }
+        case .guide(let template):
             GuidedDestinationSetupView(template: template) { transport in
                 session.create(template, transport: transport)
+                path = NavigationPath()
+                openSelectedDraft()
             }
+        case .edit(let id):
+            if let index = session.draft.firstIndex(where: { $0.id == id }) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(session.draft[index].name).font(.title3.bold())
+                    editor(index, id: id)
+                }
+            }
+        case .options:
+            VStack(alignment: .leading, spacing: 20) {
+                Text("More destination options").font(.title3.bold())
+                if providerAccounts != nil { pageLink("Connected accounts and events", .accounts) }
+                if !session.saved.isEmpty { pageLink("Live destination controls", .live) }
+                pageLink("Advanced publishing settings", .publishing)
+            }
+        case .accounts:
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Provider accounts").font(.headline)
+                ForEach(ManagedProvider.allCases) { provider in
+                    SettingsDrillInRow(provider.name) { path.append(Page.account(provider)) }
+                    Divider()
+                }
+            }
+        case .account(let provider):
+            if let providerAccounts {
+                ProviderAccountsView(accounts: providerAccounts, destinations: session,
+                                     provider: provider, navigationPath: $path)
+            }
+        case .live:
+            VStack(alignment: .leading, spacing: 12) {
+                DestinationStatusRows(outputs: controller.destinationOutputs, destinations: session.saved,
+                                      onStart: controller.startDestination, onStop: controller.stopDestination,
+                                      onRetry: controller.retryDestination)
+                StudioEndingControls(coordinator: controller.ending)
+            }
+        case .publishing:
+            VStack(alignment: .leading, spacing: 16) {
+                Text("Advanced publishing settings").font(.title3.bold())
+                resourceEstimate
+                pageLink("Session Resilience and Source Failover", .resilience)
+            }
+        case .resilience: DesktopResilienceView(coordinator: controller.resilience)
+        case .preflight: StreamPreflightView()
         }
+    }
+
+    private func destinationRow(_ destination: StreamDestination) -> some View {
+        let id = destination.id
+        let name = destination.name.isEmpty ? destination.transport.displayName : destination.name
+        let openDestination = {
+            session.selectedID = id
+            path.append(Page.edit(id))
+        }
+        return HStack(spacing: 12) {
+            Button(action: openDestination) {
+                Text(name).lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            Toggle("Include \(name) in Go Live", isOn: Binding(
+                get: { session.draft.first(where: { $0.id == id })?.isEnabled ?? false },
+                set: { enabled in
+                    if let index = session.draft.firstIndex(where: { $0.id == id }) {
+                        session.draft[index].isEnabled = enabled
+                    }
+                }))
+                .toggleStyle(.switch).labelsHidden().controlSize(.small)
+                .help("Include in Go Live")
+            Button(role: .destructive) {
+                session.remove(id)
+            } label: {
+                Label("Delete \(name)", systemImage: "trash")
+            }
+            .help("Delete destination")
+            Button(action: openDestination) {
+                Label("Configure \(name)", systemImage: "chevron.right")
+            }
+            .help("Configure \(name)")
+        }
+        .labelStyle(.iconOnly)
+        .buttonStyle(.borderless)
+        .padding(12)
     }
 
     @ViewBuilder
@@ -96,7 +219,6 @@ struct DestinationManagerView: View {
                 .font(.caption).textSelection(.enabled)
             Button("Unlink Provider Routing") { session.draft[index].providerBinding = nil }
         }
-        Toggle("Enabled for Go Live", isOn: $session.draft[index].isEnabled)
         Picker("Composed canvas", selection: Binding(get: { session.draft[index].canvas ?? .program },
             set: { session.draft[index].canvas = $0 })) {
             Text("Program").tag(OutputCanvas.program)
@@ -158,7 +280,11 @@ struct DestinationManagerView: View {
         }
         Toggle("Override ingest limits", isOn: Binding(
             get: { session.draft[index].ingestLimits != nil },
-            set: { enabled in session.draft[index].ingestLimits = enabled ? .init() : nil }))
+            set: { enabled in
+                var limits = session.draft[index].effectiveIngestLimits
+                limits.source = .customOverride
+                session.draft[index].ingestLimits = enabled ? limits : nil
+            }))
         if session.draft[index].ingestLimits != nil {
             Picker("Evidence", selection: limitValue(index, \.source)) {
                 Text("Custom override").tag(DestinationIngestLimits.Source.customOverride)
@@ -173,7 +299,8 @@ struct DestinationManagerView: View {
                 get: { session.draft[index].ingestLimits?.codecs.contains(.hevc) ?? false },
                 set: { enabled in session.draft[index].ingestLimits?.codecs = enabled ? [.h264, .hevc] : [.h264] }))
         } else {
-            Text("Conservative limits: \(session.draft[index].transport == .whip ? "H.264/Opus, 1080p30" : "AAC, 2-second keyframes"). Validate custom overrides with your ingest.")
+            let limits = session.draft[index].effectiveIngestLimits
+            Text("Default ingest limit is \(limits.maxWidth)×\(limits.maxHeight) at up to \(limits.maxFrameRate) fps.")
                 .font(.caption).foregroundStyle(.secondary)
         }
         if let notice = session.draft[index].codecNotice {
@@ -187,11 +314,7 @@ struct DestinationManagerView: View {
                    credentials: session.credentials[id] ?? .init(), program: canvasProfile), id: \.self) { error in
             Text(error).font(.caption).foregroundStyle(.orange)
         }
-        HStack {
-            Button("Duplicate") { session.duplicate(id) }
-            Spacer()
-            Button("Remove", role: .destructive) { session.remove(id) }
-        }
+        Button("Duplicate Destination") { session.duplicate(id) }
     }
 
     private var resourceEstimate: some View {
@@ -204,8 +327,8 @@ struct DestinationManagerView: View {
                 ? "Compatible RTMP/RTMPS/SRT outputs reuse encoded media. Per-destination adaptive and thermal changes cannot reduce the shared profile. Slow or reconnecting destinations discard their own queued media and resume at a keyframe."
                 : "Adaptive publishing uses a separate encoder per destination. Sharing is off by default.")
             Text("Actual active/finalizing publishing encoder owners: \(controller.destinationOutputs.encoderSessionCount). WHIP, other codecs and unsupported fixed settings remain separate; recording keeps its own encoder. Changing one target starts a separate profile when needed.")
-            TextField("Measured uplink Mbps (0 = unknown)", value: $session.measuredUplinkMbps, format: .number)
-            TextField("Tested publishing encoder budget (0 = unknown)", value: $session.measuredSessionLimit, format: .number)
+            LabeledContent("Measured uplink (Mbps)") { TextField("Unknown", value: $session.measuredUplinkMbps, format: .number).frame(width: 90) }
+            LabeledContent("Tested encoder budget") { TextField("Unknown", value: $session.measuredSessionLimit, format: .number).frame(width: 90) }
             ForEach(plan.issues, id: \.self) { Text($0).foregroundStyle(.orange) }
         }.font(.caption).foregroundStyle(.secondary)
     }

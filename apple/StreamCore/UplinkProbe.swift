@@ -34,6 +34,9 @@ public struct UplinkProbe: Sendable {
         let started = clock()
         var payloadBytes = 64 * 1024
         var uploaded = 0
+        // Allocate one reusable 1 MiB slab instead of allocating up to 32 MiB of
+        // transient upload buffers across the ramp loop.
+        let slab = Data(repeating: 0x5A, count: 1024 * 1024)
         while uploaded < Self.maximumPayloadBytes && clock() - started < Self.durationSeconds {
             try Task.checkCancellation()
             var request = URLRequest(url: Self.endpoint)
@@ -41,7 +44,8 @@ public struct UplinkProbe: Sendable {
             request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
             request.cachePolicy = .reloadIgnoringLocalCacheData
             request.timeoutInterval = max(0.1, Self.durationSeconds - (clock() - started))
-            let payload = Data(repeating: 0x5A, count: min(payloadBytes, Self.maximumPayloadBytes - uploaded))
+            let chunkCount = min(payloadBytes, Self.maximumPayloadBytes - uploaded)
+            let payload = chunkCount == slab.count ? slab : slab.subdata(in: 0..<chunkCount)
             let status: Int
             do { status = try await upload(request, payload) }
             catch {

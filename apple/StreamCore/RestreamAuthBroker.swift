@@ -41,7 +41,10 @@ public struct RestreamAuthBroker: Sendable {
         let (data, response) = try await send(request)
         try Task.checkCancellation()
         guard data.count <= 65_536 else { throw ProviderFailure(.invalidResponse) }
-        if response.statusCode == 429 { throw ProviderFailure(.rateLimited, retryAfter: 60) }
+        if response.statusCode == 429 {
+            let retry = response.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init).flatMap { $0.isFinite && $0 > 0 ? min(86_400, $0) : nil } ?? 60
+            throw ProviderFailure(.rateLimited, retryAfter: retry)
+        }
         guard response.statusCode == 200 else { throw ProviderFailure(response.statusCode == 401 ? .authorization : .unavailable) }
         guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               object["refresh_token"] == nil, object["client_secret"] == nil else { throw ProviderFailure(.invalidResponse) }
@@ -92,24 +95,181 @@ public struct RestreamAuthBroker: Sendable {
         return .init(origin: origin, session: session, credential: credential, access: access, scopes: scopes, expiresAt: Date().addingTimeInterval(seconds))
     }
 }
-/// No redirects, cookies or cache; bounded broker responses on both platforms.
-public final class RestreamBrokerHTTP: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    private static let shared = RestreamBrokerHTTP()
+/// Shared chunk-accumulating ephemeral HTTP client with strict byte ceiling,
+/// connection pooling (HTTP/2 & HTTP/3), explicit resource timeouts, and
+/// configurable redirect policy. Eliminates per-byte AsyncBytes overhead and
+/// redundant per-request TLS handshakes.
+public final class BoundedHTTPClient: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let lock = NSLock()
-    private lazy var session: URLSession = {
-        let c = URLSessionConfiguration.ephemeral; c.httpShouldSetCookies = false; c.httpCookieAcceptPolicy = .never; c.urlCache = nil
-        return URLSession(configuration: c, delegate: self, delegateQueue: nil)
-    }()
-    private func client() -> URLSession { lock.lock(); defer { lock.unlock() }; return session }
-    public static func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        try Task.checkCancellation()
-        let (bytes, response) = try await shared.client().bytes(for: request)
-        guard let http = response as? HTTPURLResponse else { throw ProviderFailure(.invalidResponse) }
-        var data = Data(); for try await byte in bytes { guard data.count < 65_536 else { throw ProviderFailure(.invalidResponse) }; data.append(byte) }
-        return (data, http)
+    private let maxBytes: Int
+    private let timeout: TimeInterval
+    private let allowRedirect: (@Sendable (URL) -> Bool)?
+    private var session: URLSession?
+    private var closed = false
+    private final class TaskState {
+        var response: HTTPURLResponse?
+        var data = Data()
+        var continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>?
+        var overrideError: Error?
     }
-    public func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                           newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
+    private final class CancelBox: @unchecked Sendable {
+        let lock = NSLock()
+        var task: URLSessionDataTask?
+        var cancelled = false
+        func cancel() {
+            let active: URLSessionDataTask? = lock.withLock {
+                cancelled = true
+                return task
+            }
+            active?.cancel()
+        }
+        func attach(_ task: URLSessionDataTask) -> Bool {
+            lock.withLock {
+                self.task = task
+                return cancelled
+            }
+        }
+    }
+    private var states: [Int: TaskState] = [:]
+
+    public init(maxBytes: Int, timeout: TimeInterval = 30, allowRedirect: (@Sendable (URL) -> Bool)? = nil) {
+        self.maxBytes = maxBytes
+        self.timeout = timeout
+        self.allowRedirect = allowRedirect
+        super.init()
+    }
+
+    private func activeSession() throws -> URLSession {
+        try lock.withLock {
+            guard !closed else { throw CancellationError() }
+            if let session { return session }
+            let config = URLSessionConfiguration.ephemeral
+            config.httpShouldSetCookies = false
+            config.httpCookieAcceptPolicy = .never
+            config.httpCookieStorage = nil
+            config.urlCredentialStorage = nil
+            config.urlCache = nil
+            config.waitsForConnectivity = false
+            config.timeoutIntervalForRequest = timeout
+            config.timeoutIntervalForResource = timeout
+            config.httpMaximumConnectionsPerHost = 6
+            let created = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+            session = created
+            return created
+        }
+    }
+
+    public func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        try Task.checkCancellation()
+        let session = try activeSession()
+        let box = CancelBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let task = session.dataTask(with: request)
+                let state = TaskState()
+                state.continuation = continuation
+                let alreadyClosed: Bool = lock.withLock {
+                    if closed { return true }
+                    states[task.taskIdentifier] = state
+                    return false
+                }
+                if alreadyClosed {
+                    task.cancel()
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                if box.attach(task) {
+                    task.cancel()
+                }
+                task.resume()
+            }
+        } onCancel: {
+            box.cancel()
+        }
+    }
+
+    public func shutdown() {
+        let (oldSession, pending): (URLSession?, [TaskState]) = lock.withLock {
+            closed = true
+            let s = session; session = nil
+            let p = Array(states.values); states.removeAll()
+            return (s, p)
+        }
+        oldSession?.invalidateAndCancel()
+        for state in pending {
+            state.continuation?.resume(throwing: CancellationError())
+            state.continuation = nil
+        }
+    }
+
+    public func urlSession(_ session: URLSession, task: URLSessionTask,
+                           willPerformHTTPRedirection response: HTTPURLResponse,
+                           newRequest request: URLRequest,
+                           completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        if let allowRedirect, let url = request.url, allowRedirect(url) {
+            completionHandler(request)
+        } else {
+            completionHandler(nil)
+        }
+    }
+
+    public func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                           didReceive response: URLResponse,
+                           completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+        guard let http = response as? HTTPURLResponse,
+              response.expectedContentLength <= Int64(maxBytes) else {
+            lock.withLock {
+                states[dataTask.taskIdentifier]?.overrideError = ProviderFailure(.invalidResponse)
+            }
+            completionHandler(.cancel)
+            return
+        }
+        lock.withLock {
+            if let state = states[dataTask.taskIdentifier] {
+                state.response = http
+                if response.expectedContentLength > 0 {
+                    state.data.reserveCapacity(min(maxBytes, Int(response.expectedContentLength)))
+                }
+            }
+        }
+        completionHandler(.allow)
+    }
+
+    public func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let exceeded: Bool = lock.withLock {
+            guard let state = states[dataTask.taskIdentifier] else { return false }
+            if state.data.count + data.count > maxBytes {
+                state.overrideError = ProviderFailure(.invalidResponse)
+                return true
+            }
+            state.data.append(data)
+            return false
+        }
+        if exceeded { dataTask.cancel() }
+    }
+
+    public func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let state: TaskState? = lock.withLock { states.removeValue(forKey: task.taskIdentifier) }
+        guard let state, let continuation = state.continuation else { return }
+        state.continuation = nil
+        if let override = state.overrideError {
+            continuation.resume(throwing: override)
+        } else if let error {
+            continuation.resume(throwing: error)
+        } else if let response = state.response {
+            continuation.resume(returning: (state.data, response))
+        } else {
+            continuation.resume(throwing: ProviderFailure(.invalidResponse))
+        }
+    }
+}
+
+/// No redirects, cookies or cache; bounded broker responses on both platforms.
+public enum RestreamBrokerHTTP {
+    private static let client = BoundedHTTPClient(maxBytes: 65_536, timeout: 30)
+    public static func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        try await client.send(request)
+    }
 }
 
 /// Separate nonsecret retirement intent is written before touching Keychain.

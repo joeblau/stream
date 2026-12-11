@@ -12,6 +12,15 @@ import Foundation
         return result
     }
     static func main() throws {
+        let replyPayload: [String: Any] = ["replyUuid": "reply-1", "text": "hello", "eventSourceId": 1, "connectionIdentifiers": [String]()]
+        let replyData = try JSONSerialization.data(withJSONObject: ["action": "reply_created", "payload": replyPayload])
+        let reply = message(replyData)
+        precondition(reply.text == "hello" && reply.platform == "Restream" && reply.roles == ["Owner"])
+        var replies = StudioChatQueue()
+        replies.receive(reply); replies.receive(message(replyData))
+        precondition(replies.messages.count == 1)
+        let confirmation = try JSONSerialization.data(withJSONObject: ["action": "reply_confirmed", "payload": replyPayload])
+        precondition(StudioRestreamDecoder.decode(confirmation) == nil)
         let first = message(try event("1"))
         precondition(first.roles == ["Moderator"] && first.platform == "YouTube" && first.text.contains("世界"))
         precondition(!first.timestampIsReceiptTime)

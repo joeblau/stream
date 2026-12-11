@@ -21,7 +21,7 @@ struct DirectChatSnapshot {
 }
 
 /// One authenticated reader per provider feeds every workspace consumer. No
-/// reader starts on load, sign-in or wake. Requests and sockets are injectable.
+/// reader starts on load or wake. Successful account sign-in can start a reader. Requests and sockets are injectable.
 @MainActor final class StudioDirectChatManager: ObservableObject {
     typealias Request = @MainActor (ManagedProvider, URLRequest) async throws -> Data
     typealias Identity = @MainActor (ManagedProvider) async throws -> DirectChatIdentity
@@ -102,6 +102,14 @@ struct DirectChatSnapshot {
                              platform: provider.name, state: state))
         }
     }
+    static func canRead(_ provider: ManagedProvider, scopes: [String]) -> Bool {
+        switch provider {
+        case .youtube: scopes.contains("https://www.googleapis.com/auth/youtube") || scopes.contains("https://www.googleapis.com/auth/youtube.force-ssl") || scopes.contains("https://www.googleapis.com/auth/youtube.readonly")
+        case .twitch: scopes.contains("user:read:chat")
+        default: false
+        }
+    }
+
     func connect(_ provider: ManagedProvider, eventID: String = "") {
         guard [.youtube, .twitch].contains(provider) else { return }
         stop(provider); let generation = UUID(); generations[provider] = generation
@@ -113,25 +121,32 @@ struct DirectChatSnapshot {
                 let account = try await identity(provider)
                 guard current(provider, generation) else { return }
                 if provider == .youtube {
-                    guard account.scopes.contains("https://www.googleapis.com/auth/youtube") || account.scopes.contains("https://www.googleapis.com/auth/youtube.force-ssl") else {
+                    guard Self.canRead(provider, scopes: account.scopes) else {
                         throw ProviderFailure(.permission)
                     }
-                    guard ProviderChannel.validID(eventID) else { throw ProviderFailure(.invalidRequest) }
+                    guard eventID.isEmpty || ProviderChannel.validID(eventID) else { throw ProviderFailure(.invalidRequest) }
                     let data = try await request(.youtube, ProviderAPI.request(.youtube, path: "/youtube/v3/liveBroadcasts",
-                        query: ["part": "snippet,status", "id": eventID]))
+                        query: eventID.isEmpty ? ["part": "snippet,status", "broadcastStatus": "active", "broadcastType": "all", "maxResults": "2"] : ["part": "snippet,status", "id": eventID]))
                     let object = try StudioDirectChatDecoder.object(data, limit: 2_097_152)
-                    guard let rows = object["items"] as? [[String: Any]], rows.count == 1, rows[0]["id"] as? String == eventID,
+                    guard current(provider, generation) else { return }
+                    guard let rows = object["items"] as? [[String: Any]] else { throw ProviderFailure(.unavailable) }
+                    if eventID.isEmpty && rows.count != 1 {
+                        status(provider, generation, rows.isEmpty ? "No live broadcast" : "Choose a live broadcast")
+                        return
+                    }
+                    guard rows.count == 1, let broadcastID = rows[0]["id"] as? String,
+                          ProviderChannel.validID(broadcastID), eventID.isEmpty || broadcastID == eventID,
                           let snippet = rows[0]["snippet"] as? [String: Any], snippet["channelId"] as? String == account.channelID,
                           let chatID = StudioDirectChatDecoder.identifier(snippet["liveChatId"]),
                           let state = rows[0]["status"] as? [String: Any], state["lifeCycleStatus"] as? String == "live" else {
                         throw ProviderFailure(.unavailable)
                     }
                     guard current(provider, generation) else { return }
-                    active[provider] = (account, chatID); snapshots[provider]?.target = eventID
+                    active[provider] = (account, chatID); snapshots[provider]?.target = broadcastID
                     snapshots[provider]?.notice = "YouTube REST polling follows the provider interval; limited recent history and quota apply."
                     try await readYouTube(account: account, chatID: chatID, generation: generation)
                 } else {
-                    guard account.scopes.contains("user:read:chat"), ProviderChannel.validID(account.channelID) else { throw ProviderFailure(.permission) }
+                    guard Self.canRead(provider, scopes: account.scopes), ProviderChannel.validID(account.channelID) else { throw ProviderFailure(.permission) }
                     active[provider] = (account, account.channelID); snapshots[provider]?.target = account.channelID
                     snapshots[provider]?.notice = "Own-channel public EventSub chat. A lost session may leave an unrecoverable message gap."
                     startSocket(URL(string: "wss://eventsub.wss.twitch.tv/ws")!, account: account, generation: generation, migration: false)
@@ -143,12 +158,15 @@ struct DirectChatSnapshot {
     }
     private func readYouTube(account: DirectChatIdentity, chatID: String, generation: UUID) async throws {
         var page: String?
+        var transientErrors = 0
         while current(.youtube, generation) {
             var query = ["part": "id,snippet,authorDetails", "liveChatId": chatID, "maxResults": "200"]
             if let page { query["pageToken"] = page }
             let data: Data
-            do { data = try await request(.youtube, ProviderAPI.request(.youtube, path: "/youtube/v3/liveChat/messages", query: query)) }
-            catch let failure as ProviderFailure where failure.kind == .rateLimited {
+            do {
+                data = try await request(.youtube, ProviderAPI.request(.youtube, path: "/youtube/v3/liveChat/messages", query: query))
+                transientErrors = 0
+            } catch let failure as ProviderFailure where failure.kind == .rateLimited {
                 guard current(.youtube, generation) else { return }
                 let seconds = failure.retryAfter.flatMap { $0.isFinite ? min(86400, max(1, $0)) : nil } ?? 60
                 let until = now().addingTimeInterval(seconds)
@@ -156,6 +174,13 @@ struct DirectChatSnapshot {
                 status(.youtube, generation, "Rate limited; waiting to resume reading")
                 snapshots[.youtube]?.notice = "The queue is retained. Only the read request resumes after cooldown; no public action is replayed."
                 try await sleep(seconds); continue
+            } catch let error as URLError {
+                guard current(.youtube, generation) else { return }
+                transientErrors += 1
+                guard transientErrors <= 3 else { throw error }
+                status(.youtube, generation, "Reconnecting")
+                try await sleep(pow(2, Double(transientErrors - 1)) + Double.random(in: 0...0.3))
+                continue
             }
             let result = try StudioDirectChatDecoder.youtube(data, channelID: account.channelID, chatID: chatID)
             guard current(.youtube, generation) else { return }
@@ -253,7 +278,7 @@ struct DirectChatSnapshot {
                         if !cycle.migration { try await subscribe(sessionID, account: account, generation: generation) }
                         guard current(.twitch, generation), cycles[cycle.id] != nil else { return }
                         guard !cycle.expired else { throw URLError(.timedOut) }
-                        cycle.subscribed = true; currentCycle = cycle.id
+                        cycle.subscribed = true; currentCycle = cycle.id; reconnectAttempts = 0
                         for old in Array(cycles.values) where old.id != cycle.id { old.cancel(); cycles[old.id] = nil }
                         arm(cycle); status(.twitch, generation, "Connected", connected: true)
                     } else {
@@ -284,7 +309,7 @@ struct DirectChatSnapshot {
                 snapshots[.twitch]?.notice = "Connection interrupted. Messages sent during the gap cannot be replayed."
                 jobs[.twitch] = Task { [weak self] in
                     guard let self else { return }
-                    do { try await sleep(pow(2, Double(reconnectAttempts - 1))) } catch { return }
+                    do { try await sleep(pow(2, Double(reconnectAttempts - 1)) + Double.random(in: 0...0.25)) } catch { return }
                     guard current(.twitch, generation) else { return }
                     startSocket(URL(string: "wss://eventsub.wss.twitch.tv/ws")!, account: account, generation: generation, migration: false)
                 }
@@ -292,21 +317,29 @@ struct DirectChatSnapshot {
         }
     }
     private func subscribe(_ sessionID: String, account: DirectChatIdentity, generation: UUID) async throws {
-        for type in ["channel.chat.message", "channel.chat.message_delete", "channel.chat.clear", "channel.chat.clear_user_messages", "channel.chat.notification"] {
-            var call = try ProviderAPI.request(.twitch, path: "/helix/eventsub/subscriptions")
-            call.httpMethod = "POST"; call.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            call.httpBody = try JSONSerialization.data(withJSONObject: ["type": type, "version": "1",
-                "condition": ["broadcaster_user_id": account.channelID, "user_id": account.channelID],
-                "transport": ["method": "websocket", "session_id": sessionID]])
-            let result = try StudioDirectChatDecoder.object(try await request(.twitch, call))
-            guard current(.twitch, generation) else { throw CancellationError() }
-            guard let rows = result["data"] as? [[String: Any]], rows.count == 1, rows[0]["status"] as? String == "enabled",
-                  rows[0]["type"] as? String == type, rows[0]["version"] as? String == "1",
-                  let condition = rows[0]["condition"] as? [String: Any], condition["broadcaster_user_id"] as? String == account.channelID,
-                  condition["user_id"] as? String == account.channelID,
-                  let transport = rows[0]["transport"] as? [String: Any], transport["method"] as? String == "websocket",
-                  transport["session_id"] as? String == sessionID else { throw ProviderFailure(.invalidResponse) }
-        }
+        // Subscribe to all 5 EventSub chat topics concurrently over HTTP/2 so
+        // Twitch startup completes in 1 RTT instead of 5 sequential RTTs.
+        async let message: Void = subscribeTopic("channel.chat.message", sessionID: sessionID, account: account, generation: generation)
+        async let delete: Void = subscribeTopic("channel.chat.message_delete", sessionID: sessionID, account: account, generation: generation)
+        async let clear: Void = subscribeTopic("channel.chat.clear", sessionID: sessionID, account: account, generation: generation)
+        async let clearUser: Void = subscribeTopic("channel.chat.clear_user_messages", sessionID: sessionID, account: account, generation: generation)
+        async let notification: Void = subscribeTopic("channel.chat.notification", sessionID: sessionID, account: account, generation: generation)
+        _ = try await (message, delete, clear, clearUser, notification)
+    }
+    private func subscribeTopic(_ type: String, sessionID: String, account: DirectChatIdentity, generation: UUID) async throws {
+        var call = try ProviderAPI.request(.twitch, path: "/helix/eventsub/subscriptions")
+        call.httpMethod = "POST"; call.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        call.httpBody = try JSONSerialization.data(withJSONObject: ["type": type, "version": "1",
+            "condition": ["broadcaster_user_id": account.channelID, "user_id": account.channelID],
+            "transport": ["method": "websocket", "session_id": sessionID]])
+        let result = try StudioDirectChatDecoder.object(try await request(.twitch, call))
+        guard current(.twitch, generation) else { throw CancellationError() }
+        guard let rows = result["data"] as? [[String: Any]], rows.count == 1, rows[0]["status"] as? String == "enabled",
+              rows[0]["type"] as? String == type, rows[0]["version"] as? String == "1",
+              let condition = rows[0]["condition"] as? [String: Any], condition["broadcaster_user_id"] as? String == account.channelID,
+              condition["user_id"] as? String == account.channelID,
+              let transport = rows[0]["transport"] as? [String: Any], transport["method"] as? String == "websocket",
+              transport["session_id"] as? String == sessionID else { throw ProviderFailure(.invalidResponse) }
     }
     func writeTarget(_ provider: ManagedProvider) -> DirectChatWriteTarget? {
         guard snapshot(provider).isConnected, let (account, chatID) = active[provider], let generation = generations[provider] else { return nil }

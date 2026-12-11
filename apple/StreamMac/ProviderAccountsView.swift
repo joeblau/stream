@@ -19,7 +19,16 @@ struct ProviderAccountsView: View {
     @ObservedObject var destinations: DestinationSession
     @ObservedObject private var scheduling: ProviderShowSchedulingCoordinator
     @ObservedObject private var pending: ProviderPendingCatalog
-    init(accounts: ProviderAccountSession, destinations: DestinationSession) {
+    private let fixedProvider: ManagedProvider?
+    private let navigationPath: Binding<NavigationPath>?
+    private enum AccountPage: Hashable { case schedule, event(EventEditorSelection) }
+
+    init(accounts: ProviderAccountSession, destinations: DestinationSession, provider: ManagedProvider? = nil, chatProvider: ManagedProvider? = nil,
+         navigationPath: Binding<NavigationPath>? = nil) {
+        self.navigationPath = navigationPath
+        fixedProvider = provider ?? chatProvider
+        _provider = State(initialValue: fixedProvider ?? .youtube)
+        _readChat = State(initialValue: chatProvider == .twitch)
         self.accounts = accounts; self.destinations = destinations; self.pending = accounts.pending; self.scheduling = accounts.showScheduling
     }
     @State private var showSchedule = false
@@ -42,6 +51,42 @@ struct ProviderAccountsView: View {
     @State private var writeChat = false
     @State private var moderateChat = false
     @State private var banChat = false
+    private func openAccountPage(_ page: AccountPage) {
+        if let navigationPath { navigationPath.wrappedValue.append(page); return }
+        switch page {
+        case .schedule: showSchedule = true
+        case .event(let selection): edit = selection
+        }
+    }
+
+    @ViewBuilder private func accountPage(_ page: AccountPage) -> some View {
+        switch page {
+        case .schedule: ProviderShowSchedulingEditor(coordinator: scheduling, destinations: destinations.draft)
+        case .event(let selection):
+            YouTubeEventEditor(selection: selection) { draft in
+                if let event = selection.event { accounts.editYouTube(eventID: event.id, draft: draft) }
+                else { accounts.createYouTube(draft, channelID: channelID) }
+            }
+        }
+    }
+
+    private struct AccountNavigation<PageView: View>: ViewModifier {
+        let navigationPath: Binding<NavigationPath>?
+        @Binding var showSchedule: Bool
+        @Binding var edit: EventEditorSelection?
+        let page: (AccountPage) -> PageView
+        func body(content: Content) -> some View {
+            if navigationPath != nil {
+                content.navigationDestination(for: AccountPage.self) { destination in
+                    page(destination).navigationBarBackButtonHidden()
+                }
+            } else {
+                content.studioSheet(isPresented: $showSchedule) { page(.schedule) }
+                    .studioSheet(item: $edit) { page(.event($0)) }
+            }
+        }
+    }
+
     private var snapshot: ProviderAccountSnapshot { accounts.snapshot(provider) }
     private var channel: ProviderChannel? { snapshot.channels.first { $0.id == channelID } }
     private var event: ProviderEvent? { snapshot.events.first { $0.id == eventID } }
@@ -54,8 +99,12 @@ struct ProviderAccountsView: View {
     private var selectedEvents: [ProviderEvent] { snapshot.events.filter { $0.channelID == nil || $0.channelID == channelID } }
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if let fixedProvider {
+                Text(fixedProvider.name).font(.title3.bold())
+            } else {
+                Picker("Provider account", selection: $provider) { ForEach(ManagedProvider.allCases) { Text($0.name).tag($0) } }
+            }
             showScheduling
-            Picker("Provider account", selection: $provider) { ForEach(ManagedProvider.allCases) { Text($0.name).tag($0) } }
             Text(provider.accountGate).font(.caption).foregroundStyle(.secondary)
             Link("Account / access repair", destination: provider.repairURL)
             if [.facebookPages, .linkedinLive].contains(provider) {
@@ -136,7 +185,7 @@ struct ProviderAccountsView: View {
             if let manager = accounts.directChat {
                 DisclosureGroup("Shared direct public chat session") { DirectChatControls(manager: manager) }
             }
-            Text("One reusable account per provider on this Mac. Reauthorizing can select a different YouTube channel. Projects save routing IDs; all app credentials, refresh tokens and ingest credentials stay in Keychain. Direct chat starts only when you select Read Public Chat.")
+            Text("One reusable account per provider on this Mac. Reauthorizing can select a different YouTube channel. Projects save routing IDs; all app credentials, refresh tokens and ingest credentials stay in Keychain. Signing in with chat access also connects public comments. Manage the reader in Settings › Comments.")
                 .font(.caption).foregroundStyle(.secondary)
         }
         .onAppear { clientID = snapshot.clientID }
@@ -145,13 +194,8 @@ struct ProviderAccountsView: View {
         .onChange(of: channelID) { _, _ in twitchIngest.cancel(); twitchIngestID = nil; twitchEndpoint = ""; importJob?.cancel(); importing = false; eventID = ""; thumbnail = nil }
         .onChange(of: eventID) { _, _ in thumbnail = nil }
         .onDisappear { twitchIngest.cancel(); importJob?.cancel(); importJob = nil }
-        .studioSheet(isPresented: $showSchedule) { ProviderShowSchedulingEditor(coordinator: scheduling, destinations: destinations.draft) }
-        .studioSheet(item: $edit) { selection in
-            YouTubeEventEditor(selection: selection) { draft in
-                if let event = selection.event { accounts.editYouTube(eventID: event.id, draft: draft) }
-                else { accounts.createYouTube(draft, channelID: channelID) }
-            }
-        }
+        .modifier(AccountNavigation(navigationPath: navigationPath, showSchedule: $showSchedule, edit: $edit,
+                                    page: accountPage))
         .confirmationDialog("Upload thumbnail to YouTube?", isPresented: Binding(get: { thumbnail != nil }, set: { if !$0 { thumbnail = nil } }), titleVisibility: .visible) {
             if let thumbnail {
                 Button("Upload to \(thumbnail.title)") {
@@ -167,7 +211,7 @@ struct ProviderAccountsView: View {
     private var showScheduling: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Button("Schedule Show…") { showSchedule = true }.disabled(!scheduling.targets.isEmpty || destinations.draft.isEmpty)
+                Button("Schedule Show…") { openAccountPage(.schedule) }.disabled(!scheduling.targets.isEmpty || destinations.draft.isEmpty)
                 if scheduling.running { Button("Cancel Scheduling") { scheduling.cancel() } }
                 if !scheduling.targets.isEmpty && !scheduling.running { Button("New Show Plan") { scheduling.newPlan() } }
             }
@@ -184,7 +228,7 @@ struct ProviderAccountsView: View {
                             HStack {
                                 Text("Event ID: \(id)").font(.caption.monospaced()).textSelection(.enabled)
                                 Button("Edit Event…") {
-                                    if let event = accounts.snapshot(.youtube).events.first(where: { $0.id == id }) { edit = .init(event: event) }
+                                    if let event = accounts.snapshot(.youtube).events.first(where: { $0.id == id }) { openAccountPage(.event(.init(event: event))) }
                                 }.disabled(!accounts.snapshot(.youtube).events.contains(where: { $0.id == id && $0.state == .upcoming }) || !scheduledEventWriteAvailable)
                             }
                         }
@@ -226,10 +270,10 @@ struct ProviderAccountsView: View {
     private var youtubeControls: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Button("Create YouTube Event…") { edit = .init(event: nil) }
+                Button("Create YouTube Event…") { openAccountPage(.event(.init(event: nil))) }
                     .disabled(!pending.canCreate)
                 if let event, event.state == .upcoming {
-                    Button("Edit…") { edit = .init(event: event) }
+                    Button("Edit…") { openAccountPage(.event(.init(event: event))) }
                     Button("Choose Thumbnail…") { chooseThumbnail(event) }
                     Button("Delete…", role: .destructive) { deleteEvent = event }
                 }
@@ -341,7 +385,9 @@ private struct ThumbnailSelection {
     let mimeType: String
 }
 
-private struct EventEditorSelection: Identifiable {
+private struct EventEditorSelection: Identifiable, Hashable {
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
+    func hash(into hasher: inout Hasher) { hasher.combine(id) }
     let id = UUID()
     let event: ProviderEvent?
 }
@@ -467,6 +513,6 @@ struct ProviderShowSchedulingEditor: View {
                     }.disabled(selected.isEmpty || (try? draft.validate()) == nil || !coordinator.targets.isEmpty)
                 }
             }.padding(20)
-        }.frame(width: 580, height: 640)
+        }.frame(idealWidth: 580, idealHeight: 640)
     }
 }

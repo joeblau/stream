@@ -17,6 +17,8 @@ final class StudioRuntime {
     let controllers: StudioControllerManager
     let chat: StudioChatCoordinator
     let providerAccounts: ProviderAccountSession
+    /// What the menu bar shows, deduplicated (see `StudioMenuState`).
+    lazy var menuState = StudioMenuState(dispatcher: dispatcher, store: sceneStore)
     var recoveryBinding: SessionRecoveryRuntimeBinding?
     let adapters: StudioAdapterManager
     let interviews: NativeInterviewManager

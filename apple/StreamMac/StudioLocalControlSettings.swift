@@ -5,12 +5,17 @@ struct StudioLocalControlSettings: View {
     @ObservedObject var server: StudioLocalControlServer
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Toggle("Enable paired local controllers", isOn: Binding(get: { server.enabled }, set: { server.setEnabled($0) }))
+            Toggle("Enable local controllers", isOn: Binding(get: { server.enabled }, set: { server.setEnabled($0) }))
             Text(server.status).font(.caption)
+            Toggle(isOn: Binding(get: { server.streamDeckAutomatic }, set: { server.setStreamDeckAutomatic($0) })) {
+                Text("Connect Stream Deck automatically")
+                Text("The Stream Studio plugin finds Stream on this Mac by itself. Turning this off disconnects it.")
+            }
+            .disabled(!server.enabled)
             Text("\(server.connectedClients) connected clients · Local IPC v1 · 127.0.0.1:\(StudioLocalControlServer.port)")
                 .font(.caption).foregroundStyle(.secondary)
             StudioControlPairingSettings(server: server, store: server.pairingStore)
-            Text("Pair each hardware plugin or automation client separately. Revoking it disconnects its session and cancels its running macro. Pairing credentials live in this Mac's Keychain and do not travel with projects.")
+            Text("Stream Deck connects on its own. Pair other hardware or automation clients separately. Revoking a client disconnects its session and cancels its running macro. Pairing credentials live in this Mac's Keychain and do not travel with projects.")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }

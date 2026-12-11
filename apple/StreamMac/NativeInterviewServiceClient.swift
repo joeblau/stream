@@ -159,43 +159,130 @@ actor NativeInterviewServiceClient: NativeInterviewService {
     }
 }
 
-final class NativeInterviewURLSessionHTTP: NSObject, NativeInterviewHTTPTransport, URLSessionTaskDelegate, @unchecked Sendable {
+final class NativeInterviewURLSessionHTTP: NSObject, NativeInterviewHTTPTransport, URLSessionDataDelegate, @unchecked Sendable {
     private let lock = NSLock()
-    private var sessions: [UUID: URLSession] = [:]
+    private var session: URLSession?
     private var closed = false
-    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.urlCache = nil; configuration.httpCookieStorage = nil; configuration.urlCredentialStorage = nil
-        configuration.httpShouldSetCookies = false; configuration.waitsForConnectivity = false
-        configuration.timeoutIntervalForResource = request.timeoutInterval
-        configuration.timeoutIntervalForRequest = request.timeoutInterval
-        let session = URLSession(configuration: configuration), id = UUID()
-        try register(session, id: id)
-        defer { remove(id); session.invalidateAndCancel() }
-        let (bytes, response) = try await session.bytes(for: request, delegate: self)
-        defer { bytes.task.cancel() }
-        guard let response = response as? HTTPURLResponse,
-              response.expectedContentLength <= 16_384 else { throw NativeInterviewError.malformed }
+    private final class TaskState {
+        var response: HTTPURLResponse?
         var data = Data()
-        for try await byte in bytes {
-            guard data.count < 16_384 else { throw NativeInterviewError.malformed }
-            data.append(byte)
+        var continuation: CheckedContinuation<(Data, HTTPURLResponse), Error>?
+        var oversized = false
+    }
+    private final class CancelBox: @unchecked Sendable {
+        let lock = NSLock()
+        var task: URLSessionDataTask?
+        var cancelled = false
+        func cancel() { let t: URLSessionDataTask? = lock.withLock { cancelled = true; return task }; t?.cancel() }
+        func attach(_ t: URLSessionDataTask) -> Bool { lock.withLock { task = t; return cancelled } }
+    }
+    private var states: [Int: TaskState] = [:]
+
+    private func sharedSession(timeout: TimeInterval) throws -> URLSession {
+        try lock.withLock {
+            guard !closed else { throw NativeInterviewError.closed }
+            if let session { return session }
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.urlCache = nil; configuration.httpCookieStorage = nil; configuration.urlCredentialStorage = nil
+            configuration.httpShouldSetCookies = false; configuration.httpCookieAcceptPolicy = .never
+            configuration.waitsForConnectivity = false
+            configuration.timeoutIntervalForResource = max(15, timeout)
+            configuration.timeoutIntervalForRequest = max(15, timeout)
+            let created = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
+            session = created
+            return created
         }
-        return (data, response)
     }
-    private func register(_ session: URLSession, id: UUID) throws {
-        lock.lock(); defer { lock.unlock() }
-        guard !closed else { session.invalidateAndCancel(); throw NativeInterviewError.closed }
-        sessions[id] = session
+
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        try Task.checkCancellation()
+        let session = try sharedSession(timeout: request.timeoutInterval)
+        let box = CancelBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let task = session.dataTask(with: request)
+                let state = TaskState()
+                state.continuation = continuation
+                let alreadyClosed: Bool = lock.withLock {
+                    if closed { return true }
+                    states[task.taskIdentifier] = state
+                    return false
+                }
+                if alreadyClosed {
+                    task.cancel()
+                    continuation.resume(throwing: NativeInterviewError.closed)
+                    return
+                }
+                if box.attach(task) { task.cancel() }
+                task.resume()
+            }
+        } onCancel: {
+            box.cancel()
+        }
     }
-    private func remove(_ id: UUID) { lock.lock(); sessions[id] = nil; lock.unlock() }
+
     func shutdown() {
-        lock.lock(); closed = true; let active = Array(sessions.values); lock.unlock()
-        active.forEach { $0.invalidateAndCancel() }
+        let (oldSession, pending): (URLSession?, [TaskState]) = lock.withLock {
+            closed = true
+            let s = session; session = nil
+            let p = Array(states.values); states.removeAll()
+            return (s, p)
+        }
+        oldSession?.invalidateAndCancel()
+        for state in pending {
+            state.continuation?.resume(throwing: NativeInterviewError.closed)
+            state.continuation = nil
+        }
     }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
         completionHandler(nil)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+        guard let http = response as? HTTPURLResponse, response.expectedContentLength <= 16_384 else {
+            lock.withLock { states[dataTask.taskIdentifier]?.oversized = true }
+            completionHandler(.cancel)
+            return
+        }
+        lock.withLock {
+            if let state = states[dataTask.taskIdentifier] {
+                state.response = http
+                if response.expectedContentLength > 0 {
+                    state.data.reserveCapacity(min(16_384, Int(response.expectedContentLength)))
+                }
+            }
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let exceeded: Bool = lock.withLock {
+            guard let state = states[dataTask.taskIdentifier] else { return false }
+            if state.data.count + data.count > 16_384 { state.oversized = true; return true }
+            state.data.append(data)
+            return false
+        }
+        if exceeded { dataTask.cancel() }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let state: TaskState? = lock.withLock { states.removeValue(forKey: task.taskIdentifier) }
+        guard let state, let continuation = state.continuation else { return }
+        state.continuation = nil
+        if state.oversized {
+            continuation.resume(throwing: NativeInterviewError.malformed)
+        } else if let error {
+            let isClosed = lock.withLock { closed }
+            continuation.resume(throwing: isClosed ? NativeInterviewError.closed : error)
+        } else if let response = state.response {
+            continuation.resume(returning: (state.data, response))
+        } else {
+            continuation.resume(throwing: NativeInterviewError.malformed)
+        }
     }
 }
 

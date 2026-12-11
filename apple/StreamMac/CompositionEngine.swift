@@ -840,6 +840,12 @@ actor CompositionEngine {
     /// same tick, so the tick that ends a transition already paints the new
     /// composition.
     private func tick(clockAuthority: UUID?) {
+        autoreleasepool {
+            tickBody(clockAuthority: clockAuthority)
+        }
+    }
+
+    private func tickBody(clockAuthority: UUID?) {
         if let clockAuthority {
             guard permitsClockOperation(clockAuthority) else { return } // CLOCK_AUTHORITY_GUARD
         }

@@ -4,10 +4,19 @@ set -euo pipefail
 
 # Resolve app paths relative to this script, including when called from the repo root.
 cd "${0:A:h:h}"
+
+# Keep the embedded Elgato Stream Deck plugin package up to date whenever its
+# workspace dependencies are installed locally.
+if [[ -d "../integrations/stream-deck/node_modules" ]] && command -v npm >/dev/null 2>&1; then
+    print "Packaging Stream Deck plugin..."
+    npm --prefix "../integrations/stream-deck" run package
+fi
+
 xcodegen generate
 
+readonly STREAM_CONFIGURATION="${STREAM_CONFIGURATION:-Release}"
 readonly STREAM_DERIVED_DATA_PATH="build/mac"
-readonly STREAM_APP_PATH="${STREAM_DERIVED_DATA_PATH}/Build/Products/Debug/Stream.app"
+readonly STREAM_APP_PATH="${STREAM_DERIVED_DATA_PATH}/Build/Products/${STREAM_CONFIGURATION}/Stream.app"
 readonly STREAM_INSTALL_PATH="/Applications/Stream.app"
 
 # The pinned transport archives need the owned SRT/WebRTC relay implementation
@@ -20,15 +29,23 @@ xcodebuild -resolvePackageDependencies \
     -skipPackagePluginValidation
 python3 scripts/repair_desktop_transport_archives.py "${STREAM_DERIVED_DATA_PATH}" --require-relay-policy
 
-print "Building Studio..."
+typeset -a restream_build_settings=()
+if [[ -n "${STREAM_RESTREAM_AUTH_ORIGIN:-}" ]]; then
+    restream_build_settings+=("STREAM_RESTREAM_AUTH_ORIGIN=$STREAM_RESTREAM_AUTH_ORIGIN")
+fi
+
+print "Building Studio (${STREAM_CONFIGURATION})..."
 xcodebuild \
     -project Stream.xcodeproj \
     -scheme Studio \
-    -configuration Debug \
+    -configuration "${STREAM_CONFIGURATION}" \
     -destination "platform=macOS,arch=$(uname -m)" \
     -derivedDataPath "${STREAM_DERIVED_DATA_PATH}" \
     -skipPackagePluginValidation \
     -allowProvisioningUpdates \
+    ARCHS="$(uname -m)" \
+    ONLY_ACTIVE_ARCH=YES \
+    "${restream_build_settings[@]}" \
     CODE_SIGN_IDENTITY="Apple Development" \
     build
 

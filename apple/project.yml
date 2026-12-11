@@ -17,6 +17,18 @@ settings:
     # RTCHaishinKit's libdatachannel xcframework ships no x86_64 simulator slice,
     # so the iOS simulator builds arm64-only (devices are arm64; CI is Apple Silicon).
     "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
+  configs:
+    Release:
+      SWIFT_OPTIMIZATION_LEVEL: -O
+      SWIFT_COMPILATION_MODE: wholemodule
+      GCC_OPTIMIZATION_LEVEL: s
+      LLVM_LTO: YES_THIN
+      DEAD_CODE_STRIPPING: YES
+      DEPLOYMENT_POSTPROCESSING: YES
+      STRIP_INSTALLED_PRODUCT: YES
+      STRIP_STYLE: non-global
+      ASSETCATALOG_COMPILER_OPTIMIZATION: space
+      ENABLE_DEBUG_DYLIB: NO
 
 packages:
   HaishinKit:
@@ -189,6 +201,9 @@ targets:
       - NativeGuestReceivePrototype/NativeGuestReceiver.swift
       - NativeGuestReceivePrototype/GuestReceive.cpp
       # Icon Composer (Liquid Glass) app icon. Source of truth: Brand/Icons.
+      - path: ../integrations/stream-deck/installer/com.joeblau.stream-studio.streamDeckPlugin
+        type: file
+        buildPhase: resources
       - path: Brand/Icons/Studio.icon
         type: file
         buildPhase: resources
@@ -204,7 +219,6 @@ targets:
         # Developer ID profiles authorize the existing App Group and Keychain claims.
         PROVISIONING_PROFILE_SPECIFIER: $(STREAM_MAC_PROVISIONING_PROFILE)
         ENABLE_HARDENED_RUNTIME: YES
-        PROVISIONING_PROFILE_SPECIFIER: $(STREAM_MAC_PROVISIONING_PROFILE)
         GENERATE_INFOPLIST_FILE: YES
         MACOSX_DEPLOYMENT_TARGET: "14.0"
         SWIFT_OBJC_BRIDGING_HEADER: StreamMac/StreamMac-Bridging-Header.h
@@ -231,6 +245,7 @@ targets:
     info:
       path: StreamMac/Info.plist
       properties:
+        StudioRestreamAuthorizationOrigin: $(STREAM_RESTREAM_AUTH_ORIGIN)
         StreamVirtualOutputAppGroup: $(DEVELOPMENT_TEAM).com.joeblau.Stream.VirtualOutputs
         StreamVirtualOutputTeam: $(DEVELOPMENT_TEAM)
     entitlements:

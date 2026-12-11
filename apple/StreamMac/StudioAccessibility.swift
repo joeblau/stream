@@ -40,7 +40,7 @@ struct StudioInterfacePreferences: View {
             Text("Interface text size: \(Int(textSize)) points").studioTextStyle(.caption)
             Toggle("Increase interface contrast", isOn: $increaseContrast)
             Toggle("Reduce interface motion", isOn: $reduceMotion)
-            Text("Interface preferences apply immediately. System accessibility preferences are also honored. Hide the scenes or comments panel from the toolbar on a smaller display.")
+            Text("Interface preferences apply immediately. System accessibility preferences are also honored. Hide the scenes or chat panel from the toolbar on a smaller display.")
                 .studioTextStyle(.caption).foregroundStyle(.studioSecondary)
         }
     }
@@ -54,7 +54,6 @@ struct StudioInterfaceModifier: ViewModifier {
     @Environment(\.colorSchemeContrast) private var systemContrast
     func body(content: Content) -> some View {
         content
-            .modifier(StudioGlassButtonStyle(prominent: false))
             .font(.system(size: min(20, max(11, textSize))))
             .environment(\.studioTextScale, min(20, max(11, textSize)) / 13)
             .environment(\.dynamicTypeSize, textSize >= 18 ? .accessibility1 : textSize >= 16 ? .xxxLarge : textSize >= 14 ? .xLarge : .large)

@@ -43,7 +43,7 @@ export class RestreamAuthorization extends DurableObject<Env> {
   async callback(state: string, code: string): Promise<Response> { return this.respond(() => this.acceptCallback(state, code)); }
   async complete(verifier: string): Promise<Response> { return this.respond(() => this.acceptProof(verifier)); }
   async refresh(credential: string, knownAccess: string): Promise<Response> { return this.respond(() => this.refreshOwned(credential, knownAccess)); }
-  async forget(credential: string): Promise<Response> { return this.respond(async () => { await this.owned(credential); this.ctx.storage.sql.exec('DELETE FROM authorization'); return json({ disconnected: true }); }); }
+  async forget(credential: string): Promise<Response> { return this.respond(async () => { await this.owned(credential); this.ctx.storage.sql.exec('DELETE FROM authorization'); await this.ctx.storage.deleteAlarm(); return json({ disconnected: true }); }); }
   private async beginAttempt(id: string, challenge: string, nativeState: string): Promise<Response> {
     if (this.ctx.storage.sql.exec('SELECT id FROM authorization').toArray().length) throw new Refusal(409);
     const s: State = { id, challenge, nativeState, providerState: `${id}.${random()}`, phase: 'waiting', expires: Date.now() + 600_000 };
@@ -53,7 +53,12 @@ export class RestreamAuthorization extends DurableObject<Env> {
   }
   private async exchange(fields: Record<string, string>, previous?: Token): Promise<Token> {
     const response = await fetch('https://api.restream.io/oauth/token', { method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(15_000), headers: { 'Content-Type': 'application/x-www-form-urlencoded', Authorization: `Basic ${btoa(this.env.RESTREAM_CLIENT_ID + ':' + this.env.RESTREAM_CLIENT_SECRET)}` }, body: new URLSearchParams(fields) });
-    if (response.status !== 200) { await response.body?.cancel(); throw new Refusal(401); }
+    if (response.status !== 200) {
+      await response.body?.cancel();
+      if (response.status === 429) throw new Refusal(429);
+      if (response.status >= 500) throw new Refusal(503);
+      throw new Refusal(401);
+    }
     const v = JSON.parse(await bytes(response, 65_536)) as Record<string, unknown>;
     const access = v.access_token, refresh = v.refresh_token ?? previous?.refresh, scopes = typeof v.scope === 'string' ? v.scope.split(' ').filter(Boolean) : previous?.scopes;
     if (typeof access !== 'string' || !/^[\x21-\x7e]{1,16384}$/.test(access) || typeof refresh !== 'string' || !/^[\x21-\x7e]{1,16384}$/.test(refresh) || !scopes || scopes.length > 100 || !scopes.every(s => s.length > 0 && s.length <= 256) || typeof v.expires_in !== 'number' || !Number.isFinite(v.expires_in) || v.expires_in <= 60) throw new Refusal(502);
@@ -99,7 +104,24 @@ export class RestreamAuthorization extends DurableObject<Env> {
       const token = await this.exchange({ grant_type: 'refresh_token', refresh_token: s.token!.refresh }, s.token);
       const current = this.read(); if (current.phase !== 'refreshing' || current.owner !== s.owner) throw new Refusal(401);
       current.phase = 'active'; current.token = token; this.write(current); return grant(token);
-    } catch (error) { this.ctx.storage.sql.exec('DELETE FROM authorization'); throw error; }
+    } catch (error) {
+      // Only wipe stored authorization on definitive provider/ownership rejection (401).
+      // Transient 429/5xx/timeouts restore 'active' if ownership is still current so
+      // brief Restream outages do not permanently destroy the user's OAuth session.
+      if (error instanceof Refusal && error.status === 401) {
+        this.ctx.storage.sql.exec('DELETE FROM authorization');
+        await this.ctx.storage.deleteAlarm();
+      } else {
+        try {
+          const current = this.read();
+          if (current.phase === 'refreshing' && current.owner === s.owner) {
+            current.phase = 'active';
+            this.write(current);
+          }
+        } catch { /* Expired or forgotten during rotation; leave deleted. */ }
+      }
+      throw error;
+    }
   }
   async alarm(): Promise<void> {
     const row = this.ctx.storage.sql.exec<{value: string}>('SELECT value FROM authorization WHERE id=1').toArray()[0];

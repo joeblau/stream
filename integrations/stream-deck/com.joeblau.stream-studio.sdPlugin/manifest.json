@@ -3,7 +3,7 @@
   "Name": "Stream Studio",
   "Author": "Joe Blau",
   "Description": "Paired native Stream Studio commands with authoritative preview/program and output feedback.",
-  "Version": "0.1.0.0",
+  "Version": "0.1.6.1",
   "UUID": "com.joeblau.stream-studio",
   "SDKVersion": 3,
   "Nodejs": {
@@ -34,19 +34,209 @@
       "UUID": "com.joeblau.stream-studio.command",
       "Name": "Studio Command",
       "Tooltip": "Bind a stable scene, layer, audio, media, macro, or output command from the paired studio.",
-      "Icon": "imgs/command",
+      "Icon": "imgs/action-command",
       "Controllers": [
         "Keypad"
       ],
       "PropertyInspectorPath": "ui/command.html",
       "DisableAutomaticStates": true,
-      "UserTitleEnabled": false,
+      "UserTitleEnabled": true,
       "SupportedInMultiActions": true,
       "States": [
         {
-          "Image": "imgs/key",
+          "Image": "imgs/key-command",
           "TitleAlignment": "bottom",
-          "FontSize": 10
+          "FontSize": 8,
+          "Title": "Studio Command"
+        }
+      ]
+    },
+    {
+      "UUID": "com.joeblau.stream-studio.run-scene",
+      "Name": "Run Scene",
+      "Tooltip": "Choose the scene to put on Program.",
+      "Icon": "imgs/action-run-scene",
+      "Controllers": [
+        "Keypad"
+      ],
+      "PropertyInspectorPath": "ui/command.html",
+      "DisableAutomaticStates": true,
+      "UserTitleEnabled": true,
+      "SupportedInMultiActions": true,
+      "States": [
+        {
+          "Image": "imgs/key-run-scene",
+          "TitleAlignment": "bottom",
+          "FontSize": 10,
+          "Title": "Run Scene"
+        }
+      ]
+    },
+    {
+      "UUID": "com.joeblau.stream-studio.next-scene",
+      "Name": "Next Scene",
+      "Tooltip": "Run the scene after the current Program scene.",
+      "Icon": "imgs/action-next-scene",
+      "Controllers": [
+        "Keypad"
+      ],
+      "PropertyInspectorPath": "ui/command.html",
+      "DisableAutomaticStates": true,
+      "UserTitleEnabled": true,
+      "SupportedInMultiActions": true,
+      "States": [
+        {
+          "Image": "imgs/key-next-scene",
+          "TitleAlignment": "bottom",
+          "FontSize": 10,
+          "Title": "Next Scene"
+        }
+      ]
+    },
+    {
+      "UUID": "com.joeblau.stream-studio.previous-scene",
+      "Name": "Previous Scene",
+      "Tooltip": "Run the scene before the current Program scene.",
+      "Icon": "imgs/action-previous-scene",
+      "Controllers": [
+        "Keypad"
+      ],
+      "PropertyInspectorPath": "ui/command.html",
+      "DisableAutomaticStates": true,
+      "UserTitleEnabled": true,
+      "SupportedInMultiActions": true,
+      "States": [
+        {
+          "Image": "imgs/key-previous-scene",
+          "TitleAlignment": "bottom",
+          "FontSize": 8,
+          "Title": "Previous Scene"
+        }
+      ]
+    },
+    {
+      "UUID": "com.joeblau.stream-studio.mute-mic",
+      "Name": "Mute Mic",
+      "Tooltip": "Toggle the primary microphone mute.",
+      "Icon": "imgs/action-mute-mic",
+      "Controllers": [
+        "Keypad"
+      ],
+      "PropertyInspectorPath": "ui/command.html",
+      "DisableAutomaticStates": true,
+      "UserTitleEnabled": true,
+      "SupportedInMultiActions": true,
+      "States": [
+        {
+          "Image": "imgs/key-mute-mic",
+          "TitleAlignment": "bottom",
+          "FontSize": 10,
+          "Title": "Mute Mic"
+        }
+      ]
+    },
+    {
+      "UUID": "com.joeblau.stream-studio.show-comment",
+      "Name": "Show Comment",
+      "Tooltip": "Show the selected queued public comment.",
+      "Icon": "imgs/action-show-comment",
+      "Controllers": [
+        "Keypad"
+      ],
+      "PropertyInspectorPath": "ui/command.html",
+      "DisableAutomaticStates": true,
+      "UserTitleEnabled": true,
+      "SupportedInMultiActions": true,
+      "States": [
+        {
+          "Image": "imgs/key-show-comment",
+          "TitleAlignment": "bottom",
+          "FontSize": 8,
+          "Title": "Show Comment"
+        }
+      ]
+    },
+    {
+      "UUID": "com.joeblau.stream-studio.show-last-comment",
+      "Name": "Show Last Comment",
+      "Tooltip": "Show the latest public comment.",
+      "Icon": "imgs/action-show-last-comment",
+      "Controllers": [
+        "Keypad"
+      ],
+      "PropertyInspectorPath": "ui/command.html",
+      "DisableAutomaticStates": true,
+      "UserTitleEnabled": true,
+      "SupportedInMultiActions": true,
+      "States": [
+        {
+          "Image": "imgs/key-show-last-comment",
+          "TitleAlignment": "bottom",
+          "FontSize": 10,
+          "Title": "Show Last"
+        }
+      ]
+    },
+    {
+      "UUID": "com.joeblau.stream-studio.hide-comment",
+      "Name": "Hide Comment",
+      "Tooltip": "Hide the displayed public comment.",
+      "Icon": "imgs/action-hide-comment",
+      "Controllers": [
+        "Keypad"
+      ],
+      "PropertyInspectorPath": "ui/command.html",
+      "DisableAutomaticStates": true,
+      "UserTitleEnabled": true,
+      "SupportedInMultiActions": true,
+      "States": [
+        {
+          "Image": "imgs/key-hide-comment",
+          "TitleAlignment": "bottom",
+          "FontSize": 8,
+          "Title": "Hide Comment"
+        }
+      ]
+    },
+    {
+      "UUID": "com.joeblau.stream-studio.play-music",
+      "Name": "Play Music",
+      "Tooltip": "Play the selected Studio playlist.",
+      "Icon": "imgs/action-play-music",
+      "Controllers": [
+        "Keypad"
+      ],
+      "PropertyInspectorPath": "ui/command.html",
+      "DisableAutomaticStates": true,
+      "UserTitleEnabled": true,
+      "SupportedInMultiActions": true,
+      "States": [
+        {
+          "Image": "imgs/key-play-music",
+          "TitleAlignment": "bottom",
+          "FontSize": 10,
+          "Title": "Play Music"
+        }
+      ]
+    },
+    {
+      "UUID": "com.joeblau.stream-studio.pause-music",
+      "Name": "Pause Music",
+      "Tooltip": "Pause the selected Studio playlist.",
+      "Icon": "imgs/action-pause-music",
+      "Controllers": [
+        "Keypad"
+      ],
+      "PropertyInspectorPath": "ui/command.html",
+      "DisableAutomaticStates": true,
+      "UserTitleEnabled": true,
+      "SupportedInMultiActions": true,
+      "States": [
+        {
+          "Image": "imgs/key-pause-music",
+          "TitleAlignment": "bottom",
+          "FontSize": 10,
+          "Title": "Pause Music"
         }
       ]
     },
@@ -54,7 +244,7 @@
       "UUID": "com.joeblau.stream-studio.level",
       "Name": "Audio Level Dial",
       "Tooltip": "Adjust a native microphone, media, or bus level; press/tap to mute, hold touch to reset unity gain.",
-      "Icon": "imgs/command",
+      "Icon": "imgs/action-level",
       "Controllers": [
         "Encoder"
       ],
@@ -72,7 +262,7 @@
       },
       "States": [
         {
-          "Image": "imgs/key"
+          "Image": "imgs/key-level"
         }
       ]
     },
@@ -80,7 +270,7 @@
       "UUID": "com.joeblau.stream-studio.selector",
       "Name": "Scene / Layer / Overlay / Sound Dial",
       "Tooltip": "Rotate to browse stable resources; press or tap to activate the selected resource.",
-      "Icon": "imgs/command",
+      "Icon": "imgs/action-selector",
       "Controllers": [
         "Encoder"
       ],
@@ -97,7 +287,7 @@
       },
       "States": [
         {
-          "Image": "imgs/key"
+          "Image": "imgs/key-selector"
         }
       ]
     },
@@ -105,18 +295,19 @@
       "UUID": "com.joeblau.stream-studio.open",
       "Name": "Open Studio",
       "Tooltip": "Launch or focus the one native Stream Studio window.",
-      "Icon": "imgs/command",
+      "Icon": "imgs/action-open",
       "Controllers": [
         "Keypad"
       ],
       "States": [
         {
-          "Image": "imgs/key",
+          "Image": "imgs/key-open",
           "Title": "Open Studio",
           "TitleAlignment": "bottom",
           "FontSize": 10
         }
-      ]
+      ],
+      "UserTitleEnabled": true
     }
   ],
   "Profiles": [

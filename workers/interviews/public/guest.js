@@ -328,11 +328,12 @@ async function acceptSignal(data, epoch) {
         screenApproved=value.approved;if(!screenApproved)stopShare();updateShareControls();
       };
     };
+    const refreshDelay = () => Math.max(60000, cachedRelay ? cachedRelay.expires - Date.now() : 480000);
     const refreshRelay = async () => {
-      try { const servers = await iceServers(); if(pc===next) { next.setConfiguration({iceServers:servers}); relayTimer=setTimeout(refreshRelay,480000); } }
+      try { const servers = await iceServers(); if(pc===next) { next.setConfiguration({iceServers:servers}); relayTimer=setTimeout(refreshRelay,refreshDelay()); } }
       catch { if(pc===next) { status('Relay credential refresh failed. Reconnect before relay access expires.'); relayTimer=setTimeout(refreshRelay,60000); } }
     };
-    clearTimeout(relayTimer); relayTimer=setTimeout(refreshRelay,480000);
+    clearTimeout(relayTimer); relayTimer=setTimeout(refreshRelay,refreshDelay());
     next.onicecandidate = event => { if(event.candidate && pc===next) signal('candidate',{negotiation,candidate:event.candidate.toJSON()}); };
     const returnStream = new MediaStream();
     next.ontrack = event => {
@@ -399,7 +400,7 @@ function join() {
     let data;try{data=JSON.parse(event.data);}catch{return;}
     if(Number.isSafeInteger(data.delivery))send({type:'ack',delivery:data.delivery});
     if(data.type==='welcome'){generation=data.generation;return;}
-    if(data.type==='admitted'){admitted=true;host=data.host;hostGeneration=data.hostGeneration;status(data.state==='onair'?'Host marked you on air.':'Admitted backstage.');return;}
+    if(data.type==='admitted'){admitted=true;host=data.host;hostGeneration=data.hostGeneration;status(data.state==='onair'?'Host marked you on air.':'Admitted backstage.');iceServers().catch(()=>{});return;}
     if(data.type==='roster'){$('program').textContent=`Program ${data.program?'live':'offline'} · Recording ${data.recording?'active':'off'}`;return;}
     if(data.type==='host-disconnected'){resetPeer();status('Host disconnected. Waiting for the host to return and admit you again.');return;}
     if(data.type==='ended'){leave('The host ended this interview. Open a new invite to return.');return;}

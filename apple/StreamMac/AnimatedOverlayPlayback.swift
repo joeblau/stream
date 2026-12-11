@@ -208,6 +208,11 @@ final class AnimatedImagePlayback: MediaFrameSource, @unchecked Sendable {
     /// Rendered-frame cache by frame index — an animated overlay repaints
     /// the same few dozen buffers, so each frame is rasterized once.
     private var frameBuffers: [Int: CVPixelBuffer] = [:]
+    private var frameBufferOrder: [Int] = []
+    /// Cap decoded frame RAM to ~64 MiB (or at most 16 frames) so long 1080p
+    /// animated overlays cannot pin gigabytes of memory permanently.
+    private static let maxCachedFrames = 16
+    private static let maxCachedBytes = 64 * 1_024 * 1_024
     /// The buffer the last pull produced (the paused/ended hold frame).
     private var heldBuffer: CVPixelBuffer?
     private var status = MediaSourceStatus()
@@ -452,7 +457,13 @@ final class AnimatedImagePlayback: MediaFrameSource, @unchecked Sendable {
     /// through the renderer's CIImage path (premultiplied-first, matching
     /// the A02 video output's pixel format).
     private func renderFrameLocked(_ index: Int) -> CVPixelBuffer? {
-        if let cached = frameBuffers[index] { return cached }
+        if let cached = frameBuffers[index] {
+            if frameBufferOrder.last != index {
+                frameBufferOrder.removeAll { $0 == index }
+                frameBufferOrder.append(index)
+            }
+            return cached
+        }
         guard let imageSource,
               let image = CGImageSourceCreateImageAtIndex(imageSource, index, nil),
               pixelWidth > 0, pixelHeight > 0 else { return nil }
@@ -460,6 +471,7 @@ final class AnimatedImagePlayback: MediaFrameSource, @unchecked Sendable {
         let attributes: [String: Any] = [
             kCVPixelBufferCGImageCompatibilityKey as String: true,
             kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
             kCVPixelBufferMetalCompatibilityKey as String: true,
         ]
         guard CVPixelBufferCreate(kCFAllocatorDefault, pixelWidth, pixelHeight,
@@ -482,7 +494,13 @@ final class AnimatedImagePlayback: MediaFrameSource, @unchecked Sendable {
         context.draw(image, in: CGRect(x: 0, y: 0,
                                        width: min(image.width, pixelWidth),
                                        height: min(image.height, pixelHeight)))
+        let frameBytes = max(1, bytesPerRow * pixelHeight)
+        let allowed = max(2, min(Self.maxCachedFrames, Self.maxCachedBytes / frameBytes))
+        while frameBufferOrder.count >= allowed {
+            frameBuffers.removeValue(forKey: frameBufferOrder.removeFirst())
+        }
         frameBuffers[index] = buffer
+        frameBufferOrder.append(index)
         return buffer
     }
 

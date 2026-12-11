@@ -459,6 +459,42 @@ private final class BoundedProcessText: @unchecked Sendable {
         let mismatch = try await incompatible.request(.init(version: 2, type: .authenticate, id: UUID(), clientID: pairing.id, token: pairing.token))
         precondition(mismatch.error?.code == "versionMismatch")
         incompatible.connection.cancel()
+        // Stream Deck pairs on its own: the one-time code goes only to the
+        // deep-link route, a guessed code ends the attempt, the delivered code
+        // issues a token that authenticates, and pairing again reuses it.
+        final class Delivered { var codes: [String] = [] }
+        let delivered = Delivered()
+        server.deliverPairingCode = { delivered.codes.append($0); return nil }
+        let guesser = WireClient(port: port)
+        let guessAck = try await guesser.request(.init(type: .pair, id: UUID()))
+        precondition(guessAck.type == "pairing" && guessAck.credentials == nil && delivered.codes.count == 1 && delivered.codes[0].utf8.count == 64)
+        let guessed = try await guesser.request(.init(type: .pair, id: UUID(), code: String(repeating: "f", count: 64)))
+        precondition(guessed.error?.code == "unauthorized" && guessed.credentials == nil, "A guessed code must not pair")
+        guesser.connection.cancel()
+        try await Task.sleep(for: .milliseconds(1050)) // One code per second.
+        let deck = WireClient(port: port)
+        _ = try await deck.request(.init(type: .pair, id: UUID()))
+        let paired = try await deck.request(.init(type: .pair, id: UUID(), code: delivered.codes.last!))
+        let issued = paired.credentials!
+        precondition(paired.type == "paired" && store.clients.contains { $0.id == issued.clientID && $0.name == StudioLocalControlServer.streamDeckClientName })
+        let deckAuth = try await deck.request(.init(type: .authenticate, id: UUID(), clientID: issued.clientID, token: issued.token))
+        precondition(deckAuth.type == "authenticated", "Issued Stream Deck credentials must authenticate on the same connection")
+        deck.connection.cancel()
+        try await Task.sleep(for: .milliseconds(1050))
+        let again = WireClient(port: port)
+        _ = try await again.request(.init(type: .pair, id: UUID()))
+        let reused = try await again.request(.init(type: .pair, id: UUID(), code: delivered.codes.last!))
+        precondition(reused.credentials == issued && store.clients.filter { $0.name == StudioLocalControlServer.streamDeckClientName }.count == 1,
+            "Pairing again reuses the one Stream Deck client")
+        again.connection.cancel()
+        server.setStreamDeckAutomatic(false)
+        precondition(!store.clients.contains { $0.name == StudioLocalControlServer.streamDeckClientName }, "Turning Stream Deck off revokes it")
+        let refusedClient = WireClient(port: port)
+        let refused = try await refusedClient.request(.init(type: .pair, id: UUID()))
+        precondition(refused.error?.code == "pairingDisabled" && delivered.codes.count == 3, "A disabled Stream Deck receives no code")
+        refusedClient.connection.cancel()
+        server.setStreamDeckAutomatic(true)
+        progress("PASS: Stream Deck automatic pairing — out-of-band one-time code, guessed code refused, token reused, off switch revokes")
         let client = WireClient(port: port)
         let authenticated = try await client.request(handshake)
         let sessionID = authenticated.sessionID!

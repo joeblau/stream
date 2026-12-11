@@ -86,7 +86,14 @@ private struct DirectChatMessageActions<Actions: View>: ViewModifier {
     }
 }
 
-private struct DirectChatCompose: View {
+struct ChatModerationReview: Identifiable {
+    let id = UUID()
+    let message: StudioChatMessage
+    let kind: DirectChatWriteKind
+    let target: DirectChatWriteTarget
+}
+
+struct DirectChatCompose: View {
     @ObservedObject var manager: StudioDirectChatManager
     @ObservedObject var presets: StudioChatPresetStore
     var reply: StudioChatMessage?
@@ -234,6 +241,73 @@ private struct DirectChatAudienceView: View {
                         .font(.caption2).foregroundStyle(.secondary)
                 }
             }
+        }
+    }
+}
+
+struct CommentAccountConnections: View {
+    @ObservedObject var manager: StudioDirectChatManager
+    @Binding var path: NavigationPath
+    var body: some View {
+        ForEach([ManagedProvider.youtube, .twitch], id: \.self) { provider in
+            SettingsDrillInRow(provider.name, isConnected: manager.snapshot(provider).isConnected) {
+                path.append(CommentAccountPage.account(provider))
+            }
+        }
+    }
+}
+
+struct CommentAccountTools: View {
+    @ObservedObject var manager: StudioDirectChatManager
+    @State private var compose = false
+
+    var body: some View {
+        DisclosureGroup("Chat tools") {
+            Button("Post a Comment…") { compose = true }
+            DirectChatAudienceView(manager: manager)
+            DirectChatReceipts(manager: manager)
+        }
+        .studioSheet(isPresented: $compose) {
+            DirectChatCompose(manager: manager, presets: manager.presets)
+        }
+    }
+
+}
+
+enum CommentAccountPage: Hashable { case account(ManagedProvider), authorization(ManagedProvider) }
+
+struct CommentAccountDetail: View {
+    let provider: ManagedProvider
+    @ObservedObject var manager: StudioDirectChatManager
+    @ObservedObject var accounts: ProviderAccountSession
+    @Binding var path: NavigationPath
+    @State private var broadcastID = ""
+
+    @ViewBuilder var body: some View {
+        let reader = manager.snapshot(provider)
+        let account = accounts.snapshot(provider)
+        let allowed = account.hasCredential && StudioDirectChatManager.canRead(provider, scopes: account.scopes)
+        LabeledContent {
+            if reader.isConnected {
+                Label("Comments connected", systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+                Button("Disconnect") { manager.stop(provider) }
+            } else if reader.publicReaderState == "connecting" {
+                ProgressView().controlSize(.small)
+                Button("Cancel") { manager.stop(provider) }
+            } else if allowed {
+                Button("Connect Comments") { manager.connect(provider, eventID: provider == .youtube ? broadcastID : "") }
+            } else {
+                Button(account.hasCredential ? "Authorize Chat…" : "Connect Account…") { path.append(CommentAccountPage.authorization(provider)) }
+            }
+        } label: {
+            Text(provider.name)
+            if allowed && !reader.isConnected {
+                Text(reader.failure ?? reader.state).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        if provider == .youtube && reader.state == "Choose a live broadcast" {
+            TextField("Live broadcast ID", text: $broadcastID).textFieldStyle(.roundedBorder)
         }
     }
 }

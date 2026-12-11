@@ -3,7 +3,7 @@ import Foundation
 /// Versioned JSON-lines local IPC. Authentication starts a fresh session;
 /// every subsequent request must carry that session and a unique request ID.
 struct StudioControlRequest: Codable, Sendable {
-    enum Operation: String, Codable, Sendable { case authenticate, capabilities, snapshot, subscribe, command, ping }
+    enum Operation: String, Codable, Sendable { case authenticate, capabilities, snapshot, subscribe, command, ping, pair }
     var version = 1
     var type: Operation
     var id: UUID
@@ -17,9 +17,20 @@ struct StudioControlRequest: Codable, Sendable {
     var page: Int?
     var text: String?
     var cursor: Int?
+    var scenePreviewIDs: [UUID]?
+    var previewProjectID: String?
     /// Negotiate bounded response framing in the authentication handshake.
     var responseChunks: Bool?
     var authority: String?
+    /// Stream Deck automatic pairing: the one-time code Stream delivered to the
+    /// plugin through Stream Deck. Only valid in a `pair` request before authentication.
+    var code: String?
+}
+/// Credentials issued to the Stream Deck plugin after it proves it received
+/// the one-time pairing code. Sent only over the loopback connection.
+struct StudioControlIssuedCredentials: Codable, Equatable, Sendable {
+    var clientID: UUID
+    var token: String
 }
 struct StudioControlProtocolError: Codable, Equatable, Error, Sendable {
     var code: String
@@ -44,6 +55,7 @@ struct StudioControlCapability: Codable, Equatable, Sendable {
 struct StudioControlSnapshot: Codable, Equatable, Sendable {
     var projectID: String
     var revision: UInt64 = 0
+    var catalogRevision: UInt64? = nil
     var stream: String
     var recording: String
     var preview: String
@@ -156,7 +168,10 @@ struct StudioControlResponse: Codable, Sendable {
     var nextCursor: Int?
     var totalCommands: Int?
     var result: StudioControlCommandResult?
+    var previewProjectID: String?
+    var scenePreviews: [String: Data]?
     var responseChunk: StudioControlResponseChunk?
+    var credentials: StudioControlIssuedCredentials? = nil
 }
 struct StudioControlSession {
     private(set) var clientID: UUID?
@@ -178,7 +193,7 @@ struct StudioControlSession {
         guard let clientID, clientStillPaired(clientID), let sessionID, request.sessionID == sessionID else {
             return .init(code: "unauthorized", message: "This connection needs a fresh authenticated session.")
         }
-        guard request.type != .authenticate, request.token == nil, request.responseChunks == nil else {
+        guard request.type != .authenticate, request.type != .pair, request.token == nil, request.responseChunks == nil, request.code == nil else {
             return .init(code: "invalidRequest", message: "Authenticate only once per connection; tokens belong only in the handshake.")
         }
         guard !requests.contains(request.id) else { return .init(code: "duplicateRequest", message: "This request ID was already handled. It will not execute again.") }
@@ -267,7 +282,8 @@ enum StudioControlResponseFramer {
     static let chunkBytes = 24 * 1024
     static let maximumResponseBytes = 16 * 1024 * 1024
     static func frames(_ response: StudioControlResponse, chunking: Bool) throws -> [Data] {
-        let encoder = JSONEncoder(), data = try JSONEncoder().encode(response)
+        let encoder = JSONEncoder()
+        let data = try encoder.encode(response)
         guard data.count <= maximumResponseBytes else {
             throw StudioControlProtocolError(code: "responseLimit", message: "This response exceeds the 16 MiB local control response limit. Reduce the project's resource data before reconnecting.")
         }

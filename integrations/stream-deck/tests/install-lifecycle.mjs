@@ -1,10 +1,10 @@
 // Opt-in official CLI development-link lifecycle. Only a random fixture UUID
-// is linked. Its helper cannot access Keychain, and no profiles are authored,
+// is linked. It cannot reach the running Stream, and no profiles are authored,
 // imported, removed or switched. A real package installation is a separate test.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmod, cp, lstat, mkdtemp, readFile, readdir, readlink, rm, unlink, writeFile } from 'node:fs/promises';
+import { cp, lstat, mkdtemp, readFile, readdir, readlink, rm, unlink, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -34,9 +34,11 @@ try {
   const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
   manifest.Name = 'Stream Studio Owned Install Fixture';
   await writeFile(manifestPath, JSON.stringify(manifest, null, 2));
-  // This fixture can never read or replace an operator's real pairing.
-  const helper = path.join(fixture, 'bin/keychain-helper');
-  await writeFile(helper, '#!/bin/sh\nprintf "null\\n"\n'); await chmod(helper, 0o755);
+  // The fixture must never reach the operator's running Stream or pair with it.
+  const pluginScript = path.join(fixture, 'bin/plugin.js');
+  const bundled = await readFile(pluginScript, 'utf8');
+  assert(bundled.includes('|| 32145'), 'Fixture could not isolate the Stream port.');
+  await writeFile(pluginScript, bundled.replace('|| 32145', '|| 9'));
   run('validate', fixture, '--no-update-check');
   run('link', fixture); assert(await ownsLink(), 'Official CLI did not link the owned fixture.');
   assert(run('list', '--all').split(/\r?\n/).some(line => line.includes(id)), 'Official CLI did not discover the fixture.');

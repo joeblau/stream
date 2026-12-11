@@ -106,9 +106,9 @@ actor RTMPPublisher: Publisher {
 
     init(telemetry: FrameTelemetry = FrameTelemetry()) {
         self.telemetry = telemetry
-        (events, eventCont) = AsyncStream.makeStream(of: PublisherEvent.self, bufferingPolicy: .unbounded)
-        (micStream, micCont) = AsyncStream.makeStream(of: CMSampleBuffer.self, bufferingPolicy: .unbounded)
-        (appStream, appCont) = AsyncStream.makeStream(of: CMSampleBuffer.self, bufferingPolicy: .unbounded)
+        (events, eventCont) = AsyncStream.makeStream(of: PublisherEvent.self, bufferingPolicy: .bufferingNewest(32))
+        (micStream, micCont) = AsyncStream.makeStream(of: CMSampleBuffer.self, bufferingPolicy: .bufferingNewest(64))
+        (appStream, appCont) = AsyncStream.makeStream(of: CMSampleBuffer.self, bufferingPolicy: .bufferingNewest(64))
         (programStream, programCont) = AsyncStream.makeStream(of: CMSampleBuffer.self, bufferingPolicy: .bufferingNewest(24))
     }
 
@@ -150,6 +150,8 @@ actor RTMPPublisher: Publisher {
 
     private func startFrameRepeat() {
         frameRepeatTask?.cancel()
+        frameRepeatTask = nil
+        guard !encodedInput, !usesProgramAudio else { return }
         let fps = UInt64(encodeFrameRate)
         let interval = 1_000_000_000 / fps
         frameRepeatTask = Task { [weak self] in
@@ -988,6 +990,9 @@ actor RTMPPublisher: Publisher {
         guard !encodedInput, isRunning, !isPaused, streamAttached else { return }
         if !usesProgramAudio {
             usesProgramAudio = true
+            frameRepeatTask?.cancel()
+            frameRepeatTask = nil
+            lastVideoBuffer = nil
             lastVideoBuffer = nil
             await applyAudioMixerSettings()
         }

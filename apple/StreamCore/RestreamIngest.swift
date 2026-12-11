@@ -12,9 +12,13 @@ extension ProviderAPI {
     /// Reads the account's selected relay; it does not select downstream channels
     /// or attach an event. The caller separately fences its authorization lease.
     public func restreamSelectedIngest() async throws -> RestreamIngestEndpoint {
-        let selection = try await restreamObject(path: "/v2/user/ingest")
+        // Fetch the user's selected ingest ID and the public server catalog
+        // concurrently, cutting discovery latency in half.
+        async let selectionTask = restreamObject(path: "/v2/user/ingest")
+        async let catalogTask = restreamRead(path: "/v2/server/all")
+        let selection = try await selectionTask
         let selected = try Self.restreamID(selection["ingestId"])
-        let data = try await restreamRead(path: "/v2/server/all")
+        let data = try await catalogTask
         guard data.count <= 2_097_152,
               let rows = try JSONSerialization.jsonObject(with: data) as? [[String: Any]],
               rows.count <= 1_000 else { throw ProviderFailure(.invalidResponse) }

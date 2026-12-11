@@ -17,7 +17,7 @@ test("pairing validates loopback, version, credential shape and port without ech
   const pairing = { version: 1, clientID: randomUUID(), token: "a".repeat(64), host: "127.0.0.1", port: 12345 };
   assert.equal(validatePairing(pairing).clientID, pairing.clientID);
   for (const invalid of [{ ...pairing, host: "0.0.0.0" }, { ...pairing, version: 2 }, { ...pairing, port: 0 }, { ...pairing, token: "secret" }, { ...pairing, clientID: "not-a-uuid" }]) {
-    assert.throws(() => validatePairing(invalid), /Paste version 1/);
+    assert.throws(() => validatePairing(invalid), /pairing credentials this plugin can.t use/);
   }
 });
 test("feedback uses authoritative preview/program, paused recording, and missing/project states", () => {
@@ -217,4 +217,57 @@ test("malformed and unexpected native responses stop safely without throwing fro
       assert.equal(client.snapshot, undefined); assert.equal(client.capabilities.size, 0);
     } finally { client.close(); for (const peer of peers) peer.destroy(); await new Promise<void>(resolve => server.close(() => resolve())); }
   }
+});
+
+test("an unpaired client finds Stream, trades the deep-linked one-time code for a token, and re-pairs after the token is revoked", async () => {
+  const issued = { clientID: randomUUID(), token: "d".repeat(64) };
+  let client: StudioClient | undefined;
+  const requests: { type: string; code?: string; clientID?: string; token?: string }[] = [];
+  let pairings = 0;
+  const server = net.createServer(socket => {
+    const sessionID = randomUUID(); let buffer = "";
+    socket.on("data", data => {
+      buffer += data.toString(); let newline: number;
+      while ((newline = buffer.indexOf("\n")) >= 0) {
+        const request = JSON.parse(buffer.slice(0, newline)); buffer = buffer.slice(newline + 1); requests.push(request);
+        const send = (type: string, payload: object = {}) => socket.write(JSON.stringify({ version: 1, type, id: request.id, ...(type === "pairing" || type === "paired" || (type === "error" && request.type !== "authenticate" && request.type !== "pair") ? {} : { sessionID }), ...payload }) + "\n");
+        if (request.type === "pair" && !request.code) {
+          ++pairings; send("pairing");
+          // A forged code arrives first; only the code Stream delivered may pair.
+          client!.receivePairingCode("not-a-code"); setTimeout(() => client!.receivePairingCode("e".repeat(64)), 20);
+        } else if (request.type === "pair") {
+          if (request.code === "e".repeat(64)) send("paired", { credentials: issued });
+          else send("error", { error: { code: "unauthorized", message: "The Stream Deck pairing code expired." } });
+        } else if (request.type === "authenticate") {
+          if (request.clientID !== issued.clientID || request.token !== issued.token) { send("error", { error: { code: "unauthorized", message: "Pair this client." } }); socket.end(); }
+          else send("authenticated", { sessionID, snapshot: snapshot() });
+        } else if (request.type === "subscribe") send("snapshot", { sessionID, snapshot: snapshot() });
+        else if (request.type === "capabilities") send("capabilities", { sessionID, commands: [], totalCommands: 0 });
+      }
+    });
+  });
+  server.listen(0, "127.0.0.1"); await once(server, "listening");
+  client = new StudioClient((server.address() as net.AddressInfo).port);
+  try {
+    client.start();
+    await waitUntil(() => client!.status === "Connected");
+    assert.equal(pairings, 1);
+    assert.deepEqual(requests.filter(request => request.type === "pair").map(request => request.code ?? "request"), ["request", "e".repeat(64)]);
+    const auth = requests.find(request => request.type === "authenticate")!;
+    assert.equal(auth.clientID, issued.clientID); assert.equal(auth.token, issued.token);
+    // Revoking in Stream (or a reset Keychain) makes the next authentication
+    // fail; the client drops the stale token and pairs again on its own.
+    issued.clientID = randomUUID();
+    (client as unknown as { socket?: net.Socket }).socket?.destroy();
+    await waitUntil(() => pairings === 2 && client!.status === "Connected");
+    assert.equal(requests.filter(request => request.type === "authenticate").at(-1)!.clientID, issued.clientID);
+  } finally { client.close(); server.close(); }
+});
+
+test("an unpaired client shows Open Stream while Stream isn't listening", async () => {
+  const probe = net.createServer(); probe.listen(0, "127.0.0.1"); await once(probe, "listening");
+  const port = (probe.address() as net.AddressInfo).port; await new Promise<void>(resolve => probe.close(() => resolve()));
+  const client = new StudioClient(port);
+  try { client.start(); await waitUntil(() => client.status === "Open Stream"); }
+  finally { client.close(); }
 });

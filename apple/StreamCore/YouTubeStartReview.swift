@@ -184,10 +184,11 @@ public struct YouTubeStartReader: Sendable {
         event.autoStop == review.autoStop && event.latency == review.latency &&
         !(event.latency == "ultraLow" && min(review.profile.output.canvasWidth, review.profile.output.canvasHeight) > 1080)
     }
+    private static let isoPlain = Date.ISO8601FormatStyle(includingFractionalSeconds: false)
+    private static let isoFractional = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
     private static func date(_ value: String) -> Date? {
-        let formatter = ISO8601DateFormatter()
-        if let date = formatter.date(from: value) { return date }
-        formatter.formatOptions.insert(.withFractionalSeconds); return formatter.date(from: value)
+        if let parsed = try? isoPlain.parse(value) { return parsed }
+        return try? isoFractional.parse(value)
     }
     private static func boolean(_ value: Any?) -> Bool? {
         // JSON numbers must not bridge to Bool and masquerade as reviewed flags.

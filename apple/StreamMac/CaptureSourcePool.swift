@@ -818,7 +818,9 @@ final class CaptureSourcePool: ObservableObject {
         capture.drainAudioRoute = { [weak self] in await self?.browserAudioMixer?.resetCaptureRouteHistory(.capture(key)) }
         capture.openAudioRoute = { [weak self] revision in self?.releaseCaptureAudioBoundary(owner: owner.id, revision: revision, channel: .capture(key)) }
         screenFrames[key] = holder
-        capture.onVideoSample = { [holder] sample in
+        // Deliver 60 fps SCStream frames directly off-main into the lock-protected
+        // holder so UI work never stalls ScreenCaptureKit's 4-buffer queue.
+        capture.onVideoSampleOffMain = { [holder] sample in
             if let buffer = CMSampleBufferGetImageBuffer(sample) {
                 holder.store(buffer, presentationTime: sample.presentationTimeStamp)
             }

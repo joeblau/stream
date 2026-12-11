@@ -240,8 +240,11 @@ private func twitchEvent(_ id: String, type: String = "channel.chat.message", au
             .init(channelID: "owner", scopes: provider == .youtube ? ManagedProvider.youtube.scopes : TwitchDeviceAuthorization.optionalChatScopes)
         }, socketFactory: sockets.make, sleep: { seconds in try await gate.sleep(seconds) }, emit: stream.receive)
         precondition(!manager.snapshot(.youtube).isConnected && sockets.opened.isEmpty && http.calls.isEmpty)
-        manager.connect(.youtube, eventID: "owned-event")
+        manager.connect(.youtube)
         await until { stream.queue.messages.count == 2 && manager.snapshot(.youtube).isConnected }
+        precondition(manager.snapshot(.youtube).target == "owned-event")
+        let discoveryURL = http.calls.first { $0.1.url?.path == "/youtube/v3/liveBroadcasts" }?.1.url
+        precondition(discoveryURL?.query?.contains("broadcastStatus=active") == true)
         precondition(stream.queue.messages.map(\.kind) == ["Text", "Super Chat"])
         precondition(stream.queue.messages.map(\.audienceEvent) == [.text, .superChat])
         precondition(stream.queue.messages[0].roles == ["Member"] && !stream.queue.messages[0].timestampIsReceiptTime)

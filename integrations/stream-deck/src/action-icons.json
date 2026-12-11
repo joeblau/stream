@@ -1,0 +1,15 @@
+{
+  "command": "M4 6h16 M4 12h16 M4 18h16 M8 4v4 M16 10v4 M10 16v4",
+  "run-scene": "M3 5h18v14H3z M10 9l5 3-5 3z",
+  "next-scene": "M5 5l11 7-11 7z M19 5v14",
+  "previous-scene": "M19 5L8 12l11 7z M5 5v14",
+  "mute-mic": "M9 6a3 3 0 0 1 6 0v5a3 3 0 0 1-6 0z M5 11a7 7 0 0 0 14 0 M12 18v3 M9 21h6",
+  "show-comment": "M5 4h14q2 0 2 2v9q0 2-2 2h-7l-6 4v-4H5q-2 0-2-2V6q0-2 2-2z",
+  "show-last-comment": "M5 4h14q2 0 2 2v9q0 2-2 2h-7l-6 4v-4H5q-2 0-2-2V6q0-2 2-2z M9 10h7 M13 7l3 3-3 3",
+  "hide-comment": "M8 4h11q2 0 2 2v9 M16 17h-4l-6 4v-4H5q-2 0-2-2V7 M2 2l20 20",
+  "play-music": "M8 4l13 8-13 8z",
+  "pause-music": "M7 5h3v14H7z M15 5h3v14h-3z",
+  "level": "M5 5v14 M12 3v18 M19 6v12 M3 9h4 M10 15h4 M17 10h4",
+  "selector": "M4 7l8-4 8 4-8 4z M4 12l8 4 8-4 M4 17l8 4 8-4",
+  "open": "M3 4h18v13H3z M12 17v4 M8 21h8 M10 8l5 3-5 3z"
+}

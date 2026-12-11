@@ -668,30 +668,27 @@ private final class ScreenCaptureOutput: NSObject, SCStreamOutput, SCStreamDeleg
                 let shouldComposite = self.pipAllowed.withLock { $0 }
                     && !self.pipRenderedInApp.withLock { $0 }
                 if shouldComposite, let targetSize {
-                    let corner = self.pipCorner.withLock { $0 }
-                    let scale = self.pipScale.withLock { $0 }
-                    // Mirror by the camera that produced these pixels, not by the
-                    // current setting: across a flip the two disagree for as long as
-                    // the last frame from the outgoing camera is still on hand.
-                    let cameraFrame = self.facecam.latest.freshest()
-                    if let composited = self.compositor.composite(
-                           screen: image,
-                           camera: cameraFrame?.buffer,
-                           targetSize: targetSize,
-                           orientation: .up,
-                           corner: corner,
-                           scale: scale,
-                           cameraPosition: cameraFrame?.position ?? settings.cameraPosition
-                       ),
-                       let output = self.compositor.makeSampleBuffer(
-                           from: composited,
-                           timingSource: sampleBuffer
-                       ) {
+                    let output: CMSampleBuffer? = autoreleasepool {
+                        let corner = self.pipCorner.withLock { $0 }
+                        let scale = self.pipScale.withLock { $0 }
+                        let cameraFrame = self.facecam.latest.freshest()
+                        guard let composited = self.compositor.composite(
+                            screen: image,
+                            camera: cameraFrame?.buffer,
+                            targetSize: targetSize,
+                            orientation: .up,
+                            corner: corner,
+                            scale: scale,
+                            cameraPosition: cameraFrame?.position ?? settings.cameraPosition
+                        ) else { return nil }
+                        return self.compositor.makeSampleBuffer(
+                            from: composited,
+                            timingSource: sampleBuffer
+                        )
+                    }
+                    if let output {
                         await publisher.appendVideo(output)
                     } else {
-                        // A raw native-size fallback would change the encoder's input
-                        // format and force a VideoToolbox session rebuild. Drop this
-                        // frame instead; the next pooled target-size frame stays stable.
                         self.telemetry.recordDrop(.compositor)
                     }
                 } else {

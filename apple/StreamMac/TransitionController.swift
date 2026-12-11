@@ -76,7 +76,7 @@ struct SceneTransition: Hashable, Codable, Sendable {
     var motionEasing: MotionEasing
     var motionFallback: MotionFallback
 
-    init(style: SceneTransitionStyle = .cut,
+    init(style: SceneTransitionStyle = .dissolve,
          durationSeconds: Double = 0.35,
          direction: TransitionDirection = .right,
          dipColorHex: String = "#000000",
@@ -100,8 +100,7 @@ struct SceneTransition: Hashable, Codable, Sendable {
         self.motionFallback = motionFallback
     }
 
-    /// The factory/persisted fallback: a cut, so upgraded installs keep the
-    /// exact pre-S09 Take behavior until the user picks a transition.
+    /// New projects and documents without a transition use a short dissolve.
     static let `default` = SceneTransition()
     var hasStingerMedia: Bool { stingerBookmarkData != nil || stingerAssetIdentifier != nil }
     mutating func clearStingerMedia() {
@@ -114,7 +113,7 @@ struct SceneTransition: Hashable, Codable, Sendable {
     /// refinements keep loading (the established additive-wire pattern).
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        style = try container.decodeIfPresent(SceneTransitionStyle.self, forKey: .style) ?? .cut
+        style = try container.decodeIfPresent(SceneTransitionStyle.self, forKey: .style) ?? Self.default.style
         durationSeconds = try container.decodeIfPresent(Double.self, forKey: .durationSeconds) ?? 0.35
         direction = try container.decodeIfPresent(TransitionDirection.self, forKey: .direction) ?? .right
         dipColorHex = try container.decodeIfPresent(String.self, forKey: .dipColorHex) ?? "#000000"

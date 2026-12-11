@@ -45,11 +45,7 @@ final class SyphonSourceCapture: ObservableObject {
     let frames = LatestScreenFrame()
 
     #if canImport(Syphon)
-    private var client: SyphonMetalClient?
-    private var ciContext: CIContext?
-    private var pixelPool: CVPixelBufferPool?
-    private var poolWidth = 0
-    private var poolHeight = 0
+    private var receiver: SyphonOffMainReceiver?
     #endif
 
     /// Connects to the live server matching `payload`'s identity and starts
@@ -68,26 +64,13 @@ final class SyphonSourceCapture: ObservableObject {
             errorMessage = "Syphon needs a Metal-capable GPU, which this Mac doesn't provide."
             return true
         }
-        let client = SyphonMetalClient(
-            serverDescription: description,
-            device: device,
-            options: nil
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.pullFrame()
-            }
-        }
-        guard client.isValid else {
+        let receiver = SyphonOffMainReceiver(device: device, frames: frames)
+        guard receiver.start(serverDescription: description) else {
             errorMessage = "Could not connect to the Syphon server \"\(payload.displayTitle)\". It may have just quit — capture retries automatically."
             return true
         }
-        ciContext = CIContext(mtlDevice: device, options: [
-            .workingColorSpace: NSNull(),
-            .cacheIntermediates: false,
-        ])
-        self.client = client
+        self.receiver = receiver
         isCapturing = true
-        pullFrame()
         return true
         #else
         errorMessage = "This build doesn't include Syphon support."
@@ -99,64 +82,14 @@ final class SyphonSourceCapture: ObservableObject {
     /// serves stale pixels (the renderer's documented paint-nothing fallback).
     func stop() {
         #if canImport(Syphon)
-        client?.stop()
-        client = nil
-        ciContext = nil
+        receiver?.stop()
+        receiver = nil
         #endif
         frames.clear()
         isCapturing = false
     }
 
     #if canImport(Syphon)
-    /// Pulls the server's newest frame into the holder. Called (on the main
-    /// actor) from the client's new-frame handler; a nil frame keeps the
-    /// previous pixels, matching the screen captures' latest-frame semantics.
-    private func pullFrame() {
-        guard let client, let ciContext,
-              let texture = client.newFrameImage() else { return }
-        let width = texture.width
-        let height = texture.height
-        guard width > 1, height > 1,
-              let buffer = pixelBuffer(width: width, height: height) else { return }
-        let bounds = CGRect(x: 0, y: 0, width: width, height: height)
-        guard let textureImage = CIImage(mtlTexture: texture,
-                                         options: [.colorSpace: NSNull()]) else { return }
-        let image = textureImage
-            .transformed(by: CGAffineTransform(scaleX: 1, y: -1)
-                .translatedBy(x: 0, y: -CGFloat(height)))
-        ciContext.render(image, to: buffer, bounds: bounds,
-                         colorSpace: CGColorSpaceCreateDeviceRGB())
-        frames.store(buffer)
-    }
-
-    /// A pooled BGRA buffer of the frame's size (the pool is re-created when
-    /// the server starts publishing a new size). IOSurface-backed and
-    /// Metal-compatible, matching the compositor's buffers.
-    private func pixelBuffer(width: Int, height: Int) -> CVPixelBuffer? {
-        if pixelPool == nil || poolWidth != width || poolHeight != height {
-            let attributes: [String: Any] = [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-                kCVPixelBufferWidthKey as String: width,
-                kCVPixelBufferHeightKey as String: height,
-                kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
-                kCVPixelBufferMetalCompatibilityKey as String: true,
-            ]
-            var pool: CVPixelBufferPool?
-            guard CVPixelBufferPoolCreate(
-                kCFAllocatorDefault, nil, attributes as CFDictionary, &pool
-            ) == kCVReturnSuccess else { return nil }
-            pixelPool = pool
-            poolWidth = width
-            poolHeight = height
-        }
-        guard let pixelPool else { return nil }
-        var buffer: CVPixelBuffer?
-        guard CVPixelBufferPoolCreatePixelBuffer(
-            kCFAllocatorDefault, pixelPool, &buffer
-        ) == kCVReturnSuccess else { return nil }
-        return buffer
-    }
-
     /// The raw server description for the live server answering to
     /// `payload`'s persisted identity (server name + app name; the volatile
     /// instance UUID deliberately ignored so app relaunches re-match).
@@ -171,3 +104,98 @@ final class SyphonSourceCapture: ObservableObject {
     }
     #endif
 }
+
+#if canImport(Syphon)
+/// Owns SyphonMetalClient texture pulling and Metal/CI rendering on a dedicated
+/// serial queue off `@MainActor`, preventing 60–120 fps GPU work from stalling UI.
+private final class SyphonOffMainReceiver: @unchecked Sendable {
+    private static let sharedContext: CIContext? = {
+        guard let device = MTLCreateSystemDefaultDevice() else { return nil }
+        return CIContext(mtlDevice: device, options: [.workingColorSpace: NSNull(), .cacheIntermediates: false])
+    }()
+    private let queue = DispatchQueue(label: "com.joeblau.StreamMac.syphon", qos: .userInteractive)
+    private let device: MTLDevice
+    private let frames: LatestScreenFrame
+    private var client: SyphonMetalClient?
+    private var pixelPool: CVPixelBufferPool?
+    private var poolWidth = 0
+    private var poolHeight = 0
+    private var stopped = false
+
+    init(device: MTLDevice, frames: LatestScreenFrame) {
+        self.device = device
+        self.frames = frames
+    }
+
+    func start(serverDescription: [String: any NSCoding]) -> Bool {
+        let client = SyphonMetalClient(
+            serverDescription: serverDescription,
+            device: device,
+            options: nil
+        ) { [weak self] _ in
+            self?.schedulePull()
+        }
+        guard client.isValid else { return false }
+        queue.sync {
+            self.client = client
+            self.stopped = false
+        }
+        schedulePull()
+        return true
+    }
+
+    func stop() {
+        queue.sync {
+            stopped = true
+            client?.stop()
+            client = nil
+            pixelPool = nil
+        }
+    }
+
+    private func schedulePull() {
+        queue.async { [weak self] in
+            autoreleasepool {
+                self?.pullFrameLocked()
+            }
+        }
+    }
+
+    private func pullFrameLocked() {
+        guard !stopped, let client, let ciContext = Self.sharedContext,
+              let texture = client.newFrameImage() else { return }
+        let width = texture.width
+        let height = texture.height
+        guard width > 1, height > 1,
+              let buffer = pixelBufferLocked(width: width, height: height) else { return }
+        let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+        guard let textureImage = CIImage(mtlTexture: texture, options: [.colorSpace: NSNull()]) else { return }
+        let image = textureImage
+            .transformed(by: CGAffineTransform(scaleX: 1, y: -1)
+                .translatedBy(x: 0, y: -CGFloat(height)))
+        ciContext.render(image, to: buffer, bounds: bounds, colorSpace: CGColorSpaceCreateDeviceRGB())
+        frames.store(buffer)
+    }
+
+    private func pixelBufferLocked(width: Int, height: Int) -> CVPixelBuffer? {
+        if pixelPool == nil || poolWidth != width || poolHeight != height {
+            let attributes: [String: Any] = [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
+                kCVPixelBufferMetalCompatibilityKey as String: true,
+            ]
+            var pool: CVPixelBufferPool?
+            guard CVPixelBufferPoolCreate(kCFAllocatorDefault, nil, attributes as CFDictionary, &pool) == kCVReturnSuccess else { return nil }
+            pixelPool = pool
+            poolWidth = width
+            poolHeight = height
+        }
+        guard let pixelPool else { return nil }
+        var buffer: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pixelPool, &buffer) == kCVReturnSuccess else { return nil }
+        return buffer
+    }
+}
+#endif

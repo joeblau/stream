@@ -64,7 +64,8 @@ final class DestinationSharedEncoder: @unchecked Sendable {
     private let prefersHardwareEncoder: Bool
     private var completesAcceptedVideo = false
     private let bank: RawVideoResourceBank
-    private let context = CIContext(options: [.cacheIntermediates: false])
+    private static let sharedContext = CIContext(options: [.cacheIntermediates: false])
+    private let context = DestinationSharedEncoder.sharedContext
     private var converter: AVAudioConverter?
     private var audioFormat: AVAudioFormat?
     private var audioDescription: CMAudioFormatDescription?

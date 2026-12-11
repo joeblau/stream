@@ -152,7 +152,9 @@ public struct AudioRingBuffer: Sendable {
     }
 
     private func slot(_ position: Int64, channel: Int) -> Int {
-        Int(position % Int64(capacityFrames)) * 2 + channel
+        let cap = Int64(capacityFrames)
+        let rem = position % cap
+        return Int(rem >= 0 ? rem : rem + cap) * 2 + channel
     }
 
     private mutating func nanFill(from: Int64, to: Int64) {

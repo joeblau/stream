@@ -39,7 +39,7 @@ struct SecondaryCanvasPanelView: View {
                 Text("Playback, timers and PDF pages are shared. Drag here to keep independent geometry; Follow Program restores linked geometry.")
                     .font(.caption).foregroundStyle(.secondary)
                 HStack(spacing: 12) {
-                    PreviewView(image: controller.secondaryPreviewImage, label: "SECONDARY PREVIEW",
+                    PreviewView(frames: controller.monitorFrames, channel: .secondaryPreview, label: "SECONDARY PREVIEW",
                         accent: dispatcher.state.hasPendingStagedEdits ? .yellow : .secondary,
                         isHighlighted: dispatcher.state.hasPendingStagedEdits,
                         placeholder: controller.isPreviewing ? "Waiting for secondary layout…" : "Preview off",
@@ -49,7 +49,7 @@ struct SecondaryCanvasPanelView: View {
                             if showGuides { safeZone(layout.safeZone, rect: rect).allowsHitTesting(false) }
                         }
                     }
-                    PreviewView(image: controller.secondaryProgramImage, label: "SECONDARY PROGRAM",
+                    PreviewView(frames: controller.monitorFrames, channel: .secondaryProgram, label: "SECONDARY PROGRAM",
                         accent: dispatcher.state.stream.isLive ? .red : .secondary,
                         isHighlighted: dispatcher.state.stream.isLive,
                         placeholder: controller.isPreviewing ? "Take a secondary layout to Program" : "Preview off",

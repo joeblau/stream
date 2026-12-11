@@ -135,6 +135,7 @@ enum StudioCommand: Equatable, Sendable {
     /// Adds a layer of a renderable kind (camera/screen today) at the FRONT
     /// of the z-order, bound to the matching project source when one exists.
     case addLayer(LayerPayload, in: SceneID?)
+    case insertSceneLayer(LayerPayload, sourceID: SourceDefinitionID?, in: SceneID)
     case removeLayer(LayerID, in: SceneID?)
     /// Copies the layer (new stable ID, unlocked) directly in front of it.
     case duplicateLayer(LayerID, in: SceneID?)
@@ -143,6 +144,7 @@ enum StudioCommand: Equatable, Sendable {
     /// Moves a layer to `toIndex` in the back-to-front array (index as
     /// counted AFTER removing the layer) and reassigns its group — a drag
     /// onto an ungrouped row passes nil, onto a group's row its GroupID.
+    case reorderSceneLayer(LayerID, onto: LayerID, in: SceneID)
     case moveLayer(LayerID, toIndex: Int, group: GroupID?, in: SceneID?)
     /// Creates a group from the given layers, moved adjacent at the position
     /// of their frontmost member.
@@ -601,6 +603,7 @@ enum StudioCommand: Equatable, Sendable {
     case selectPreviousComment
     case selectNextComment
     case showSelectedComment
+    case showLastComment
     case hideComment
 
     // S12 (issue #75): undo/redo of scene edits. These restore SNAPSHOTS of
@@ -661,13 +664,13 @@ enum StudioCommand: Equatable, Sendable {
         case .setLayerTransform: return "Move Layer"
         case .setLayerEffects: return "Layer Effects"
         case .setLayerAudio: return "Layer Audio"
-        case .addLayer(let payload, _): return "Add \(payload.displayName) Layer"
+        case .addLayer(let payload, _), .insertSceneLayer(let payload, _, _): return "Add \(payload.displayName) Layer"
         case .removeLayer: return "Remove Layer"
         case .duplicateLayer: return "Duplicate Layer"
         case .renameLayer: return "Rename Layer"
         case .setLayerLocked(let id, let locked, _):
             return "\(locked ? "Lock" : "Unlock") Layer \(id)"
-        case .moveLayer: return "Reorder Layer"
+        case .moveLayer, .reorderSceneLayer: return "Reorder Layer"
         case .groupLayers: return "Group Layers"
         case .ungroupLayers: return "Ungroup Layers"
         case .renameGroup: return "Rename Group"
@@ -825,6 +828,7 @@ enum StudioCommand: Equatable, Sendable {
             return "\(on ? "Enable" : "Disable") Direct-Live Editing"
         case .selectPreviousComment: return "Previous Queued Comment"
         case .selectNextComment: return "Next Queued Comment"
+        case .showLastComment: return "Show Last Comment"
         case .showSelectedComment: return "Show Selected Comment"
         case .hideComment: return "Hide Comment"
         case .undo: return "Undo"
@@ -1086,6 +1090,9 @@ final class StudioCommandDispatcher: ObservableObject {
     let macros: ShowMacroController
     private var executingMacroStep = false
     let lutLibrary = LUTLibraryController()
+    private var lastLUTIDs: Set<AssetID>?
+    private var refreshScheduled = false
+    private var cachedWindowNumbers: (expiresAt: TimeInterval, ids: Set<UInt32>)?
 
     /// A11 (issue #123): the hosted Audio Units running in one channel's FX
     /// graph, keyed by chain-slot ID (passthrough to the controller — the
@@ -1200,15 +1207,14 @@ final class StudioCommandDispatcher: ObservableObject {
             .store(in: &cancellables)
 
         // External changes (publisher events, the recording writer finishing,
-        // scene edits) never pass through `execute`, so observe the stores
-        // directly. `objectWillChange` fires in willSet — the Task hop lands
-        // post-set, so the snapshot reads current values. G06: the deck store
-        // and asset library join the merge so PDF section views reading
-        // `dispatcher.pdfDecks` / `dispatcher.assetLibrary` refresh with the
-        // dispatcher's own published state.
+        // Coalesce burst mutations from all stores into one MainActor refresh,
+        // and avoid forcing `objectWillChange` when `controller` publishes frames
+        // that leave `StudioState` unchanged.
+        controller.objectWillChange
+            .sink { [weak self] _ in self?.scheduleRefreshState(notifyOnUnchanged: false) }
+            .store(in: &cancellables)
         Publishers.Merge(
-            Publishers.Merge4(
-                controller.objectWillChange,
+            Publishers.Merge3(
                 sceneStore.objectWillChange,
                 session.objectWillChange,
                 recorder.objectWillChange),
@@ -1217,21 +1223,31 @@ final class StudioCommandDispatcher: ObservableObject {
                 annotations.objectWillChange,
                 pdfDecks.objectWillChange,
                 assetLibrary.objectWillChange))
-            .sink { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.refreshState()
-                }
-            }
+            .sink { [weak self] _ in self?.scheduleRefreshState(notifyOnUnchanged: true) }
             .store(in: &cancellables)
         observeControllerTransport()
         Publishers.Merge(soundboard.objectWillChange, controller.capturePool.objectWillChange)
-            .sink { [weak self] _ in Task { @MainActor [weak self] in self?.refreshState() } }
+            .sink { [weak self] _ in self?.scheduleRefreshState(notifyOnUnchanged: true) }
             .store(in: &cancellables)
         // Saved source bindings remain visible while capture is idle. Device
         // hotplug must refresh their selection availability even without frames.
         controller.deviceMonitor.objectWillChange
             .sink { [weak self] _ in Task { @MainActor [weak self] in self?.objectWillChange.send() } }
             .store(in: &cancellables)
+    }
+
+    private var refreshNotifyPending = false
+    private func scheduleRefreshState(notifyOnUnchanged: Bool) {
+        if notifyOnUnchanged { refreshNotifyPending = true }
+        guard !refreshScheduled else { return }
+        refreshScheduled = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let forceNotify = self.refreshNotifyPending
+            self.refreshScheduled = false
+            self.refreshNotifyPending = false
+            self.refreshState(notifyIfUnchanged: forceNotify)
+        }
     }
 
     func observeControllerTransport() {
@@ -1251,11 +1267,50 @@ final class StudioCommandDispatcher: ObservableObject {
         // require a fresh explicit press, not a newly resolved replacement lease.
         return includeMacros ? actions : actions.filter { !controllerAuthorityRequired(for: $0.command) }
     }
+    private lazy var deckThumbnailWorker = SceneThumbnailWorker()
+
+    func releaseDeckMonitor() { controller.updateDeckProgramMonitor(needed: false) }
+
+    func sceneKeyImages(for ids: Set<UUID>) async -> [String: Data] {
+        controller.updateDeckProgramMonitor(needed: previewProgram.programScene.map { ids.contains($0.id.rawValue) } == true)
+        var scenes = SceneGraph.index(sceneStore.scenes)
+        if let staged = previewProgram.stagedScene { scenes[staged.id] = staged }
+        if let program = previewProgram.programScene { scenes[program.id] = program }
+        return await deckThumbnailWorker.deckImages(ids: ids, programID: previewProgram.programScene?.id,
+            programImage: controller.programImage, scenes: scenes, canvas: controller.activeProfile.canvasSize,
+            frames: controller.sceneThumbnailFrames(), overlays: ProjectOverlayStore.shared.snapshot(), payloads: SourcePayloadStore.shared.snapshot())
+    }
+
     func controllerOverlays() -> [LayerNode] { sceneStore.overlays }
+    func controllerExistingLayerIDs() -> Set<LayerID> {
+        var ids = Set(sceneStore.overlays.map(\.id))
+        for scene in sceneStore.scenes {
+            for layer in scene.layers { ids.insert(layer.id) }
+        }
+        if let staged = previewProgram.stagedScene {
+            for layer in staged.layers { ids.insert(layer.id) }
+        }
+        if let program = previewProgram.programScene {
+            for layer in program.layers { ids.insert(layer.id) }
+        }
+        return ids
+    }
     func bindChatCoordinator(_ coordinator: StudioChatCoordinator) {
         chatCoordinator = coordinator
         interactions.bind(chat: coordinator)
-        chatObservation = coordinator.objectWillChange.sink { [weak self] _ in Task { @MainActor [weak self] in self?.refreshState() } }
+        var lastSnapshot = controllerChatSnapshot()
+        var lastHasComment = coordinator.queue.lastComment != nil
+        chatObservation = coordinator.objectWillChange.sink { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let currentSnapshot = self.controllerChatSnapshot()
+                let hasComment = self.chatCoordinator?.queue.lastComment != nil
+                guard currentSnapshot != lastSnapshot || hasComment != lastHasComment else { return }
+                lastSnapshot = currentSnapshot
+                lastHasComment = hasComment
+                self.scheduleRefreshState(notifyOnUnchanged: false)
+            }
+        }
         refreshState()
     }
     func bindInterviewManager(_ manager: NativeInterviewManager) {
@@ -1325,8 +1380,26 @@ final class StudioCommandDispatcher: ObservableObject {
         return result
     }
     func controllerValueSnapshot() -> [String: Double] {
-        var result: [String: Double] = [:]
-        for target in controllerTargets() where target.kind == .value { result[target.id] = target.normalizedValue }
+        // Compute normalized audio levels directly without rebuilding the full
+        // command catalog via `controllerTargets()`.
+        var result: [String: Double] = [
+            "audio.microphone.gain": max(0, min(2, state.micVolume)) / 2
+        ]
+        for bus in [AudioBus.program, .monitor, .aux] {
+            result["audio.bus.\(bus.rawValue).gain"] = max(0, min(2, state.mixer.busGains[bus.rawValue] ?? 1)) / 2
+        }
+        for source in sceneStore.sources where source.payload.isMedia {
+            let channel = AudioChannelID.media(source.id)
+            result["media.\(source.id.rawValue.uuidString).gain"] = max(0, min(2, state.mixer.channelVolumes[channel.label] ?? 1)) / 2
+        }
+        for pad in soundboardStore.pads {
+            let channel = AudioChannelID.media(pad.id)
+            result["sound.\(pad.id.rawValue.uuidString).gain"] = max(0, min(2, state.mixer.channelVolumes[channel.label] ?? pad.volume)) / 2
+        }
+        for playlist in soundboardStore.playlists {
+            let channel = AudioChannelID.media(playlist.id)
+            result["playlist.\(playlist.id.rawValue.uuidString).gain"] = max(0, min(2, state.mixer.channelVolumes[channel.label] ?? playlist.volume)) / 2
+        }
         return result
     }
     func controllerMuteSnapshot() -> [String: Bool] {
@@ -1352,18 +1425,29 @@ final class StudioCommandDispatcher: ObservableObject {
         Dictionary(uniqueKeysWithValues: soundboardStore.pads.map { ("sound.\($0.id.rawValue.uuidString)", $0.loops) })
     }
     func controllerEffectsBypassedSnapshot() -> [String: Bool] {
+        // Read FX bypass flags directly from `state` without rebuilding the full
+        // command catalog via `catalogueActions()`.
         var result: [String: Bool] = [:]
-        for action in catalogueActions() where action.id.hasSuffix(".bypass") {
-            guard case .setChannelFXChain(let channel, let next) = action.command else { continue }
+        func record(prefix: String, channel: AudioChannelID) {
             let current = state.fxChain(forLabel: channel.label)
-            // A toggle has exactly one changed section/slot; its next enabled
-            // flag is the current bypass state, including hosted Audio Units.
-            if current.highPass.isEnabled != next.highPass.isEnabled { result[action.id] = !current.highPass.isEnabled }
-            else if current.noiseGate.isEnabled != next.noiseGate.isEnabled { result[action.id] = !current.noiseGate.isEnabled }
-            else if current.equalizer.isEnabled != next.equalizer.isEnabled { result[action.id] = !current.equalizer.isEnabled }
-            else if current.compressor.isEnabled != next.compressor.isEnabled { result[action.id] = !current.compressor.isEnabled }
-            else if current.limiter.isEnabled != next.limiter.isEnabled { result[action.id] = !current.limiter.isEnabled }
-            else if let slot = current.audioUnits.first(where: { old in next.audioUnits.contains { $0.id == old.id && $0.isEnabled != old.isEnabled } }) { result[action.id] = !slot.isEnabled }
+            result["\(prefix).effects.highPass.bypass"] = !current.highPass.isEnabled
+            result["\(prefix).effects.noiseGate.bypass"] = !current.noiseGate.isEnabled
+            result["\(prefix).effects.equalizer.bypass"] = !current.equalizer.isEnabled
+            result["\(prefix).effects.compressor.bypass"] = !current.compressor.isEnabled
+            result["\(prefix).effects.limiter.bypass"] = !current.limiter.isEnabled
+            for slot in current.audioUnits {
+                result["\(prefix).au.\(slot.id.uuidString).bypass"] = !slot.isEnabled
+            }
+        }
+        record(prefix: "audio.microphone", channel: .microphone(deviceUID: nil))
+        for source in sceneStore.sources where source.payload.isMedia {
+            record(prefix: "media.\(source.id.rawValue.uuidString)", channel: .media(source.id))
+        }
+        for pad in soundboardStore.pads {
+            record(prefix: "sound.\(pad.id.rawValue.uuidString)", channel: .media(pad.id))
+        }
+        for playlist in soundboardStore.playlists {
+            record(prefix: "playlist.\(playlist.id.rawValue.uuidString)", channel: .media(playlist.id))
         }
         return result
     }
@@ -1408,8 +1492,18 @@ final class StudioCommandDispatcher: ObservableObject {
             case .window:
                 if let raw = screen.targetIdentifier {
                     guard let window = UInt32(raw) else { return .invalidTarget("That saved window identifier is invalid. Relink the source first.") }
-                    if let windows = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String: Any]],
-                       !windows.contains(where: { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == window }) {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    let ids: Set<UInt32>?
+                    if let cached = cachedWindowNumbers, now < cached.expiresAt {
+                        ids = cached.ids
+                    } else if let windows = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String: Any]] {
+                        let parsed = Set(windows.compactMap { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value })
+                        cachedWindowNumbers = (now + 0.5, parsed)
+                        ids = parsed
+                    } else {
+                        ids = nil
+                    }
+                    if let ids, !ids.contains(window) {
                         return .unavailable("That window is no longer available. Reopen or relink it before selecting this source.")
                     }
                 }
@@ -1482,12 +1576,17 @@ final class StudioCommandDispatcher: ObservableObject {
     func controllerRecordingCountdown() -> Int { recorder.countdownRemaining }
     func controllerChatSnapshot() -> StudioControlChatState? {
         guard let chatCoordinator else { return nil }
-        let slot = chatCoordinator.selectedSlot
+        let slot = chatCoordinator.slotForShowingComment ?? chatCoordinator.selectedSlot
         let stagedLayer = previewProgram.stagedScene?.layers.first { $0.id == slot }
         let programLayer = previewProgram.programScene?.layers.first { $0.id == slot }
+        let overlay = (stagedLayer == nil && programLayer == nil) ? slot.flatMap { id in sceneStore.overlays.first { $0.id == id } } : nil
+        let stagedHidden = overlay.map { previewProgram.stagedScene?.hiddenOverlayIDs.contains($0.id) == true } ?? false
+        let programHidden = overlay.map { previewProgram.programScene?.hiddenOverlayIDs.contains($0.id) == true } ?? false
+        let stagedVisible = stagedLayer?.isVisible ?? ((overlay?.isVisible == true) && !stagedHidden)
+        let programVisible = programLayer?.isVisible ?? ((overlay?.isVisible == true) && !programHidden)
         return .init(queuedCount: chatCoordinator.queue.queue.count, selectedID: chatCoordinator.queue.selectedID,
                      featuredID: chatCoordinator.queue.featuredID, ready: availabilityError(for: .showSelectedComment) == nil,
-                     stagedVisible: stagedLayer?.isVisible == true, programVisible: programLayer?.isVisible == true)
+                     stagedVisible: stagedVisible, programVisible: programVisible)
     }
     /// Foreground automation uses the pipeline's nested-scene/source demand
     /// rules, including the proposed scene/visibility change, before capture.
@@ -1840,6 +1939,13 @@ final class StudioCommandDispatcher: ObservableObject {
             case .failure(let error): return error
             }
 
+        case .insertSceneLayer(let payload, let sourceID, let id):
+            guard let scene = sceneStore.scene(withID: id) else { return .invalidTarget("Scene no longer exists.") }
+            if let sourceID, sceneStore.source(withID: sourceID) == nil { return .invalidTarget("Source no longer exists.") }
+            if case .scene(let reference) = payload {
+                return nestedReferenceError(referencing: reference.sceneID, into: scene, in: SceneGraph.index(sceneStore.scenes))
+            }
+            return payload.isRenderable ? nil : .invalidValue("This layer type cannot be rendered.")
         case .addLayer(let payload, let sceneID):
             switch resolveStagedScene(sceneID) {
             case .failure(let error): return error
@@ -1888,6 +1994,13 @@ final class StudioCommandDispatcher: ObservableObject {
                 return nil
             case .failure(let error): return error
             }
+        case .reorderSceneLayer(let layerID, let targetID, let id):
+            let scene = previewProgram.stagedScene?.id == id ? previewProgram.stagedScene : sceneStore.scene(withID: id)
+            guard let scene, layerID != targetID, scene.layers.contains(where: { $0.id == targetID }),
+                  let layer = scene.layers.first(where: { $0.id == layerID }) else {
+                return .invalidTarget("Choose two layers in the same scene.")
+            }
+            return lockError(for: layer, in: scene)
         case .moveLayer(let layerID, let toIndex, _, let sceneID):
             switch resolveLayer(layerID, in: sceneID) {
             case .success(let (scene, index)):
@@ -2324,7 +2437,7 @@ final class StudioCommandDispatcher: ObservableObject {
             return uid.isEmpty
                 ? .invalidValue("An audio input device must be selected.") : nil
         case .setAudioInputMapping(let uid, let mapping):
-            guard session.activeSettings.audioInputs.contains(where: { $0.deviceUID == uid }) else {
+            guard session.activeSettings.audioInputs.contains(where: { $0.deviceUID == uid }) || controller.audio.devices.contains(where: { $0.uniqueID == uid }) else {
                 return .invalidTarget("Audio input \(uid) is not configured — enable it first.")
             }
             switch mapping {
@@ -2619,13 +2732,19 @@ final class StudioCommandDispatcher: ObservableObject {
             if command == .selectPreviousComment, index == 0 { return .unavailable("There is no previous queued comment.") }
             if command == .selectNextComment, index + 1 >= queue.count { return .unavailable("There is no next queued comment.") }
             return nil
-        case .showSelectedComment, .hideComment:
-            guard let chatCoordinator, let slot = chatCoordinator.selectedSlot,
-                  chatCoordinator.availableSlots.contains(where: { $0.id == slot }), let scene = previewProgram.stagedScene else {
-                return .unavailable("Create or select a comment slot in the staged scene first.")
+        case .showSelectedComment, .showLastComment, .hideComment:
+            guard let chatCoordinator, let scene = previewProgram.stagedScene else {
+                return .unavailable("Choose a scene first.")
             }
             if command == .showSelectedComment, chatCoordinator.queue.current == nil { return .unavailable("Select a queued public comment first.") }
-            return availabilityError(for: .setLayerVisibility(slot, visible: command == .showSelectedComment, in: scene.id))
+            if command == .showLastComment, chatCoordinator.queue.lastComment == nil { return .unavailable("No public comment has arrived yet.") }
+            let target = command == .hideComment ? chatCoordinator.selectedSlot : chatCoordinator.slotForShowingComment
+            guard let slot = target, chatCoordinator.availableSlots.contains(where: { $0.id == slot }) else {
+                if command == .hideComment { return .unavailable("Choose a comment slot to hide.") }
+                if let reason = chatCoordinator.alertSlotCreationError { return .unavailable(reason) }
+                return availabilityError(for: .addLayer(.text(TextSourcePayload()), in: scene.id))
+            }
+            return availabilityError(for: .setLayerVisibility(slot, visible: command != .hideComment, in: scene.id))
         case .undo:
             return undoStack.canUndo
                 ? nil : .unavailable("There is nothing to undo.")
@@ -2740,6 +2859,27 @@ final class StudioCommandDispatcher: ObservableObject {
         case .setLayerAudio(let layerID, let audio, let sceneID):
             editLayer(layerID, in: sceneID) { $0.audio = audio }
 
+        case .insertSceneLayer(let payload, let sourceID, let id):
+            let isStaged = previewProgram.stagedScene?.id == id
+            guard var scene = isStaged ? previewProgram.stagedScene : sceneStore.scene(withID: id) else { return }
+            var layer = makeLayer(payload: payload, in: scene)
+            if let sourceID, let source = sceneStore.source(withID: sourceID) {
+                layer.sourceID = source.id
+                layer.name = source.name
+                layer.payload = source.payload
+            } else if case .media(let media) = payload {
+                let name = media.fileName ?? "Media"
+                layer.sourceID = sceneStore.addSource(SourceDefinition(name: name, payload: payload)).id
+                layer.name = name
+            }
+            scene.layers.append(layer)
+            if isStaged {
+                previewProgram.applyStagedEdit(scene)
+                takeStagedIfDirectLive()
+                sceneStore.selectedLayerIDs = [layer.id]
+            } else {
+                sceneStore.update(scene)
+            }
         case .addLayer(let payload, let sceneID):
             guard case .success(let scene) = resolveStagedScene(sceneID) else { return }
             var edited = scene
@@ -2772,6 +2912,19 @@ final class StudioCommandDispatcher: ObservableObject {
             editLayer(layerID, in: sceneID) { $0.name = name }
         case .setLayerLocked(let layerID, let locked, let sceneID):
             editLayer(layerID, in: sceneID) { $0.isLocked = locked }
+        case .reorderSceneLayer(let layerID, let targetID, let id):
+            let isStaged = previewProgram.stagedScene?.id == id
+            guard var scene = isStaged ? previewProgram.stagedScene : sceneStore.scene(withID: id),
+                  let source = scene.layers.firstIndex(where: { $0.id == layerID }),
+                  let destination = scene.layers.firstIndex(where: { $0.id == targetID }) else { return }
+            let layer = scene.layers.remove(at: source)
+            scene.layers.insert(layer, at: destination)
+            if isStaged {
+                previewProgram.applyStagedEdit(scene)
+                takeStagedIfDirectLive()
+            } else {
+                sceneStore.update(scene)
+            }
         case .moveLayer(let layerID, let toIndex, let groupID, let sceneID):
             editStagedScene(sceneID) { scene in
                 guard let index = scene.layers.firstIndex(where: { $0.id == layerID }) else { return }
@@ -3080,8 +3233,11 @@ final class StudioCommandDispatcher: ObservableObject {
             session.persistAudioInputs(inputs)
         case .setAudioInputMapping(let uid, let mapping):
             var inputs = session.activeSettings.audioInputs
-            guard let index = inputs.firstIndex(where: { $0.deviceUID == uid }) else { return }
-            inputs[index].mapping = mapping
+            if let index = inputs.firstIndex(where: { $0.deviceUID == uid }) {
+                inputs[index].mapping = mapping
+            } else {
+                inputs.append(AudioInputSelection(deviceUID: uid, isEnabled: false, mapping: mapping))
+            }
             session.persistAudioInputs(inputs)
         case .relinkAudioInput(let from, let to):
             var inputs = session.activeSettings.audioInputs
@@ -3298,6 +3454,8 @@ final class StudioCommandDispatcher: ObservableObject {
         case .selectNextComment: chatCoordinator?.advance(1)
         case .showSelectedComment:
             if let id = chatCoordinator?.queue.current?.id { chatCoordinator?.show(id) }
+        case .showLastComment:
+            if let id = chatCoordinator?.queue.lastComment?.id { chatCoordinator?.show(id) }
         case .hideComment: chatCoordinator?.hide()
         case .undo:
             if let snapshot = undoStack.undo() {
@@ -3360,14 +3518,17 @@ final class StudioCommandDispatcher: ObservableObject {
     private func publishStaged(transitionOverride: SceneTransition? = nil, automated: Bool = false) {
         if !automated { rundown.manualOverride() }
         let outgoingProgram = previewProgram.programScene
+        if let incoming = previewProgram.stagedScene, incoming.id != outgoingProgram?.id {
+            // Arm before publishing so the first render update sees this Take.
+            transitions.handleTake(targetSceneID: incoming.id,
+                transition: transitionOverride ?? incoming.transition ?? sceneStore.defaultTransition)
+        }
         guard let published = previewProgram.take() else { return }
         sceneStore.update(published)
         soundboard.syncProgramScene(published)
         restoreSceneAudioSnapshot(entering: published, previousProgramID: outgoingProgram?.id)
         applyProgramMediaBehavior(entering: published, leaving: outgoingProgram)
         if published.id != outgoingProgram?.id {
-            transitions.handleTake(targetSceneID: published.id,
-                transition: transitionOverride ?? published.transition ?? sceneStore.defaultTransition)
             ptz.recallLinkedPresets(forSceneID: published.id.rawValue)
         }
     }
@@ -3799,6 +3960,8 @@ final class StudioCommandDispatcher: ObservableObject {
     private func sceneContentLockError(for command: StudioCommand) -> StudioCommandError? {
         let sceneID: SceneID?
         switch command {
+        case .insertSceneLayer(_, _, let id), .reorderSceneLayer(_, _, let id):
+            sceneID = id
         case .updateScene(let scene):
             sceneID = scene.id
         case .setSecondaryCanvas(_, let id):
@@ -3990,23 +4153,26 @@ final class StudioCommandDispatcher: ObservableObject {
 
     // MARK: State snapshot
 
-    private func refreshState() {
+    private func refreshState(notifyIfUnchanged: Bool = false) {
         let staged = previewProgram.stagedScene
         let effects = sceneStore.sources.compactMap(\.effectDefaults)
             + sceneStore.effectPresets.map(\.effects)
             + (sceneStore.scenes.flatMap(\.layers) + sceneStore.overlays
                + (staged?.layers ?? []) + (previewProgram.programScene?.layers ?? [])).compactMap(\.effectOverrides)
         let lutIDs = Set(effects.compactMap { $0.lut.assetID })
-        let usedSites = Set(lutIDs.map { "lut/\($0)" })
-        for site in assetLibrary.usage.keys where site.hasPrefix("lut/") && !usedSites.contains(site) {
-            assetLibrary.clearUsage(site: site)
+        if lutIDs != lastLUTIDs {
+            lastLUTIDs = lutIDs
+            let usedSites = Set(lutIDs.map { "lut/\($0)" })
+            for site in assetLibrary.usage.keys where site.hasPrefix("lut/") && !usedSites.contains(site) {
+                assetLibrary.clearUsage(site: site)
+            }
+            for id in lutIDs {
+                let site = "lut/\(id)"
+                if assetLibrary.usage[site]?.contains(id) != true { assetLibrary.noteUsage(of: id, from: site) }
+            }
+            lutLibrary.sync(ids: lutIDs, library: assetLibrary)
         }
-        for id in lutIDs {
-            let site = "lut/\(id)"
-            if assetLibrary.usage[site]?.contains(id) != true { assetLibrary.noteUsage(of: id, from: site) }
-        }
-        lutLibrary.sync(ids: lutIDs, library: assetLibrary)
-        state = StudioState(
+        let nextState = StudioState(
             stream: controller.streamState,
             preview: controller.previewState,
             recording: recorder.state,
@@ -4047,6 +4213,11 @@ final class StudioCommandDispatcher: ObservableObject {
             redoLabel: undoStack.redoLabel,
             annotations: annotations.uiState(stagedSceneID: staged?.id),
             interview: interviewManager?.state ?? .init())
+        if nextState != state {
+            state = nextState
+        } else if notifyIfUnchanged {
+            objectWillChange.send()
+        }
         registerMediaMixerChannels()
         registerAppAudioMixerChannels()
         registerBrowserAudioMixerChannel()
@@ -4238,8 +4409,8 @@ private extension StudioCommand {
              .addSceneFolder, .renameSceneFolder, .deleteSceneFolder,
              .setSceneLocked,
              .bindLayerSource, .setLayerVisibility, .setLayerTransform, .setLayerEffects, .setLayerAudio,
-             .addLayer, .removeLayer, .duplicateLayer, .renameLayer, .setLayerLocked,
-             .moveLayer, .groupLayers, .ungroupLayers, .renameGroup,
+             .addLayer, .insertSceneLayer, .removeLayer, .duplicateLayer, .renameLayer, .setLayerLocked,
+             .moveLayer, .reorderSceneLayer, .groupLayers, .ungroupLayers, .renameGroup,
              .setGroupVisibility, .setGroupLocked,
              .alignLayers, .distributeLayers,
              .addOverlay, .removeOverlay, .renameOverlay, .setOverlayVisibility,
@@ -4271,7 +4442,7 @@ private extension StudioCommand {
              .setChannelAudioDelay, .setSourceVideoDelay, .setDucking,
              .mediaPlay, .mediaPause, .mediaStop, .mediaRestart, .mediaSeek,
              .setDynamicOverlayTransport, .setOverlayDynamicTransport,
-             .selectPreviousComment, .selectNextComment, .showSelectedComment, .hideComment,
+             .selectPreviousComment, .selectNextComment, .showSelectedComment, .showLastComment, .hideComment,
              .pdfNextPage, .pdfPreviousPage, .pdfGoToPage, .pdfSetFraming,
              .addSoundPad, .updateSoundPad, .removeSoundPad,
              .triggerSoundPad, .stopSoundPad, .playSoundPad, .pauseSoundPad, .restartSoundPad, .setSoundPadLoop, .stopAllSoundEffects,

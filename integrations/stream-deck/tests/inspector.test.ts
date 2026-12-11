@@ -33,14 +33,16 @@ async function inspector() {
     receive(payload: object, event = "sendToPropertyInspector") { this.onmessage?.({ data: JSON.stringify({ event, payload }) }); }
   }
   const window: Record<string, any> = {};
-  const context = vm.createContext({ window, document: { getElementById: element }, Option, WebSocket: Socket, TextEncoder });
+  const heartbeats: (() => void)[] = [];
+  const context = vm.createContext({ window, document: { getElementById: element }, Option, WebSocket: Socket, TextEncoder,
+    setInterval: (callback: () => void) => heartbeats.push(callback), clearInterval: () => {} });
   vm.runInContext(await readFile("com.joeblau.stream-studio.sdPlugin/ui/command.js", "utf8"), context);
   window.connectElgatoStreamDeckSocket(12345, "key", "registerPropertyInspector", "{}",
-    JSON.stringify({ action: "com.joeblau.stream-studio.command", payload: { settings: {} } }));
+    JSON.stringify({ action: "com.joeblau.stream-studio.command", context: "key-context", payload: { settings: {} } }));
   peer!.onopen?.();
-  return { element, peer: peer!, reconnect: () => {
+  return { element, peer: peer!, heartbeat: () => heartbeats.at(-1)?.(), reconnect: () => {
     window.connectElgatoStreamDeckSocket(12345, "key", "registerPropertyInspector", "{}",
-      JSON.stringify({ action: "com.joeblau.stream-studio.command", payload: { settings: {} } }));
+      JSON.stringify({ action: "com.joeblau.stream-studio.command", context: "key-context", payload: { settings: {} } }));
     peer!.onopen?.(); return peer!;
   } };
 }
@@ -116,7 +118,7 @@ test("inspector validates numeric and UTF-8 arguments before crossing the plugin
   peer.onclose?.();
   const count = peer.sent.length; element("apply-marker").onclick?.();
   assert.equal(peer.sent.length, count);
-  assert.match(element("error").textContent, /Connect to Stream Studio/);
+  assert.match(element("error").textContent, /Open Stream/);
 });
 
 test("inspector ignores late socket callbacks after a new registration and binds display-only feedback", async () => {
@@ -126,7 +128,7 @@ test("inspector ignores late socket callbacks after a new registration and binds
   next.receive({ status: "Connected", projectID: "project", settings,
     commands: [{ id: settings.commandID, title: "Viewers", category: "Audience", kind: "feedback", available: true }] });
   peer.onclose?.(); peer.receive({ status: "Disconnected", commands: [] });
-  assert.equal(element("status").textContent, "Connected");
+  assert.equal(element("status").textContent, "Connected to Stream");
   assert.match(element("availability").textContent, /Display only/);
   assert.equal(element("command").value, settings.commandID);
   element("command").onchange?.();
@@ -179,7 +181,7 @@ test("inspector retains missing stable bindings with explicit unavailable feedba
   peer.receive({ status: "Connected", projectID: "other-project", settings, commands: [] });
   assert.match(element("availability").textContent, /current project/);
   peer.onclose?.();
-  assert.match(element("availability").textContent, /Connect to Stream Studio/);
+  assert.match(element("availability").textContent, /Open Stream/);
 });
 
 
@@ -203,7 +205,48 @@ test("inspector trusts only the fresh studio-scoped profile descriptor across pr
   assert.match(element("availability").textContent, /current project/);
   assert.equal(element("command").children.at(-1)?.disabled, true);
   peer.receive({ ...state, status: "Disconnected" });
-  assert.match(element("availability").textContent, /Connect to Stream Studio/);
+  assert.match(element("availability").textContent, /Open Stream/);
   assert.doesNotMatch(element("project").textContent, /Current show’s saved profiles/);
   assert.equal(peer.sent.length, before);
+});
+
+test("an open inspector keeps checking in so a restarted plugin can answer it", async () => {
+  const { peer, heartbeat } = await inspector();
+  const before = peer.sent.length;
+  heartbeat();
+  assert.equal(peer.sent.length, before + 1);
+  assert.deepEqual(peer.sent.at(-1).payload, { operation: "hello" });
+});
+
+test("the inspector accepts updates addressed to its key's context as well as its own UUID", async () => {
+  const { element, peer } = await inspector();
+  const deliver = (context: string, status: string) => peer.onmessage?.({ data: JSON.stringify({ event: "sendToPropertyInspector", context, payload: { status, commands: [] } }) });
+  deliver("key-context", "Open Stream");
+  assert.equal(element("status").textContent, "Stream isn’t running");
+  deliver("key", "Connected");
+  assert.equal(element("status").textContent, "Connected to Stream");
+  deliver("another-key", "Open Stream");
+  assert.equal(element("status").textContent, "Connected to Stream", "Updates for another key are ignored");
+});
+
+test("inspector clears hidden filter state on action switch, skips redundant select DOM rebuilds, and allows explicit project rebind", async () => {
+  const { element, peer, reconnect } = await inspector();
+  element("search").value = "nonexistent-filter";
+  element("resource-type").value = "destination";
+  // Switch to Run Scene in the same reused WebView.
+  const next = reconnect();
+  assert.equal(element("search").value, "");
+  assert.equal(element("resource-type").value, "");
+  const sceneCmd = { id: "scene.a.run", title: "Opening", category: "Scenes", available: true };
+  let rebuilds = 0;
+  const originalReplace = element("command").replaceChildren.bind(element("command"));
+  element("command").replaceChildren = (...children: any[]) => { ++rebuilds; originalReplace(...children); };
+  next.receive({ status: "Connected", projectID: "proj-2", settings: { commandID: sceneCmd.id, projectID: "proj-1" }, commands: [sceneCmd] });
+  assert.equal(rebuilds, 1);
+  assert.equal(element("apply-command").hidden, false);
+  // Repeating identical catalog updates must not tear down the open <select> menu.
+  next.receive({ status: "Connected", projectID: "proj-2", settings: { commandID: sceneCmd.id, projectID: "proj-1" }, commands: [sceneCmd] });
+  assert.equal(rebuilds, 1);
+  element("apply-command").onclick?.();
+  assert.deepEqual(next.sent.at(-1).payload, { operation: "bind", commandID: sceneCmd.id });
 });

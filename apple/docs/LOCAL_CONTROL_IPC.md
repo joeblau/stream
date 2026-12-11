@@ -6,9 +6,10 @@ bound specifically to **127.0.0.1:32145**. It has no HTTP interface, browser COR
 flow, LAN listener or unauthenticated command path. macOS's Network framework
 owns the listener; sandboxed builds require the network-server entitlement.
 
-Enable **Settings > Application > Enable paired local controllers**. Pair each
-client by its descriptive name. Copy the client UUID and 256-bit token from the
-pairing sheet into that client. Each token is saved in this Mac's Keychain;
+Local control is on unless **Settings › Controllers › Enable local controllers**
+is turned off. The Stream Deck plugin pairs itself (see below). Pair any other
+client by its descriptive name and copy the client UUID and 256-bit token from
+the pairing sheet into that client. Each token is saved in this Mac's Keychain;
 `local-control.clients.v1.json` contains client names/UUIDs/dates only. Credentials
 are omitted from projects and exports. Revoke disconnects that client's sessions,
 deletes its credential and cancels a macro started by its connection. Disabling
@@ -22,6 +23,32 @@ on a connection must authenticate:
 ```json
 {"version":1,"type":"authenticate","id":"<request UUID>","clientID":"<paired UUID>","token":"<64 hex characters>"}
 ```
+
+### Stream Deck automatic pairing
+
+While **Connect Stream Deck automatically** is on, an unauthenticated
+connection may instead start with `pair`:
+
+```json
+{"version":1,"type":"pair","id":"<request UUID>"}
+```
+
+Stream replies `{"type":"pairing"}` and opens
+`streamdeck://plugins/message/com.joeblau.stream-studio/pair?code=<64 hex>` in
+the running Stream Deck app, after checking it is signed by Elgato (team
+`Y93VXCB8Q5`), without activating it. Stream Deck routes the URL to the plugin.
+The plugin sends the code back on the same connection within 8 seconds:
+
+```json
+{"version":1,"type":"pair","id":"<request UUID>","code":"<64 hex>"}
+```
+
+and receives `{"type":"paired","credentials":{"clientID":"<UUID>","token":"<64 hex>"}}`,
+then authenticates normally on that connection. Codes are single-use and bound
+to the connection that asked, so a local process that asks never learns the code;
+Stream issues at most one per second. The token never appears in a URL. Stream
+reuses one client named **Stream Deck**. Turning the switch off revokes that
+client and answers `pair` with `pairingDisabled`.
 
 An `authenticated` response has the matching request ID, a new `sessionID` UUID,
 and an authoritative state snapshot. Every later request must carry that

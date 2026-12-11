@@ -61,6 +61,9 @@ final class ScreenSourceCapture: ObservableObject {
     /// Called with each screen sample buffer, hopped to the main actor. The
     /// consumer is expected to throttle; capture runs at the source's refresh.
     var onVideoSample: ((CMSampleBuffer) -> Void)?
+    /// Real-time video hand-off directly on the SCStream sample queue — no
+    /// main-actor hop — so 60 fps screen capture never stalls behind UI work.
+    var onVideoSampleOffMain: (@Sendable (CMSampleBuffer) -> Void)?
     /// Called with each app-audio or microphone sample buffer, main actor.
     var onAudioSample: ((CMSampleBuffer) -> Void)?
     /// A01 (issue #82): real-time audio hand-off that fires DIRECTLY on the
@@ -247,12 +250,18 @@ final class ScreenSourceCapture: ObservableObject {
         configuration.queueDepth = 4
         configuration.minimumFrameInterval = CMTime(value: 1, timescale: 60)
 
+        let offMainVideo = onVideoSampleOffMain
+        let hasMainVideo = onVideoSample != nil
         let offMainAudio = onAudioSampleOffMain
+        let hasMainAudio = onAudioSample != nil
         let audioDelivery = CaptureAudioDeliveryGate(); self.audioDelivery = audioDelivery
         let lifetime = CaptureSampleLifetime()
         delivery = lifetime
         let output = StreamOutputShim(
             onVideoSample: { [weak self] sample in
+                guard lifetime.isActive else { return }
+                offMainVideo?(sample.value)
+                guard hasMainVideo else { return }
                 Task { @MainActor in
                     guard lifetime.isActive else { return }
                     self?.onVideoSample?(sample.value)
@@ -261,6 +270,7 @@ final class ScreenSourceCapture: ObservableObject {
             onAudioSample: { [weak self] sample in
                 guard lifetime.isActive, let token = audioDelivery.token else { return }
                 offMainAudio?(sample.value)
+                guard hasMainAudio else { return }
                 Task { @MainActor in
                     guard lifetime.isActive, audioDelivery.accepts(token) else { return }
                     self?.onAudioSample?(sample.value)

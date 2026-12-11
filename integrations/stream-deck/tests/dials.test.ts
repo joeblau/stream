@@ -10,6 +10,7 @@ import { resolve } from "node:path";
 import { createRequire } from "node:module";
 import { build } from "esbuild";
 import type { Capability, Snapshot } from "../src/studio-client.ts";
+import { answerPairing, deepLinkFrame } from "./pairing-fixture.ts";
 const { WebSocketServer } = createRequire(import.meta.url)("ws");
 async function until(check: () => boolean) {
   for (let i = 0; i < 700; ++i) { if (check()) return; await new Promise(resolve => setTimeout(resolve, 10)); }
@@ -38,6 +39,7 @@ test("bundled Plus dials batch ticks, serialize authoritative deltas, handle mut
       while ((newline = buffer.indexOf("\n")) >= 0) {
         const request = JSON.parse(buffer.slice(0, newline)); buffer = buffer.slice(newline + 1);
         const send = (type: string, payload: object = {}) => socket.write(JSON.stringify({ version: 1, type, id: request.id, sessionID, ...payload }) + "\n");
+        if (answerPairing(request, send, url => sdPeer.send(deepLinkFrame(url)), pairing)) continue;
         if (request.type === "authenticate") send("authenticated", { snapshot: state });
         if (request.type === "subscribe") send("snapshot", { snapshot: state });
         if (request.type === "capabilities") send("capabilities", { commands, totalCommands: commands.length });
@@ -72,9 +74,8 @@ test("bundled Plus dials batch ticks, serialize authoritative deltas, handle mut
     await mkdir(resolve(directory, "bin")); await copyFile("com.joeblau.stream-studio.sdPlugin/manifest.json", resolve(directory, "manifest.json"));
     await writeFile(resolve(directory, "package.json"), '{"type":"module"}');
     await build({ entryPoints: ["src/plugin.ts"], bundle: true, platform: "node", format: "esm", target: "node24", outfile: resolve(directory, "bin/plugin.js"), banner: { js: 'import {createRequire} from "node:module"; const require = createRequire(import.meta.url);' } });
-    await writeFile(resolve(directory, "bin/keychain-helper"), `#!/usr/bin/env node\nif (process.argv[2] === "read") process.stdout.write(${JSON.stringify(JSON.stringify(pairing))});\n`, { mode: 0o755 });
     const info = { application: { version: "7.1.0", platform: "mac", platformVersion: "15.0", language: "en", font: "Arial" }, devices: ["plus-a", "plus-b"].map(id => ({ id, name: id, type: 7, size: { columns: 4, rows: 2 } })), plugin: { version: "0.1.0", uuid: "com.joeblau.stream-studio" } };
-    child = spawn(process.execPath, [resolve(directory, "bin/plugin.js"), "-port", String(sd.address().port), "-pluginUUID", "fixture", "-registerEvent", "registerPlugin", "-info", JSON.stringify(info)], { cwd: directory, stdio: ["ignore", "pipe", "pipe"] });
+    child = spawn(process.execPath, [resolve(directory, "bin/plugin.js"), "-port", String(sd.address().port), "-pluginUUID", "fixture", "-registerEvent", "registerPlugin", "-info", JSON.stringify(info)], { cwd: directory, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, STREAM_STUDIO_PORT: String(pairing.port) } });
     child.stdout?.on("data", data => { output += data.toString(); }); child.stderr?.on("data", data => { output += data.toString(); });
     await until(() => received.some(message => message.event === "registerPlugin"));
     send("willAppear", "dial-a"); send("willAppear", "dial-b"); send("willAppear", "selector"); send("willAppear", "selector-overlay");

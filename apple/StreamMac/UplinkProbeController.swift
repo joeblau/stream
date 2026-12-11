@@ -42,11 +42,13 @@ final class UplinkProbeController: ObservableObject {
                     }
                 }
                 guard let self, self.generation == generation, !Task.isCancelled else { return }
+                self.session = nil
                 self.result = measured
                 self.isRunning = false
                 onMeasurement(measured.megabitsPerSecond)
             } catch {
                 guard let self, self.generation == generation else { return }
+                self.session = nil
                 self.isRunning = false
                 self.error = Task.isCancelled ? "Uplink test canceled." :
                     "The short uplink test did not complete. Check connectivity and try again. No new measurement was saved."

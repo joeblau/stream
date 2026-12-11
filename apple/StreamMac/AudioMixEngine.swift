@@ -606,13 +606,15 @@ actor AudioMixEngine {
     /// margin, or a bounded explicit capture lease, absorbs callback delivery jitter;
     /// later arrival is covered by the ring's counted-silence underrun policy.
     private func tick() {
-        let now = CMClockGetTime(CMClockGetHostTimeClock())
-        let elapsedFrames = Int64(CMTimeGetSeconds(CMTimeSubtract(now, anchor))
-                                    * Double(Self.sampleRate))
-        let safety = captureHoldbackFrames
-        while mixPosition + Int64(Self.chunkFrames) <= elapsedFrames - safety {
-            mixChunk(at: mixPosition)
-            mixPosition += Int64(Self.chunkFrames)
+        autoreleasepool {
+            let now = CMClockGetTime(CMClockGetHostTimeClock())
+            let elapsedFrames = Int64(CMTimeGetSeconds(CMTimeSubtract(now, anchor))
+                                        * Double(Self.sampleRate))
+            let safety = captureHoldbackFrames
+            while mixPosition + Int64(Self.chunkFrames) <= elapsedFrames - safety {
+                mixChunk(at: mixPosition)
+                mixPosition += Int64(Self.chunkFrames)
+            }
         }
     }
 
@@ -1356,13 +1358,16 @@ private final class AudioChannelRegistry: @unchecked Sendable {
             return (frameCount, frameCount, nil)
         }
         os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
         expireTalkbackLocked()
+        let channel = channels[id]
         let isRegisteredGuest = isGuest(id)
         let privateRecipient = talkback?.source == id ? talkback?.lease : nil
         let programAllowed = captureGate.allowed(id) && privateRecipient == nil && (!isRegisteredGuest || (guest?.channelID == id && guest?.programAllowed == true))
         let monitorAllowed = captureGate.allowed(id) && privateRecipient == nil && (!isRegisteredGuest || (guest?.channelID == id && guest?.monitorAllowed == true))
-        let result = channels[id]?.mix(at: position, frameCount: frameCount,
+        // Release the global registry lock BEFORE acquiring per-channel lock
+        // so one channel's mix/DSP never stalls unrelated audio capture threads.
+        os_unfair_lock_unlock(&lock)
+        let result = channel?.mix(at: position, frameCount: frameCount,
                      program: &program, aux: &aux, isolated: &isolated, preEffects: &preEffects,
                      monitor: &monitor, programAllowed: programAllowed,
                      contribution: &contribution, privateTalkback: privateRecipient != nil,
@@ -1523,12 +1528,26 @@ private final class ChannelIngest: @unchecked Sendable {
     /// no usable PTS append contiguously; unreadable/non-LPCM buffers drop.
     func enqueue(_ sampleBuffer: CMSampleBuffer, anchor: CMTime) {
         let observed = ProcessInfo.processInfo.systemUptime
+        let originalPTS = sampleBuffer.presentationTimeStamp
+        // Snapshot gate + insert closure under the short lock, then run DSP/AU
+        // inserts OUTSIDE the lock so the 94 Hz mixer loop is never blocked.
+        os_unfair_lock_lock(&lock)
+        let floor = captureFloor
+        let isPrivateTalkback = privateTalkback
+        let activeInsert = insert
+        os_unfair_lock_unlock(&lock)
+
+        if let floor {
+            let now = CMClockGetTime(CMClockGetHostTimeClock())
+            guard originalPTS.isNumeric, originalPTS >= floor, originalPTS <= now else { return }
+        }
+        let processed = isPrivateTalkback ? sampleBuffer : (activeInsert?(sampleBuffer) ?? sampleBuffer)
+
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
-        let originalPTS = sampleBuffer.presentationTimeStamp
-        if let captureFloor {
+        if let currentFloor = captureFloor {
             let now = CMClockGetTime(CMClockGetHostTimeClock())
-            guard originalPTS.isNumeric, originalPTS >= captureFloor, originalPTS <= now else { return }
+            guard originalPTS.isNumeric, originalPTS >= currentFloor, originalPTS <= now else { return }
         }
         lastCapturePTS = originalPTS
         if let preConverter, let pcm = preConverter.convert(sampleBuffer),
@@ -1539,7 +1558,6 @@ private final class ChannelIngest: @unchecked Sendable {
                 : preRing?.nextWritePosition ?? 0
             preRing?.write(raw, at: position)
         }
-        let processed = privateTalkback ? sampleBuffer : (insert?(sampleBuffer) ?? sampleBuffer)
         guard let pcm = converter.convert(processed),
               let samples = CanonicalAudioConverter.interleavedFloats(pcm),
               !samples.isEmpty else { return }

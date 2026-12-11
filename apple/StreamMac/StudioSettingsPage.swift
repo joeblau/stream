@@ -109,8 +109,7 @@ enum StudioSettingsPane: String, CaseIterable, Identifiable, Hashable {
 }
 
 /// The studio settings page: the list of groups on the left, the selected
-/// group's settings on the right. It covers the studio panels inside the one
-/// studio window (W01 — no second window) and closes with Done or Escape.
+/// group's settings on the right, presented in a native modal window.
 ///
 /// Draft-backed groups (video, audio, capture privacy) keep the W04 contract:
 /// edits reach the store and pipeline only through Apply. The live working
@@ -121,8 +120,49 @@ struct StudioSettingsPage: View {
     @ObservedObject var session: SettingsSession
     @ObservedObject var shortcuts: StudioShortcutController
     let chat: RestreamChat
-    /// Destinations: whether the preflight disclosure is expanded.
-    @Binding var showPreflight: Bool
+    @State private var settingsPath = NavigationPath()
+    private struct Location: Equatable {
+        let pane: StudioSettingsPane
+        let path: NavigationPath
+    }
+    @State private var previous: [Location] = []
+    @State private var next: [Location] = []
+
+    private var location: Location { Location(pane: selection, path: settingsPath) }
+    private var pathBinding: Binding<NavigationPath> {
+        Binding(get: { settingsPath }, set: { visit(Location(pane: selection, path: $0)) })
+    }
+
+    private func visit(_ destination: Location) {
+        guard location != destination else { return }
+        previous.append(location)
+        next.removeAll()
+        restore(destination)
+    }
+
+    private func restore(_ destination: Location) {
+        selection = destination.pane
+        settingsPath = destination.path
+    }
+
+    private func goBack() {
+        guard let destination = previous.popLast() else { return }
+        next.append(location)
+        restore(destination)
+    }
+
+    private func goForward() {
+        guard let destination = next.popLast() else { return }
+        previous.append(location)
+        restore(destination)
+    }
+
+    private enum Subpage: String, Hashable {
+        case camera = "Cameras", screen = "Screen Sharing", syphon = "Syphon", media = "Media"
+        case slides = "PDF and Slides", audioSources = "Application Audio", ptz = "PTZ Controls"
+        case virtualCamera = "Virtual Camera", display = "External Display", canvas = "Secondary Canvas"
+        case guestConnection = "Guest Connection", guestLayouts = "Guest Layouts"
+    }
     /// Diagnostics: whether the studio window shows its live stats strip.
     @Binding var showStatusStrip: Bool
     var onClose: () -> Void
@@ -137,16 +177,26 @@ struct StudioSettingsPage: View {
     @EnvironmentObject private var dispatcher: StudioCommandDispatcher
     @EnvironmentObject private var previewProgram: PreviewProgramModel
     @EnvironmentObject private var localControl: StudioLocalControlServer
+    /// Keyboard focus in the group list. It starts on the selected group, not
+    /// on the first row, so focus and selection never mark two rows at once.
+    @FocusState private var focusedPane: StudioSettingsPane?
 
     var body: some View {
         HStack(spacing: 0) {
             groupList
                 .frame(width: 220)
             Divider()
-            VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
                 header
-                Divider()
-                detail
+                NavigationStack(path: pathBinding) {
+                    detail.navigationDestination(for: Subpage.self) { page in
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text(page.rawValue).font(.headline).padding(.horizontal, 20).padding(.top, 12)
+                            subpage(page)
+                        }
+                        .navigationBarBackButtonHidden()
+                    }
+                }
                     .scrollContentBackground(.hidden)
                     .frame(maxWidth: selection.usesFullWidth ? .infinity : 720,
                            maxHeight: .infinity)
@@ -157,10 +207,13 @@ struct StudioSettingsPage: View {
             // W06 deep link (e.g. the first-run flow's destination step):
             // show the requested group, then consume the request.
             guard let section else { return }
-            selection = StudioSettingsPane(section)
+            visit(Location(pane: StudioSettingsPane(section), path: NavigationPath()))
             session.requestedSection = nil
         }
-        .onExitCommand { onClose() }
+        .onReceive(NotificationCenter.default.publisher(for: SettingsNavigationWindow.historyCommand)) { event in
+            if event.object as? String == "[" { goBack() } else { goForward() }
+        }
+        .onExitCommand { goBackOrClose() }
     }
 
     // MARK: - Group list
@@ -184,7 +237,13 @@ struct StudioSettingsPage: View {
             .padding(.horizontal, 10)
             .padding(.bottom, 12)
         }
-        .studioGlassNavigation()
+        // A faint fill marks the sidebar column against the detail, the way a
+        // system sidebar reads. No inset card and no second glass layer: glass
+        // stacked on the sheet's glass is what made this look nested.
+        .padding(.top, 46)
+        .background(Color.primary.opacity(0.035))
+        .defaultFocus($focusedPane, selection)
+        .onAppear { focusedPane = selection }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Settings groups")
     }
@@ -192,7 +251,11 @@ struct StudioSettingsPage: View {
     private func groupRow(_ pane: StudioSettingsPane) -> some View {
         let isSelected = pane == selection
         return Button {
-            selection = pane
+            visit(Location(pane: pane, path: NavigationPath()))
+            // A click doesn't move keyboard focus on macOS; without this the
+            // focus ring stays on whichever row had it while another is
+            // selected.
+            focusedPane = pane
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: pane.systemImage)
@@ -209,25 +272,46 @@ struct StudioSettingsPage: View {
             .background(isSelected ? Color.primary.opacity(0.12) : .clear,
                         in: RoundedRectangle(cornerRadius: 6))
             .contentShape(Rectangle())
+            // Keyboard focus draws the same rounded shape as the selection
+            // instead of a square ring around the row.
+            .contentShape(.focusEffect, RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
         .buttonStyle(.plain)
+        .focused($focusedPane, equals: pane)
         .accessibilityLabel("\(pane.title) settings")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     private var header: some View {
-        HStack {
+        HStack(spacing: 12) {
+            HStack(spacing: 0) {
+                historyButton("Go Back", symbol: "chevron.backward", action: goBack)
+                    .keyboardShortcut("[", modifiers: .command)
+                    .disabled(previous.isEmpty)
+                Divider().frame(height: 16)
+                historyButton("Go Forward", symbol: "chevron.forward", action: goForward)
+                    .keyboardShortcut("]", modifiers: .command)
+                    .disabled(next.isEmpty)
+            }
+            .studioInteractiveGlass(in: Capsule())
             Text(selection.title)
                 .studioTextStyle(.title2, weight: .semibold)
                 .accessibilityAddTraits(.isHeader)
             Spacer()
-            Button("Done", action: onClose)
-                .keyboardShortcut(.cancelAction)
-                .accessibilityLabel("Close settings")
-                .help("Return to the studio — unapplied edits stay in the draft")
         }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 12)
+        .padding(.horizontal, 12)
+        .frame(height: 48)
+    }
+
+    private func historyButton(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .frame(width: 32, height: 30)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .help(title)
     }
 
     // MARK: - Groups
@@ -262,16 +346,7 @@ struct StudioSettingsPage: View {
                 .environmentObject(dispatcher.soundboardStore)
                 .environmentObject(dispatcher.soundboard)
         case .guests:
-            TabView {
-                NativeInterviewView(manager: workspace.runtime.interviews)
-                    .tabItem { Text("Connection") }
-                GuestPreparationView(sceneStore: sceneStore,
-                                     profile: controller.activeProfile,
-                                     addToPreview: addGuestLayout,
-                                     stagedScene: { previewProgram.stagedScene })
-                    .tabItem { Text("Layouts") }
-            }
-            .padding(.top, 8)
+            subpageList([.guestConnection, .guestLayouts])
         case .macros: ShowMacroPanelView(macros: dispatcher.macros)
         case .shortcuts: keyboard
         case .diagnostics: diagnostics
@@ -283,6 +358,7 @@ struct StudioSettingsPage: View {
         SettingsView(session: session,
                      chat: chat,
                      group: group,
+                     navigationPath: pathBinding,
                      onResetLayout: onResetLayout,
                      localControl: localControl,
                      adapters: workspace.runtime.adapters,
@@ -298,64 +374,58 @@ struct StudioSettingsPage: View {
             // assigns a camera to the selected camera layer (or adds one).
             CameraSwitcherView()
             Divider()
-            Form {
-                // C01: the camera-source registry.
-                CameraSourcesSectionView()
-                // C02 (issue #77): pinned display/window/application sources.
-                ScreenSourcesSectionView()
-                // C09 (issue #163): Syphon server sources.
-                SyphonSourcesSectionView()
-                // A02 (issue #97): media file sources.
-                MediaSourcesSectionView()
-                // G06 (issue #113): PDF/slide-deck sources.
-                PDFSourceSectionView()
-                // A06 (issue #118): app/system audio-only sources.
-                AppAudioSourcesSectionView()
-                // E06 (issue #165): VISCA-over-IP PTZ targets, presets, and
-                // opt-in recall-on-Take links.
-                PTZControlSectionView()
-            }
-            .formStyle(.grouped)
+            subpageList([.camera, .screen, .syphon, .media, .slides, .audioSources, .ptz])
         }
     }
 
     private var destinations: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                DestinationManagerView(session: controller.destinations,
-                                       programProfile: controller.activeProfile)
-                DisclosureGroup("Preflight and Local Rehearsal", isExpanded: $showPreflight) {
-                    StreamPreflightView()
-                }
-                .padding(10)
-            }
-        }
+        DestinationManagerView(session: controller.destinations, programProfile: controller.activeProfile,
+                               path: pathBinding)
+    }
+
+    private func goBackOrClose() {
+        if !settingsPath.isEmpty { goBack() }
+        else { onClose() }
     }
 
     /// Device and secondary outputs that sit beside the publishing
     /// destinations.
     private var outputs: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                outputGroup("Virtual Camera") {
-                    VirtualCameraOutputView(output: controller.virtualCameraOutput)
-                }
-                outputGroup("External Display") {
-                    ExternalDisplayOutputView(output: controller.externalDisplayOutput)
-                }
-                outputGroup("Secondary Canvas") {
-                    SecondaryCanvasPanelView()
-                }
-            }
-            .padding(20)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
+        subpageList([.virtualCamera, .display, .canvas])
     }
 
-    private func outputGroup(_ title: String, @ViewBuilder content: () -> some View) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title).studioTextStyle(.headline)
-            content()
+    private func subpageList(_ pages: [Subpage]) -> some View {
+        Form {
+            Section {
+                ForEach(pages, id: \.self) { page in
+                    SettingsDrillInRow(page.rawValue) { pathBinding.wrappedValue.append(page) }
+                }
+            }
+        }.formStyle(.grouped)
+    }
+
+    @ViewBuilder private func subpage(_ page: Subpage) -> some View {
+        switch page {
+        case .guestConnection: NativeInterviewView(manager: workspace.runtime.interviews)
+        case .guestLayouts:
+            GuestPreparationView(sceneStore: sceneStore, profile: controller.activeProfile,
+                                 addToPreview: addGuestLayout, stagedScene: { previewProgram.stagedScene })
+        default:
+            Form {
+                switch page {
+                case .camera: CameraSourcesSectionView()
+                case .screen: ScreenSourcesSectionView()
+                case .syphon: SyphonSourcesSectionView()
+                case .media: MediaSourcesSectionView()
+                case .slides: PDFSourceSectionView()
+                case .audioSources: AppAudioSourcesSectionView()
+                case .ptz: PTZControlSectionView()
+                case .virtualCamera: VirtualCameraOutputView(output: controller.virtualCameraOutput)
+                case .display: ExternalDisplayOutputView(output: controller.externalDisplayOutput)
+                case .canvas: SecondaryCanvasPanelView()
+                case .guestConnection, .guestLayouts: EmptyView()
+                }
+            }.formStyle(.grouped)
         }
     }
 
@@ -366,7 +436,10 @@ struct StudioSettingsPage: View {
                     .help("Search and run any studio action (⇧⌘P)")
                 Button("Edit Keyboard Shortcuts…") { shortcuts.editorPresented = true }
             } footer: {
-                Text("The command palette and configurable shortcuts run the same commands as the studio. Global shortcuts require explicit consent in the shortcut editor.")
+                Group {
+                    Text("The command palette and configurable shortcuts run the same commands as the studio. Global shortcuts require explicit consent in the shortcut editor.")
+                }
+                .settingsSectionFooter()
             }
         }
         .formStyle(.grouped)
@@ -383,5 +456,125 @@ struct StudioSettingsPage: View {
             .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+}
+
+struct SettingsDrillInRow: View {
+    let title: String
+    let isConnected: Bool
+    let action: () -> Void
+    init(_ title: String, isConnected: Bool = false, action: @escaping () -> Void) {
+        self.title = title
+        self.isConnected = isConnected
+        self.action = action
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack {
+                Text(title)
+                Spacer()
+                if isConnected {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                            .accessibilityHidden(true)
+                        Text("Connected").foregroundStyle(.secondary)
+                    }
+                    .font(.callout)
+                }
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+extension View {
+    /// The studio sets one explicit font for the whole interface (the
+    /// Interface text size preference), which overrides a grouped form's own
+    /// typography and leaves section headers and footers the same size as
+    /// the rows. These restore the form's hierarchy at the chosen size:
+    /// headers bold, footers one step smaller.
+    func settingsSectionHeader() -> some View {
+        studioTextStyle(.headline, weight: .bold)
+    }
+
+    func settingsSectionFooter() -> some View {
+        studioTextStyle(.callout)
+    }
+}
+
+/// Presents Settings as a modal with standard AppKit window controls.
+struct StudioSettingsWindow<Content: View>: NSViewRepresentable {
+    @Binding var isPresented: Bool
+    @ViewBuilder var content: () -> Content
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeNSView(context: Context) -> NSView { NSView() }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        let coordinator = context.coordinator
+        guard isPresented else {
+            coordinator.window?.close()
+            return
+        }
+        guard coordinator.window == nil else { return }
+        let window = SettingsNavigationWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                              backing: .buffered, defer: false)
+        window.title = "Settings"
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.appearance = view.window?.effectiveAppearance ?? NSAppearance(named: .darkAqua)
+        window.isReleasedWhenClosed = false
+        window.contentViewController = NSHostingController(rootView: content())
+        window.setContentSize(NSSize(width: 900, height: 600))
+        window.center()
+        coordinator.window = window
+        coordinator.dismiss = { isPresented = false }
+        window.delegate = coordinator
+        DispatchQueue.main.async {
+            guard coordinator.window === window else { return }
+            window.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    static func dismantleNSView(_ view: NSView, coordinator: Coordinator) {
+        coordinator.dismiss = nil
+        coordinator.window?.close()
+    }
+
+    @MainActor final class Coordinator: NSObject, NSWindowDelegate {
+        var window: NSWindow?
+        var dismiss: (() -> Void)?
+
+        func windowWillClose(_ notification: Notification) {
+            if NSApp.modalWindow === window { NSApp.stopModal() }
+            window = nil
+            dismiss?()
+        }
+    }
+}
+
+
+private final class SettingsNavigationWindow: NSWindow {
+    static let historyCommand = Notification.Name("StudioSettingsHistoryCommand")
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if attachedSheet == nil, event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+           let key = event.charactersIgnoringModifiers {
+            switch key {
+            case "[", "]":
+                NotificationCenter.default.post(name: Self.historyCommand, object: key)
+                return true
+            case "w":
+                performClose(nil)
+                return true
+            default: break
+            }
+        }
+        return super.performKeyEquivalent(with: event)
     }
 }

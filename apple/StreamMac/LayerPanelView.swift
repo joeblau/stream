@@ -26,6 +26,7 @@ import UniformTypeIdentifiers
 /// (stable LayerIDs), shared with the S04 canvas so clicking a row and
 /// clicking a layer on canvas highlight the same thing.
 struct LayerPanelView: View {
+    let pickImage: () -> Void
     @EnvironmentObject private var dispatcher: StudioCommandDispatcher
     @EnvironmentObject private var previewProgram: PreviewProgramModel
     @EnvironmentObject private var sceneStore: SceneStore
@@ -83,6 +84,9 @@ struct LayerPanelView: View {
                     }
                 }
                 .listStyle(.sidebar)
+                // The outline sits on the studio's own panel surface, like
+                // the header above it and the screen beside it.
+                .scrollContentBackground(.hidden)
                 .accessibilityLabel("Layer outline")
                 Divider()
                 bottomBar
@@ -619,14 +623,10 @@ struct LayerPanelView: View {
 
     // MARK: - Bottom bar
 
+    /// The panel is a narrow column beside the screen, so the selected
+    /// layer's resolution gets its own row above the add / group actions.
     private var bottomBar: some View {
-        HStack(spacing: 12) {
-            StableLayerMenu(owner: ObjectIdentifier(dispatcher), sceneID: previewProgram.stagedScene?.id,
-                            sources: sceneStore.sources, scenes: sceneStore.scenes) {
-                addLayerMenu
-            }
-            .equatable()
-
+        VStack(spacing: 8) {
             if let scene = previewProgram.stagedScene, sceneStore.selectedLayerIDs.count == 1,
                let layer = scene.layers.first(where: { sceneStore.selectedLayerIDs.contains($0.id) }),
                layer.payload.isScreen || layer.payload.isCamera {
@@ -643,16 +643,24 @@ struct LayerPanelView: View {
                 .help("Set this layer’s frame dimensions in Program pixels.")
             }
 
-            Spacer()
+            HStack(spacing: 12) {
+                StableLayerMenu(owner: ObjectIdentifier(dispatcher), sceneID: previewProgram.stagedScene?.id,
+                                sources: sceneStore.sources, scenes: sceneStore.scenes) {
+                    addLayerMenu
+                }
+                .equatable()
 
-            Button {
-                dispatcher.execute(.groupLayers(Array(sceneStore.selectedLayerIDs), named: nil, in: nil))
-            } label: {
-                Label("Group", systemImage: "folder.badge.plus")
+                Spacer(minLength: 4)
+
+                Button {
+                    dispatcher.execute(.groupLayers(Array(sceneStore.selectedLayerIDs), named: nil, in: nil))
+                } label: {
+                    Label("Group", systemImage: "folder.badge.plus")
+                }
+                .buttonStyle(.borderless)
+                .disabled(!dispatcher.canExecute(.groupLayers(Array(sceneStore.selectedLayerIDs), named: nil, in: nil)))
+                .help("Group the selected layers")
             }
-            .buttonStyle(.borderless)
-            .disabled(!dispatcher.canExecute(.groupLayers(Array(sceneStore.selectedLayerIDs), named: nil, in: nil)))
-            .help("Group the selected layers")
         }
         .labelStyle(.titleAndIcon)
         .studioTextStyle(.callout)
@@ -716,6 +724,7 @@ struct LayerPanelView: View {
                 }
             }
             Divider()
+            Button("Image…", action: pickImage)
             // A02 (issue #97): a media layer binds a registered media
             // source (each plays independently through the pool), or
             // creates one from a user-picked video file.

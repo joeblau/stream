@@ -1,3 +1,4 @@
+import Accelerate
 import Foundation
 
 /// A09 (issue #121): one mic channel's acoustic-feedback (howl) risk, as
@@ -175,14 +176,15 @@ public final class HowlRiskDetector {
         guard energy > 1e-8 else { return 0 }
         let minLag = max(1, Self.sampleRate / 1_000)   // 1 kHz
         let maxLag = min(count / 2, Self.sampleRate / 60) // 60 Hz
-        var best: Float = 0
-        for lag in minLag...maxLag {
-            var correlation: Float = 0
-            for index in 0..<(count - lag) {
-                correlation += centered[index] * centered[index + lag]
+        let best = centered.withUnsafeBufferPointer { buffer -> Float in
+            guard let base = buffer.baseAddress else { return 0 }
+            var peak: Float = 0
+            for lag in minLag...maxLag {
+                var correlation: Float = 0
+                vDSP_dotpr(base, 1, base + lag, 1, &correlation, vDSP_Length(count - lag))
+                peak = max(peak, correlation / energy)
             }
-            let normalized = correlation / energy
-            if normalized > best { best = normalized }
+            return peak
         }
         return Double(best)
     }

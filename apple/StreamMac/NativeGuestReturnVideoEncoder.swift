@@ -49,7 +49,8 @@ final class NativeGuestReturnVideoEncoder {
     private(set) var validationSessionActive = false
     var validationDimensions: (Int, Int) { (width, height) }
     #endif
-    private let context = CIContext(options: [.cacheIntermediates: false])
+    private static let sharedContext = CIContext(options: [.cacheIntermediates: false])
+    private let context = NativeGuestReturnVideoEncoder.sharedContext
     func requestKeyframe() { forceKeyframe = true }
     func close() {
         invalidate(resetCadence: true)

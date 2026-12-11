@@ -30,6 +30,13 @@ extension StudioCommandDispatcher {
         add("studio.revert", "Revert Preview", "Studio", .revert)
         add("studio.directLive.enable", "Enable Direct Live Editing", "Studio", .setDirectLiveEditing(true))
         add("studio.directLive.disable", "Enable Preview / Program Editing", "Studio", .setDirectLiveEditing(false))
+        for (id, title, offset) in [("scene.runNext", "Next Scene", 1), ("scene.runPrevious", "Previous Scene", -1)] {
+            if let index = scenes.firstIndex(where: { $0.id == state.programSceneID }), scenes.indices.contains(index + offset) {
+                add(id, title, "Scenes", .runScene(scenes[index + offset].id))
+            } else {
+                result.append(.init(id: id, title: title, category: "Scenes", command: nil, unavailableReason: "No adjacent program scene in this direction."))
+            }
+        }
         let selectedID = state.stagedSceneID
         if let index = scenes.firstIndex(where: { $0.id == selectedID }) {
             if index + 1 < scenes.count { add("studio.scene.next", "Select Next Scene", "Scenes", .selectScene(scenes[index + 1].id)) }
@@ -224,6 +231,7 @@ extension StudioCommandDispatcher {
         // These are discoverability notices, never assignable fake commands.
         add("comments.previous", "Select Previous Queued Comment", "Comments", .selectPreviousComment)
         add("comments.next", "Select Next Queued Comment", "Comments", .selectNextComment)
+        add("comments.showLast", "Show Last Comment", "Comments", .showLastComment)
         add("comments.show", "Show Selected Comment in Preview", "Comments", .showSelectedComment)
         add("comments.hide", "Hide Comment in Preview", "Comments", .hideComment)
         add("interview.lock", "Lock Guest Room", "Guests", .interview(.lock(true)))

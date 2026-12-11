@@ -54,8 +54,17 @@ final class RawVideoResourceBank: @unchecked Sendable {
         guard result == kCVReturnSuccess, let image else {
             throw result == kCVReturnWouldExceedAllocationThreshold ? RawVideoResourceFailure.capacityOccupied : .allocationFailed
         }
-        let measurement = try RawVideoResourceCoordinator.measure(image, descriptor: descriptor)
-        guard measurement.backing <= bytesPerBuffer, measurement.queueCost == queueCostBytes else { throw RawVideoResourceFailure.invalidMeasurement }
+        // Fast path: every buffer from the admitted CVPixelBufferPool shares
+        // the probed geometry and IOSurface layout. Verify geometry & data size
+        // in O(1) without allocating a `[Plane]` array on every frame.
+        let fastMatches = CVPixelBufferGetWidth(image) == descriptor.width
+            && CVPixelBufferGetHeight(image) == descriptor.height
+            && CVPixelBufferGetPixelFormatType(image) == kCVPixelFormatType_32BGRA
+            && max(1, UInt64(CVPixelBufferGetDataSize(image))) == queueCostBytes
+        if !fastMatches {
+            let measurement = try RawVideoResourceCoordinator.measure(image, descriptor: descriptor)
+            guard measurement.backing <= bytesPerBuffer, measurement.queueCost == queueCostBytes else { throw RawVideoResourceFailure.invalidMeasurement }
+        }
         condition.lock(); let alreadyExposed = exposed; condition.unlock()
         if !alreadyExposed {
             #if STREAM_NATIVE_VALIDATION

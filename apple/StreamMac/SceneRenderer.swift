@@ -1,3 +1,4 @@
+import AppKit
 import CoreImage
 import CoreMedia
 import CoreText
@@ -152,9 +153,11 @@ final class SceneRenderer {
     /// FacecamCompositor: filter allocation at output fps is pure churn, and
     /// the PIP mask only changes when the box geometry does).
     private let roundedRectangleGenerator = CIFilter(name: "CIRoundedRectangleGenerator")
-    private var cachedMask: CIImage?
-    private var cachedMaskRect: CGRect = .null
-    private var cachedMaskRadius: CGFloat = -1
+    private struct RoundedMaskKey: Hashable {
+        let x: Int, y: Int, width: Int, height: Int, radiusTenths: Int
+    }
+    private var roundedMaskCache: [RoundedMaskKey: CIImage] = [:]
+    private var roundedMaskOrder: [RoundedMaskKey] = []
 
     /// Reused gradient generator for gradient backgrounds (S07): same
     /// per-frame filter-allocation churn rationale as the PIP mask above.
@@ -220,9 +223,18 @@ final class SceneRenderer {
         let height: Int
     }
     private var generatedCache: [GeneratedKey: CIImage] = [:]
+    private var generatedCacheOrder: [GeneratedKey] = []
     private let generatedCacheLimit = 64
     private var generatedCacheBytes = 0
     static let generatedCacheByteLimit = 64 * 1_024 * 1_024
+    private final class BrandIconStore: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cache: [String: CGImage] = [:]
+
+        func get(_ name: String) -> CGImage? { lock.withLock { cache[name] } }
+        func set(_ name: String, image: CGImage) { lock.withLock { cache[name] = image } }
+    }
+    private static let brandIcons = BrandIconStore()
     private var tickerLines: [String: CTLine] = [:]
     private let titleFonts = TitleRenderFontCache()
     private var titleFontGeneration: UInt64?
@@ -474,8 +486,7 @@ final class SceneRenderer {
             // (Stingers never reach this path — the engine renders them as
             // a base swap under the video mask — but a dissolve is the
             // honest fallback if one ever did.)
-            return to.applyingFilter("CIDissolveTransition", parameters: [
-                "inputImage": from,
+            return from.applyingFilter("CIDissolveTransition", parameters: [
                 "inputTargetImage": to,
                 "inputTime": progress
             ])
@@ -1041,7 +1052,8 @@ final class SceneRenderer {
         let scaledPadding = max(0, CGFloat(text.padding) * scale)
         var paintedText = resolvedText
         let avatar = CommentAvatarStore.shared.image(text.commentAvatarKey)
-        let avatarInset = avatar == nil ? CGFloat.zero : 64 * scale + scaledPadding
+        let hasPortrait = avatar != nil || text.commentChip?.initials != nil || text.commentChip?.platform != nil
+        let avatarInset = hasPortrait ? 64 * scale + scaledPadding : 0
         let transformWidth = max(1, layer.transform.size.width * canvas.width)
         let transformHeight = max(1, layer.transform.size.height * canvas.height)
 
@@ -1122,9 +1134,16 @@ final class SceneRenderer {
             text.alignment.rawValue, text.verticalAlignment.rawValue,
             text.boxSizing.rawValue, String(text.wraps), text.overflow.rawValue, avatar == nil ? "-" : text.commentAvatarKey ?? "-"
         ].joined(separator: "|")
-        let content = generated(key: GeneratedKey(descriptor: descriptor,
+        let chipDescriptor = text.commentChip.map { "|chip|\($0.initials ?? "")|\($0.platform ?? "")|\(text.commentHeaderUTF16Length ?? 0)" } ?? ""
+        let content = generated(key: GeneratedKey(descriptor: descriptor + chipDescriptor,
                                                   width: pixelWidth,
                                                   height: pixelHeight)) { context, rect in
+            if let chip = text.commentChip, let headerLength = text.commentHeaderUTF16Length {
+                drawCommentChip(paintedText, headerLength: headerLength, chip: chip, payload: text,
+                                font: font, avatar: avatar, avatarInset: avatarInset, padding: scaledPadding,
+                                in: rect, context: context)
+                return
+            }
             drawText(paintedText, font: font,
                      colorHex: text.colorHex,
                      backgroundColorHex: text.backgroundColorHex,
@@ -1236,12 +1255,23 @@ final class SceneRenderer {
     /// without bound.
     private func generated(key: GeneratedKey,
                            draw: (CGContext, CGRect) -> Void) -> CIImage? {
-        if let cached = generatedCache[key] { return cached }
+        if let cached = generatedCache[key] {
+            if generatedCacheOrder.last != key {
+                generatedCacheOrder.removeAll { $0 == key }
+                generatedCacheOrder.append(key)
+            }
+            return cached
+        }
         let rasterBytes = key.width * key.height * 4
-        if generatedCache.count >= generatedCacheLimit
-            || generatedCacheBytes + rasterBytes > Self.generatedCacheByteLimit {
-            generatedCache.removeAll()
-            generatedCacheBytes = 0
+        // Evict oldest entries incrementally (LRU) instead of wiping every cached
+        // static overlay at once during resize drags or ticking timers.
+        while !generatedCacheOrder.isEmpty
+            && (generatedCache.count >= generatedCacheLimit
+                || generatedCacheBytes + rasterBytes > Self.generatedCacheByteLimit) {
+            let evicted = generatedCacheOrder.removeFirst()
+            if generatedCache.removeValue(forKey: evicted) != nil {
+                generatedCacheBytes = max(0, generatedCacheBytes - evicted.width * evicted.height * 4)
+            }
         }
         let rect = CGRect(x: 0, y: 0, width: key.width, height: key.height)
         guard let context = CGContext(data: nil,
@@ -1257,6 +1287,7 @@ final class SceneRenderer {
         let image = CIImage(cgImage: cgImage)
         if rasterBytes <= Self.generatedCacheByteLimit {
             generatedCache[key] = image
+            generatedCacheOrder.append(key)
             generatedCacheBytes += rasterBytes
         }
         return image
@@ -1269,6 +1300,100 @@ final class SceneRenderer {
     /// horizontal/vertical alignment and the wrap/overflow line-break mode.
     /// The font arrives already resolved through the pinned fallback chain,
     /// so Unicode/emoji cascade deterministically.
+    private func drawCommentChip(_ string: String, headerLength: Int, chip: CommentChip,
+                                 payload: TextSourcePayload, font: CTFont, avatar: CGImage?,
+                                 avatarInset: CGFloat, padding: CGFloat, in rect: CGRect, context: CGContext) {
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: font, .foregroundColor: cgColor(payload.colorHex),
+            NSAttributedString.Key(kCTParagraphStyleAttributeName as String):
+                TextMeasurement.paragraphStyle(alignment: .leading, wraps: true, overflow: .clip)
+        ]
+        let caption = NSMutableAttributedString(string: string, attributes: attributes)
+        if headerLength > 0, let bold = CTFontCreateCopyWithSymbolicTraits(font, CTFontGetSize(font) * 0.90,
+                                                                            nil, .boldTrait, .boldTrait) {
+            caption.addAttribute(.font, value: bold, range: NSRange(location: 0, length: min(headerLength, caption.length)))
+        }
+        let setter = CTFramesetterCreateWithAttributedString(caption)
+        let maxWidth = max(1, rect.width - 2 * padding - avatarInset)
+        let measured = CTFramesetterSuggestFrameSizeWithConstraints(setter, CFRange(), nil,
+                            CGSize(width: maxWidth, height: .greatestFiniteMagnitude), nil)
+        let textWidth = min(maxWidth, ceil(measured.width) + 2)
+        let textHeight = min(rect.height - 2 * padding, ceil(measured.height) + 2)
+        guard textHeight > 0 else { return }
+        let side = max(0, min(rect.height - 2 * padding, avatarInset - padding))
+        let height = max(side, textHeight) + 2 * padding
+        let bubbleWidth = textWidth + avatarInset + 2 * padding
+        // The chip hugs its text; the layer's horizontal alignment picks the
+        // edge of the box it sits against (a pinned comment hugs the right).
+        let originX: CGFloat
+        switch payload.alignment {
+        case .leading: originX = 0
+        case .center: originX = max(0, (rect.width - bubbleWidth) / 2)
+        case .trailing: originX = max(0, rect.width - bubbleWidth)
+        }
+        let bubble = CGRect(x: originX, y: 0, width: bubbleWidth, height: height)
+        let radius = min(height / 2, padding + max(side, CTFontGetSize(font)) / 2)
+        context.setFillColor(cgColor(payload.backgroundColorHex ?? "#101010CC"))
+        context.addPath(CGPath(roundedRect: bubble, cornerWidth: radius, cornerHeight: radius, transform: nil))
+        context.fillPath()
+        if side > 0 {
+            let portrait = CGRect(x: originX + padding, y: (height - side) / 2, width: side, height: side)
+            let isStaticEmote = payload.commentAvatarKey?.hasPrefix("public-static-emote-") == true
+            if let avatar, isStaticEmote {
+                let ratio = min(side / CGFloat(avatar.width), side / CGFloat(avatar.height))
+                let w = CGFloat(avatar.width) * ratio, h = CGFloat(avatar.height) * ratio
+                context.draw(avatar, in: CGRect(x: portrait.midX - w / 2, y: portrait.midY - h / 2, width: w, height: h))
+            } else {
+                context.saveGState()
+                context.addEllipse(in: portrait)
+                context.clip()
+                context.setFillColor(cgColor("#292929"))
+                context.fill(portrait)
+                if let avatar {
+                    let ratio = max(side / CGFloat(avatar.width), side / CGFloat(avatar.height))
+                    let w = CGFloat(avatar.width) * ratio, h = CGFloat(avatar.height) * ratio
+                    context.draw(avatar, in: CGRect(x: portrait.midX - w / 2, y: portrait.midY - h / 2, width: w, height: h))
+                } else if let initials = chip.initials {
+                    drawChipInitials(initials, in: portrait, context: context)
+                }
+                context.restoreGState()
+                if let platform = chip.platform, !platform.isEmpty {
+                    let diameter = side * 0.40
+                    let badge = CGRect(x: portrait.maxX - diameter, y: portrait.minY, width: diameter, height: diameter)
+                    context.saveGState()
+                    context.addEllipse(in: badge)
+                    context.clip()
+                    context.setFillColor(cgColor("#151515"))
+                    context.fill(badge)
+                    let brands = ["youtube": "YouTube", "kick": "Kick", "twitch": "Twitch", "x": "X",
+                                  "twitter": "X", "restream": "Restream"]
+                    if let brand = brands[platform.lowercased()],
+                       let logo = Self.cachedBrandIcon(named: "Destination" + brand) {
+                        context.draw(logo, in: badge.insetBy(dx: diameter * 0.12, dy: diameter * 0.12))
+                    } else {
+                        drawChipInitials(String(platform.prefix(1)), in: badge, context: context)
+                    }
+                    context.restoreGState()
+                }
+            }
+        }
+        let textRect = CGRect(x: originX + padding + avatarInset, y: (height - textHeight) / 2,
+                              width: textWidth, height: textHeight)
+        context.textMatrix = .identity
+        CTFrameDraw(CTFramesetterCreateFrame(setter, CFRange(), CGPath(rect: textRect, transform: nil), nil), context)
+    }
+
+    private func drawChipInitials(_ initials: String, in rect: CGRect, context: CGContext) {
+        let font = CTFontCreateWithName("HelveticaNeue" as CFString, rect.height * 0.39, nil)
+        let line = CTLineCreateWithAttributedString(NSAttributedString(string: initials,
+            attributes: [.font: font, .foregroundColor: CGColor(gray: 1, alpha: 1)]))
+        let width = CTLineGetTypographicBounds(line, nil, nil, nil)
+        context.textMatrix = .identity
+        context.textPosition = CGPoint(x: rect.midX - width / 2,
+                                       y: rect.midY - (CTFontGetAscent(font) - CTFontGetDescent(font)) / 2)
+        CTLineDraw(line, context)
+    }
+
     private func drawText(_ string: String,
                           font: CTFont,
                           colorHex: String,
@@ -2226,18 +2351,34 @@ final class SceneRenderer {
         ])
     }
 
+    private static func cachedBrandIcon(named name: String) -> CGImage? {
+        if let hit = brandIcons.get(name) { return hit }
+        guard let image = NSImage(named: name)?.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+        brandIcons.set(name, image: image)
+        return image
+    }
+
     private func roundedCornerMask(radius: CGFloat, rect: CGRect) -> CIImage? {
-        if let cachedMask, cachedMaskRect == rect, cachedMaskRadius == radius {
-            return cachedMask
+        let key = RoundedMaskKey(
+            x: Int(rect.origin.x.rounded()),
+            y: Int(rect.origin.y.rounded()),
+            width: Int(rect.size.width.rounded()),
+            height: Int(rect.size.height.rounded()),
+            radiusTenths: Int((radius * 10).rounded())
+        )
+        if let cached = roundedMaskCache[key] {
+            return cached
         }
         guard let generator = roundedRectangleGenerator else { return nil }
         generator.setValue(CIVector(cgRect: rect), forKey: "inputExtent")
         generator.setValue(radius, forKey: "inputRadius")
         generator.setValue(CIColor.white, forKey: "inputColor")
         guard let mask = generator.outputImage else { return nil }
-        cachedMask = mask
-        cachedMaskRect = rect
-        cachedMaskRadius = radius
+        if roundedMaskOrder.count >= 16 {
+            roundedMaskCache.removeValue(forKey: roundedMaskOrder.removeFirst())
+        }
+        roundedMaskCache[key] = mask
+        roundedMaskOrder.append(key)
         return mask
     }
 }

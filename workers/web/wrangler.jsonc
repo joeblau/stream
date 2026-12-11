@@ -7,7 +7,7 @@
   "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
   "workers_dev": true,
   "assets": {
-    "run_worker_first": true,
+    "run_worker_first": false,
     "directory": ".open-next/assets",
     "binding": "ASSETS"
   },

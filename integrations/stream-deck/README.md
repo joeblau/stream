@@ -2,21 +2,22 @@
 
 A first-party macOS plugin for Stream Studio's version 1 [local control protocol](../../apple/docs/LOCAL_CONTROL_IPC.md). One authenticated loopback connection serves every visible action on every connected device. Commands use the studio's current capabilities and shared dispatcher; keys display state acknowledged by the studio.
 
-Requirements: macOS 14 or later, Stream Deck 7.1 or later, and a Stream Studio build with Local Control. The plugin uses the official Elgato SDK 3.0.1 and the Node 24 runtime bundled with Stream Deck. It supports keypad actions and Plus encoder actions. Device delivery and profile import acceptance are reported separately from the SDK protocol checks.
+Requirements: macOS 14 or later, Stream Deck 7.1 or later, and a Stream Studio build with automatic Stream Deck pairing. The plugin uses the official Elgato SDK 3.0.1 and the Node 24 runtime bundled with Stream Deck. It supports keypad actions and Plus encoder actions. Device delivery and profile import acceptance are reported separately from the SDK protocol checks.
 
-## Install and pair
+## Install and connect
 
-1. Build the package below, then open `dist/com.joeblau.stream-studio.streamDeckPlugin` to install it in Stream Deck.
-2. Open Stream Studio. In its Local Control panel, enable the server and pair a client named “Stream Deck.” Copy the pairing JSON while the token is visible.
-3. Drag **Stream Studio → Studio Command** onto a key. Paste the pairing JSON into its property inspector and select **Save Pairing in Keychain**.
-4. Choose a command from the live category/search selector. The key stores the command's stable ID and the current project's ID. Pairing is shared across keys and devices.
-5. Add **Open Studio** to launch or focus the native studio window using macOS Launch Services.
+1. Install the Elgato Stream Deck app. In Stream Studio, choose **Stream → Reinstall Stream Deck Plugin…** to open the bundled installer in Stream Deck. This also works for a first installation.
+2. Open Stream Studio. The plugin finds it and connects on its own; there is nothing to pair or paste.
+3. In Stream Deck, open **Keys → Stream Studio** and drag an action such as **Show Last Comment** or **Run Scene** onto a key. Fixed actions bind themselves; **Run Scene** and the music actions ask which scene or playlist.
+4. Add **Open Studio** to launch or focus the native studio window using macOS Launch Services.
 
-The pairing token is stored in macOS Keychain by a universal native helper. It is sent once per connection, through the local protocol's authentication request. Tokens are excluded from Stream Deck settings, exported profiles, plugin logs, and project files. The property inspector clears its pairing text field after a valid JSON paste is submitted. macOS may request Keychain access, particularly for development builds or after changing the helper's signature.
+How it connects: the plugin asks Stream over loopback (`127.0.0.1:32145`) to pair. Stream sends a one-time code only to the running, Elgato-signed Stream Deck app, as `streamdeck://plugins/message/com.joeblau.stream-studio/pair?code=…`, without bringing Stream Deck forward. Stream Deck routes it to the plugin, which returns the code on the same connection and receives its token. Another local process that asks never sees the code, and the token never appears in a URL or log. Stream keeps the token in its Keychain and reuses one **Stream Deck** client; the plugin keeps it only in memory and pairs again after it restarts.
 
-Revoke the client in Stream Studio to remove access. **Forget pairing** in the property inspector removes the plugin's local Keychain credential. To uninstall, remove the plugin through Stream Deck and revoke its client in Stream Studio; use **Forget pairing** before uninstalling if its Keychain entry should also be removed.
+To disconnect Stream Deck, turn off **Connect Stream Deck automatically** in Stream Settings › Controllers. That revokes its client and refuses new pairing requests. Revoking the **Stream Deck** client while the switch is on only resets it: the plugin pairs again.
 
 ## Commands and feedback
+
+**Run Scene** switches Program to the scene you pick. **Next Scene** and **Previous Scene** follow the scene list and stop at either end. **Mute Mic** toggles the primary microphone. **Show Comment** uses the queue selection, **Show Last Comment** uses the latest public comment, and **Hide Comment** clears the displayed slot. In Preview/Program mode, use **Take** to publish comment changes. **Play Music** and **Pause Music** each let you pick a Studio playlist.
 
 **Studio Command** discovers scenes, Take, output controls, layer visibility, audio controls, playback, and show macros that the running studio exposes. New dispatcher commands appear without a plugin update. Commands that are temporarily unavailable show their current reason. Unsupported capability notices cannot be selected. The app performs the authoritative availability check for every execution.
 
@@ -48,21 +49,21 @@ npm test
 npm run package
 ```
 
-Dependencies and tooling are pinned in `package-lock.json`. The build bundles the official SDK and compiles the Keychain helper for both Apple silicon and Intel macOS. It generates the original icons and runtime license notices. `npm run package` builds, validates with Elgato's CLI, and creates the `.streamDeckPlugin` artifact in `dist/`. The source tree excludes binaries, dependencies, packages, credentials, and generated logs.
+Dependencies and tooling are pinned in `package-lock.json`. The build bundles the official SDK. It generates the original icons and runtime license notices. `npm run package` builds, validates with Elgato's CLI, and creates the `.streamDeckPlugin` artifact in `dist/`. The source tree excludes binaries, dependencies, packages, credentials, and generated logs.
 
-`npm test` exercises the production native client over actual TCP sockets and the bundled plugin against a simulated Stream Deck WebSocket service. It verifies discovery/rename/delete/project changes, paused/countdown and connection feedback, incompatible responses, no replay on reconnect, independent keypad and Plus instances, held suppression, tick batching/shared-channel deltas, press/touch, overlay browse-before-activation with global tally, safe settings, page removal, and device removal. The actual inspector script also runs against a DOM/WebSocket fixture to verify missing-resource states and draft editing during live updates. Tests replace the native helper inside an isolated fixture and never access the user's Keychain. `apple/scripts/run_studio_local_control_harness.zsh` also checks native value/delta/PDF/marker arguments and rejection through actual Network sockets. `apple/scripts/run_studio_deck_native_harness.zsh` builds the real studio source graph and verifies staged layer/group commands, native gain/mute, and queued-comment Show/Take/Hide feedback without starting outputs.
+`npm test` exercises the production native client over actual TCP sockets and the bundled plugin against a simulated Stream Deck WebSocket service. It verifies discovery/rename/delete/project changes, paused/countdown and connection feedback, incompatible responses, no replay on reconnect, independent keypad and Plus instances, held suppression, tick batching/shared-channel deltas, press/touch, overlay browse-before-activation with global tally, safe settings, page removal, and device removal. The actual inspector script also runs against a DOM/WebSocket fixture to verify missing-resource states and draft editing during live updates. The plugin fixtures play Stream's side of automatic pairing, including the deep-linked code, on an isolated port, so they never reach a running Stream. `apple/scripts/run_studio_local_control_harness.zsh` also checks native value/delta/PDF/marker arguments and rejection through actual Network sockets. `apple/scripts/run_studio_deck_native_harness.zsh` builds the real studio source graph and verifies staged layer/group commands, native gain/mute, and queued-comment Show/Take/Hide feedback without starting outputs.
 
 ## Release qualification
 
 The development package is installable and passes the official manifest validator. Automated SDK simulation does not qualify a physical device or a signed release. Before distributing a public release:
 
-- Verify pairing, Keychain access, revoke/re-pair, and launch/focus using the signed studio and signed helper on Apple silicon and Intel Macs.
+- Verify automatic pairing, the off switch, revoke/re-pair, and launch/focus using the signed studio on Apple silicon and Intel Macs.
 - Test Stream Deck restart, app restart, sleep/wake, USB disconnect/reconnect, profile/folder changes, renamed/deleted targets, recording pause/resume, and repeated presses on physical hardware.
 - Test Plus encoder and touch-strip behavior, including multiple encoders and dropped acknowledgements, on physical hardware. Test Mobile, Pedal, and Virtual Stream Deck configurations separately; SDK fixtures do not qualify every device.
-- Increment the manifest/package version, sign `com.joeblau.stream-studio.sdPlugin/bin/keychain-helper` with the distribution identity, and validate/pack that signed build without rebuilding the helper afterward. Preserve the generated third-party notices.
+- Increment the manifest/package version, then validate and pack. Preserve the generated third-party notices.
 - Review Elgato's current Marketplace submission requirements and publish through the authorized release process. No Marketplace publication is performed by this repository's build.
 
-For signing, build first, apply the release's Developer ID signature to the universal helper, then use `npx streamdeck validate com.joeblau.stream-studio.sdPlugin` and `npx streamdeck pack com.joeblau.stream-studio.sdPlugin --output dist --force`. Exported profiles carry stable bindings only; importing into another project requires explicit rebinding.
+To package by hand, build first, then use `npx streamdeck validate com.joeblau.stream-studio.sdPlugin` and `npx streamdeck pack com.joeblau.stream-studio.sdPlugin --output dist --force`. Exported profiles carry stable bindings only; importing into another project requires explicit rebinding.
 
 Remaining #152 criteria: actual starter-profile import acceptance and package install/update/uninstall/configuration qualification. Generation and protocol tests alone do not close the issue.
 

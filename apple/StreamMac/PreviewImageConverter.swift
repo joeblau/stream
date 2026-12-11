@@ -5,7 +5,8 @@ import Foundation
 /// Eligibility runs before the broker borrows/copies a renderer frame. Conversion
 /// runs serially on this recipient's private-frame queue, with no second throttle.
 final class PreviewImageConverter: @unchecked Sendable {
-    private let context = CIContext(options: [.cacheIntermediates: false])
+    private static let sharedContext = CIContext(options: [.cacheIntermediates: false])
+    private let context = PreviewImageConverter.sharedContext
     private let lock = NSLock()
     private var lastUpdateAt: UInt64 = 0
 
