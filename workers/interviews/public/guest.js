@@ -9,7 +9,7 @@ const publicChat = new GuestPublicChatView({messages:$('public-messages'),status
 let local, shared, socket, pc, audio, analyser, meterSource, meterFrame, generation, host, hostGeneration;
 let signalQueue = {pending:0};
 let candidateQueue = [], signalChain = Promise.resolve(), left = false, name = 'Guest';
-let relayTimer, deviceEpoch = 0, activeNegotiation, cachedRelay;
+let relayTimer, deviceEpoch = 0, activeNegotiation, cachedRelay, relayRequest;
 let deviceCommit = Promise.resolve();
 let committedDevices = {}; // Page-memory device intent changes only with a committed capture.
 const deviceTracks = new Set();
@@ -85,7 +85,7 @@ function updateJoinReadiness() { $('join').disabled=left || !valid || !devicesRe
 function controls(enabled) { for (const id of ['mute','hide','tone']) $(id).disabled = !enabled; updateJoinReadiness(); }
 function resetPeer() {
   ++deviceEpoch; deviceTracks.forEach(track => track.stop()); $('prepare').disabled = left || !valid;
-  clearTimeout(relayTimer); relayTimer = undefined;
+  clearTimeout(relayTimer); relayTimer = undefined; relayRequest = undefined;
   stopShare();control?.close();control=undefined;mediaSenders={};screenApproved=false;updateShareControls();clearPrivateMessages();publicChat.reset();
   admitted = false; host = hostGeneration = activeNegotiation = undefined; candidateQueue = [];
   pc?.close(); pc = undefined; $('return').srcObject = null;
@@ -234,7 +234,15 @@ async function switchDevice(kind, id) {
   const epoch = ++deviceEpoch;
   let fresh, installed = false;
   try {
-    fresh = await navigator.mediaDevices.getUserMedia(kind==='video' ? {video:{deviceId:{exact:id}},audio:false} : {audio:{deviceId:{exact:id},echoCancellation:true},video:false});
+    const preferred = kind==='video'
+      ? {video:{deviceId:{exact:id},width:{ideal:1280},height:{ideal:720}},audio:false}
+      : {audio:{deviceId:{exact:id},echoCancellation:true,noiseSuppression:true},video:false};
+    try {
+      fresh = await navigator.mediaDevices.getUserMedia(preferred);
+    } catch (error) {
+      if (epoch !== deviceEpoch || left || error?.name !== 'OverconstrainedError' || typeof error.constraint !== 'string' || !error.constraint || error.constraint === 'deviceId') throw error;
+      fresh = await navigator.mediaDevices.getUserMedia(kind==='video' ? {video:{deviceId:{exact:id}},audio:false} : {audio:{deviceId:{exact:id}},video:false});
+    }
     installed = await installDevices(fresh, epoch, kind, {[kind]:id});
     if (!installed || epoch !== deviceEpoch || left) return;
     updateJoinReadiness();
@@ -250,14 +258,27 @@ async function switchDevice(kind, id) {
     if (epoch === deviceEpoch && !left) $('prepare').disabled = false;
   }
 }
-async function iceServers() {
-  if (cachedRelay && Date.now() < cachedRelay.expires) return cachedRelay.servers;
-  const response = await fetch(`/v1/rooms/${room}/turn`,{method:'POST',headers:{Authorization:`Bearer ${secret}`},signal:AbortSignal.timeout(10000)});
-  if (!response.ok) throw new Error(response.status===503 ? 'TURN service is unavailable. The host must configure relay credentials.' : 'Unable to obtain relay credentials. Try reconnecting after a minute.');
-  const data = await response.json();
-  if (!Array.isArray(data.iceServers)) throw new Error('Invalid relay configuration');
-  cachedRelay = {servers:data.iceServers,expires:Date.now()+480000};
-  return data.iceServers;
+function iceServers() {
+  if (cachedRelay && cachedRelay.room === room && Date.now() < cachedRelay.expires) return Promise.resolve(cachedRelay.servers);
+  if (relayRequest?.promise && relayRequest.room === room && relayRequest.epoch === joinEpoch && relayRequest.secret === secret) return relayRequest.promise;
+  const requestRoom = room, requestEpoch = joinEpoch, requestSecret = secret, started = Date.now();
+  const entry = {room:requestRoom, epoch:requestEpoch, secret:requestSecret};
+  relayRequest = entry;
+  entry.promise = (async () => {
+    try {
+      const response = await fetch(`/v1/rooms/${requestRoom}/turn`,{method:'POST',headers:{Authorization:`Bearer ${requestSecret}`},signal:AbortSignal.timeout(10000)});
+      if (!response.ok) throw new Error(response.status===503 ? 'TURN service is unavailable. The host must configure relay credentials.' : 'Unable to obtain relay credentials. Try reconnecting after a minute.');
+      const data = await response.json();
+      if (!Array.isArray(data.iceServers)) throw new Error('Invalid relay configuration');
+      if (relayRequest === entry && !left && requestRoom === room && requestEpoch === joinEpoch && requestSecret === secret) {
+        cachedRelay = {room:requestRoom, servers:data.iceServers, expires:started+480000};
+      }
+      return data.iceServers;
+    } finally {
+      if (relayRequest === entry) relayRequest = undefined;
+    }
+  })();
+  return entry.promise;
 }
 function stereoAudioAnswer(description, audioMID) {
   if(description.type!=='answer' || typeof description.sdp!=='string' || description.sdp.length>65536)throw new Error('Invalid host media answer.');
@@ -328,7 +349,7 @@ async function acceptSignal(data, epoch) {
         screenApproved=value.approved;if(!screenApproved)stopShare();updateShareControls();
       };
     };
-    const refreshDelay = () => Math.max(60000, cachedRelay ? cachedRelay.expires - Date.now() : 480000);
+    const refreshDelay = () => Math.max(60000, cachedRelay ? cachedRelay.expires - Date.now() + 50 : 480000);
     const refreshRelay = async () => {
       try { const servers = await iceServers(); if(pc===next) { next.setConfiguration({iceServers:servers}); relayTimer=setTimeout(refreshRelay,refreshDelay()); } }
       catch { if(pc===next) { status('Relay credential refresh failed. Reconnect before relay access expires.'); relayTimer=setTimeout(refreshRelay,60000); } }
@@ -415,7 +436,7 @@ function join() {
   socket.onerror=()=>{if(epoch===joinEpoch)status('Connection failed. Check your network and invite.');};
 }
 async function leave(message='You left. Camera and microphone are stopped. Open the invite again to return.') {
-  left=true;secret='';cachedRelay=undefined;++joinEpoch;++deviceEpoch;socket?.close();socket=undefined;resetPeer();
+  left=true;secret='';cachedRelay=undefined;relayRequest=undefined;++joinEpoch;++deviceEpoch;socket?.close();socket=undefined;resetPeer();
   local?.getTracks().forEach(t=>t.stop());local=undefined;$('preview').srcObject=null;
   cancelAnimationFrame(meterFrame);await audio?.close();audio=undefined;$('level').value=0;
   controls(false);$('prepare').disabled=true;$('rejoin').disabled=true;$('leave').disabled=true;status(message);

@@ -24,6 +24,8 @@ import Foundation
     private var receiveTask: Task<Void, Never>?, expiryTask: Task<Void, Never>?
     private var connectionDeadline: Task<Void, Never>?, endingDeadline: Task<Void, Never>?
     private var relayRefreshTask: Task<Void, Never>?
+    private var relayRefreshID: UUID?
+    private var relayRefreshEpoch: UUID?
     private var relayRequest: Task<NativeInterviewRelayConfiguration, Error>?
     private var relayRequestEpoch: UUID?
     private var relay: NativeInterviewRelayConfiguration?
@@ -45,6 +47,7 @@ import Foundation
         let mailbox: NativeInterviewMediaMailbox
         var host: (any NativeInterviewMediaHost)?
         var preparation: Task<Void, Never>?, expiry: Task<Void, Never>?, deadline: Task<Void, Never>?
+        var expiryGeneration: UInt64 = 0
         var incoming: [(NativeInterviewSignal, Int)] = []
         var incomingBytes = 0
         var candidates: [NativeInterviewICECandidate] = [], outbound: [NativeInterviewICECandidate] = []
@@ -59,7 +62,8 @@ import Foundation
         }
         func retire() {
             publicFeed = nil
-            mailbox.close(); preparation?.cancel(); expiry?.cancel(); deadline?.cancel()
+            expiryGeneration &+= 1
+            mailbox.close(); preparation?.cancel(); expiry?.cancel(); expiry = nil; deadline?.cancel(); deadline = nil
             host?.retire(); host = nil
             incoming.removeAll(); candidates.removeAll(); outbound.removeAll()
         }
@@ -555,12 +559,19 @@ import Foundation
                 guard current == self.epoch, !self.closed, self.peers[id] === peer, !Task.isCancelled else {
                     host.retire(); throw NativeInterviewError.changed
                 }
-                peer.host = host; try host.startHost()
+                peer.host = host
+                // If a background TURN refresh completed while `makeHost` was
+                // suspended, sync both the adapter and session expiry to it now.
+                let effectiveRelay = (self.relay.map { $0.expires > relay.expires ? $0 : relay }) ?? relay
+                if effectiveRelay.expires > relay.expires {
+                    host.updateRelay(effectiveRelay)
+                }
+                try host.startHost()
                 self.updateMember(id) { $0.media = .negotiating }
                 self.setMediaDeadline(peer, after: self.negotiationTimeout, epoch: current)
                 let queued = peer.incoming; peer.incoming.removeAll(); peer.incomingBytes = 0
                 for (signal, _) in queued { self.accept(signal, peer: peer) }
-                self.schedulePeerExpiry(peer, id: id, expires: relay.expires, epoch: current)
+                self.schedulePeerExpiry(peer, id: id, expires: effectiveRelay.expires, epoch: current)
             } catch {
                 if self.epoch == current, self.peers[id] === peer { self.failPeer(id, self.safe(error)) }
             }
@@ -569,12 +580,18 @@ import Foundation
     }
     private func schedulePeerExpiry(_ peer: Peer, id: UUID, expires: Date, epoch current: UUID) {
         peer.expiry?.cancel()
+        peer.expiryGeneration &+= 1
+        let generation = peer.expiryGeneration
         peer.expiry = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(max(0, expires.timeIntervalSince(self?.clock() ?? Date()))))
-            guard !Task.isCancelled, let self, self.epoch == current, self.peers[id] === peer else { return }
+            do { try await Task.sleep(for: .seconds(max(0, expires.timeIntervalSince(self?.clock() ?? Date())))) }
+            catch { return }
+            guard !Task.isCancelled, let self, self.epoch == current, self.peers[id] === peer,
+                  peer.expiryGeneration == generation else { return }
             // If fresh TURN credentials were already obtained before this deadline,
-            // extend the peer's expiry instead of terminating an active guest call.
+            // extend both the adapter and session expiry instead of terminating an
+            // active guest call.
             if let latest = self.relay, latest.expires > expires {
+                peer.host?.updateRelay(latest)
                 self.schedulePeerExpiry(peer, id: id, expires: latest.expires, epoch: current)
                 return
             }
@@ -682,8 +699,13 @@ import Foundation
                      "targetGeneration": peer.context.guestGeneration.uuidString.lowercased(), "kind": kind, "payload": text])
     }
 
-    private func relayConfiguration(epoch current: UUID) async throws -> NativeInterviewRelayConfiguration {
-        if let relay, relay.expires > clock(), relay.refreshAt > clock() { return relay }
+    private func relayConfiguration(epoch current: UUID, force: Bool = false) async throws -> NativeInterviewRelayConfiguration {
+        if !force, let relay, relay.expires > clock(), relay.refreshAt > clock() {
+            if relayRefreshTask == nil || relayRefreshEpoch != current {
+                scheduleRelayRefresh(after: relay.refreshAt, expires: relay.expires, epoch: current)
+            }
+            return relay
+        }
         if let relayRequest {
             guard relayRequestEpoch == current else { throw NativeInterviewError.busy }
             let value = try await relayRequest.value; try requireCurrent(current); return value
@@ -696,16 +718,39 @@ import Foundation
         guard value.expires > clock(), value.refreshAt > clock() else { throw NativeInterviewError.expired }
         relay = value
         for (peerID, activePeer) in peers where activePeer.host != nil {
+            activePeer.host?.updateRelay(value)
             schedulePeerExpiry(activePeer, id: peerID, expires: value.expires, epoch: current)
         }
-        relayRefreshTask?.cancel()
-        relayRefreshTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(max(0, value.refreshAt.timeIntervalSince(self?.clock() ?? Date()))))
-            guard !Task.isCancelled, let self, self.epoch == current, self.snapshot.phase == .connected else { return }
-            do { _ = try await self.relayConfiguration(epoch: current) }
-            catch { if self.epoch == current { self.snapshot.failure = self.safe(error) } }
-        }
+        scheduleRelayRefresh(after: value.refreshAt, expires: value.expires, epoch: current)
         return value
+    }
+    private func scheduleRelayRefresh(after refreshAt: Date, expires: Date, epoch current: UUID) {
+        relayRefreshTask?.cancel()
+        let ticket = UUID()
+        relayRefreshID = ticket
+        relayRefreshEpoch = current
+        relayRefreshTask = Task { [weak self] in
+            defer {
+                if let self, self.relayRefreshID == ticket {
+                    self.relayRefreshTask = nil
+                    self.relayRefreshID = nil
+                    self.relayRefreshEpoch = nil
+                }
+            }
+            do { try await Task.sleep(for: .seconds(max(0, refreshAt.timeIntervalSince(self?.clock() ?? Date())))) }
+            catch { return }
+            guard !Task.isCancelled, let self, self.epoch == current, self.snapshot.phase == .connected else { return }
+            do { _ = try await self.relayConfiguration(epoch: current, force: true) }
+            catch {
+                guard !Task.isCancelled, self.epoch == current else { return }
+                self.snapshot.failure = self.safe(error)
+                // Retry once per 60s TURN rate-limit window while credentials
+                // remain unexpired so a single transient blip does not kill the call.
+                if self.snapshot.phase == .connected, expires.timeIntervalSince(self.clock()) > 60 {
+                    self.scheduleRelayRefresh(after: self.clock().addingTimeInterval(60), expires: expires, epoch: current)
+                }
+            }
+        }
     }
     private func send(_ object: [String: Any], acknowledgment: Bool = false, connecting: Bool = false) -> Bool {
         guard !closed, connecting || snapshot.phase == .connected, let socket,
@@ -729,7 +774,7 @@ import Foundation
     }
     private func retireConnection(wipe: Bool) {
         epoch = UUID(); receiveTask?.cancel(); connectionDeadline?.cancel(); endingDeadline?.cancel()
-        expiryTask?.cancel(); relayRefreshTask?.cancel(); relayRequest?.cancel()
+        expiryTask?.cancel(); relayRefreshTask?.cancel(); relayRefreshTask = nil; relayRefreshID = nil; relayRefreshEpoch = nil; relayRequest?.cancel()
         socket?.close(); socket = nil; hostGeneration = nil; pendingAdmission = nil; admittedGenerations.removeAll()
         membershipCommands.removeAll()
         for id in Array(peers.keys) { dropPeer(id) }

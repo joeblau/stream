@@ -117,7 +117,7 @@ struct ProviderAccountsView: View {
     }
 
     private static var keychainNote: String {
-        "Each service has one account on this Mac, which every project uses. Reauthorizing can choose a different YouTube channel. A project saves which channel and event a destination uses; client IDs, sign-ins and stream keys stay in the Keychain. Signing in with chat access also connects public comments; manage the reader in Settings › Comments."
+        "Each service has one account on this Mac, which every project uses. Reauthorizing can choose a different YouTube channel. A project saves which channel and event a destination uses; client IDs, sign-ins and stream keys stay in the Keychain. Account authorization does not start reading comments automatically; connect and manage public comment readers in Settings › Comments."
     }
 
     private var snapshot: ProviderAccountSnapshot { accounts.snapshot(provider) }
@@ -223,7 +223,7 @@ struct ProviderAccountsView: View {
     private var signInSection: some View {
         SettingsSection("Sign In", footer: signInFooter) {
             if provider == .restream {
-                SettingsNotice("Connect your own Restream app in Settings › Comments › Restream, then refresh here. Stream doesn’t include a Restream application secret.",
+                SettingsNotice("Connect your own Restream app or configured authorization service in Settings › Comments › Restream, then refresh here. Stream doesn’t include a Restream application secret.",
                                kind: .info)
                 SettingsRowLabel(title: "Authorization", subtitle: authorizationStatus)
             } else {

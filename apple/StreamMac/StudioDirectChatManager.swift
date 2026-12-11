@@ -21,7 +21,7 @@ struct DirectChatSnapshot {
 }
 
 /// One authenticated reader per provider feeds every workspace consumer. No
-/// reader starts on load or wake. Successful account sign-in can start a reader. Requests and sockets are injectable.
+/// reader starts on load, wake, or sign-in without an explicit connect action. Requests and sockets are injectable.
 @MainActor final class StudioDirectChatManager: ObservableObject {
     typealias Request = @MainActor (ManagedProvider, URLRequest) async throws -> Data
     typealias Identity = @MainActor (ManagedProvider) async throws -> DirectChatIdentity

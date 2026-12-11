@@ -48,59 +48,6 @@ struct DirectChatControls: View {
         CommentAccountTools(manager: manager)
     }
 }
-struct ChatMessageMenu<Actions: View>: ViewModifier {
-    let manager: StudioDirectChatManager?
-    let message: StudioChatMessage
-    @ViewBuilder var actions: () -> Actions
-
-    func body(content: Content) -> some View {
-        if let manager {
-            content.modifier(DirectChatMessageActions(manager: manager, message: message, actions: actions))
-        } else {
-            content.contextMenu { actions() }
-        }
-    }
-}
-
-private struct DirectChatMessageActions<Actions: View>: ViewModifier {
-    @ObservedObject var manager: StudioDirectChatManager
-    let message: StudioChatMessage
-    @ViewBuilder var actions: () -> Actions
-    @State private var reply = false
-    @State private var review: ModerationReview?
-    private struct ModerationReview { let kind: DirectChatWriteKind; let target: DirectChatWriteTarget }
-    func body(content: Content) -> some View {
-        content.contextMenu {
-            actions()
-            if manager.canReply(message.id) { Button("Reply…") { reply = true } }
-            Menu("Moderate…") {
-                moderationButton(.delete)
-                moderationButton(.timeout)
-                moderationButton(.ban)
-                if manager.targetForMessage(message.id) == nil { Text("No current direct-provider route. This message is read-only.") }
-                Text("Owner/moderator roles are protected. Unban and role changes use the provider's controls.")
-            }
-        }
-        .studioSheet(isPresented: $reply) { DirectChatCompose(manager: manager, presets: manager.presets, reply: message) }
-        .confirmationDialog("\(review?.kind.label ?? "Moderate") — \(message.author)?", isPresented: Binding(
-            get: { review != nil }, set: { if !$0 { review = nil } }), titleVisibility: .visible) {
-            if let action = review {
-                Button(action.kind.label, role: .destructive) {
-                    manager.moderate(message.id, kind: action.kind, expectedTarget: action.target); review = nil
-                }
-            }
-        } message: {
-            Text("Target: \(review?.target.label ?? "Unavailable").\n\nDeletion affects the selected public message. Timeout/ban affects this author in the selected chat and removes their known local messages only after acknowledgement. Take publishes staged comment removal unless Direct Live Editing is enabled.")
-        }
-    }
-    private func moderationButton(_ kind: DirectChatWriteKind) -> some View {
-        let reason = manager.moderationAvailabilityError(message.id, kind: kind)
-        return Button("\(kind.label)…", role: .destructive) {
-            if let target = manager.targetForMessage(message.id) { review = .init(kind: kind, target: target) }
-        }.disabled(reason != nil).help(reason ?? "Review the exact author and provider before requesting this action")
-    }
-}
-
 struct ChatModerationReview: Identifiable {
     let id = UUID()
     let message: StudioChatMessage
@@ -614,7 +561,7 @@ struct CommentRestreamAccount: View {
 
     private var credentialFields: some View {
         SettingsSection("App Credentials",
-                        footer: "Stream signs in to Restream through an application you create in your Restream account. Register the redirect address above for that application and turn on its chat.read permission, then enter its client ID and secret here.") {
+                        footer: "Stream signs in to Restream through an application you create in your Restream account. Register the redirect address above for that application and enable its chat.read, channels.read, and stream.read permissions, then enter its client ID and secret here.") {
             TextField("Client ID", text: $clientID, prompt: Text("Required"))
                 .multilineTextAlignment(.trailing)
                 .autocorrectionDisabled()

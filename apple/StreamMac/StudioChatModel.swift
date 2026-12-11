@@ -21,6 +21,10 @@ enum StudioAudienceEventKind: String, CaseIterable, Codable, Sendable {
     case membership = "Membership", milestone = "Milestone", gift = "Gift"
 
     var supportsAlert: Bool { self != .text }
+    /// Ordered audience event types exposed under the sidebar Alerts filter.
+    static let alertKinds: [StudioAudienceEventKind] = [
+        .superChat, .superSticker, .membership, .milestone, .gift, .emotes
+    ]
     var symbol: String {
         switch self {
         case .text: "text.bubble"

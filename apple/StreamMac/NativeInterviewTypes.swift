@@ -181,6 +181,8 @@ enum NativeInterviewMediaEvent: Sendable {
     func acceptAnswer(_ sdp: String) throws
     func acceptCandidate(_ value: String, mid: String) throws
     func approveScreen(_ approved: Bool) -> Bool
+    /// Updates relay expiry/credentials after a session-level TURN refresh.
+    func updateRelay(_ relay: NativeInterviewRelayConfiguration)
     var supportsProgramReturn: Bool { get }
     func setProgramReturnEnabled(_ enabled: Bool) -> Bool
     func selectReturnVideoSource(_ source: NativeInterviewReturnVideoSource) -> Bool
@@ -193,6 +195,7 @@ enum NativeInterviewMediaEvent: Sendable {
 }
 
 extension NativeInterviewMediaHost {
+    func updateRelay(_ relay: NativeInterviewRelayConfiguration) {}
     var supportsProgramReturn: Bool { false }
     func setProgramReturnEnabled(_ enabled: Bool) -> Bool { false }
     func selectReturnVideoSource(_ source: NativeInterviewReturnVideoSource) -> Bool { false }

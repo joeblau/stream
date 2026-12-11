@@ -52,10 +52,10 @@ function fixture() {
     setTimeout:(callback,ms)=>{const timer=setTimeout(callback,ms);timer.unref();return timer;}, clearTimeout,
     setInterval:(callback,ms)=>{const timer=setInterval(callback,ms);timer.unref();return timer;}, clearInterval, window:{addEventListener(){}}, WebSocket:{OPEN:1}};
   vm.createContext(sandbox);
-  vm.runInContext(executableSource+`;globalThis.guest={prepare,switchDevice,enumerate,join,leave,resetPeer,acceptSignal,
+  vm.runInContext(executableSource+`;globalThis.guest={prepare,switchDevice,enumerate,join,leave,resetPeer,acceptSignal,iceServers,
     setAdmission:()=>{admitted=true;generation="guest-generation";host="host-id";hostGeneration="host-generation";},
     setPeer:value=>{pc=value;},
-    snapshot:()=>({local,senders:mediaSenders,left,secret}),setSenders:value=>{mediaSenders=value;},
+    snapshot:()=>({local,senders:mediaSenders,left,secret,cachedRelay,relayRequest}),setSenders:value=>{mediaSenders=value;},
     setSocket:value=>{socket=value;}};`,sandbox);
   const f={...sandbox.guest,element,captures,contexts,sandbox,
     stream:(...kinds)=>new Stream(kinds.map(kind=>new Track(kind))),
@@ -360,4 +360,141 @@ test('device enumeration retains an unavailable committed choice without selecti
   assert.equal(f.element('camera').value,'unplugged-camera');
   const pending=f.prepare();finishDeviceCapture(f,f.captures.at(-1),{unavailable:['unplugged-camera']});await pending;
   assert.equal(f.snapshot().local.getVideoTracks()[0].getSettings().deviceId,'unplugged-camera');
+});
+
+test('back-to-back admitted and offer coalesce into a single TURN request',async()=>{
+  const f=fixture();await f.prepareDevices();
+  const sockets=[], fetches=[], peers=[];
+  f.sandbox.location.protocol='https:';f.sandbox.location.host='owned.invalid';
+  f.sandbox.WebSocket=class {
+    static OPEN=1;
+    constructor(){this.readyState=0;this.sent=[];sockets.push(this);}
+    send(data){this.sent.push(JSON.parse(data));}
+    close(){this.readyState=3;}
+  };
+  f.sandbox.fetch=(url,init)=>{
+    const wait=deferred();fetches.push({url,init,...wait});return wait.promise;
+  };
+  f.sandbox.RTCPeerConnection=class {
+    constructor(config){
+      this.config=config;peers.push(this);
+      this.transceivers=['audio','video','video'].map((kind,index)=>({mid:String(index),receiver:{track:{kind}},sender:f.sender(null)}));
+      for(const value of this.transceivers)value.sender.setStreams=()=>{};
+    }
+    getTransceivers(){return this.transceivers;}
+    async setRemoteDescription(value){this.remoteDescription=value;}
+    async createAnswer(){return {type:'answer',sdp:'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\na=rtpmap:111 opus/48000/2\r\n'};}
+    async setLocalDescription(value){this.localDescription=value;}
+    close(){this.closed=true;}
+  };
+  f.join();const socket=sockets[0];socket.readyState=1;socket.onopen();
+  socket.onmessage({data:JSON.stringify({type:'welcome',delivery:1,generation:'guest-gen'})});
+  socket.onmessage({data:JSON.stringify({type:'admitted',delivery:2,host:'host-id',hostGeneration:'host-gen',state:'backstage'})});
+  socket.onmessage({data:JSON.stringify({type:'signal',delivery:3,targetGeneration:'guest-gen',from:'host-id',generation:'host-gen',kind:'offer',
+    payload:JSON.stringify({negotiation:'00000000-0000-4000-8000-000000000001',description:{type:'offer',sdp:'fixture'},media:{audio:'0',camera:'1',screen:'2'}})})});
+  await settle();
+  assert.equal(fetches.length,1,'Back-to-back admitted prefetch and offer must share one POST /turn request');
+  assert.equal(fetches[0].url,'/v1/rooms/00000000-0000-4000-8000-000000000000/turn');
+  assert.equal(fetches[0].init.method,'POST');
+  const relay=[{urls:'turn:relay.example.test:3478',username:'u',credential:'p'}];
+  fetches[0].resolve({ok:true,json:async()=>({iceServers:relay})});
+  await settle();await settle();
+  assert.equal(fetches.length,1);
+  assert.equal(peers.length,1);
+  assert.deepEqual(peers[0].config.iceServers,relay);
+  assert(socket.sent.some(msg=>msg.type==='signal' && msg.kind==='answer'));
+  await f.leave();
+});
+
+test('failed, reset, and left in-flight iceServers requests clear state without sticking or polluting cache',async()=>{
+  const f=fixture();
+  const fetches=[];
+  f.sandbox.fetch=(url,init)=>{
+    const wait=deferred();fetches.push({url,init,...wait});return wait.promise;
+  };
+  // Concurrent callers share one failing request, and a retry starts fresh.
+  const firstA=f.iceServers(), firstB=f.iceServers();
+  assert.equal(fetches.length,1);
+  fetches[0].resolve({ok:false,status:503});
+  await assert.rejects(firstA,/TURN service is unavailable/);
+  await assert.rejects(firstB,/TURN service is unavailable/);
+  assert.equal(f.snapshot().relayRequest,undefined);
+  assert.equal(f.snapshot().cachedRelay,undefined);
+
+  // resetPeer clears an in-flight promise; late stale response must not overwrite fresh cache.
+  const preReset=f.iceServers();
+  assert.equal(fetches.length,2);
+  f.resetPeer();
+  assert.equal(f.snapshot().relayRequest,undefined);
+  const postReset=f.iceServers();
+  assert.equal(fetches.length,3);
+  const freshServers=[{urls:'turn:fresh.example.test:3478',username:'fresh',credential:'p'}];
+  const staleServers=[{urls:'turn:stale.example.test:3478',username:'stale',credential:'p'}];
+  fetches[2].resolve({ok:true,json:async()=>({iceServers:freshServers})});
+  assert.deepEqual(await postReset,freshServers);
+  fetches[1].resolve({ok:true,json:async()=>({iceServers:staleServers})});
+  await preReset;
+  assert.deepEqual(await f.iceServers(),freshServers);
+  assert.equal(fetches.length,3,'Valid cached relay is reused without another POST');
+
+  // leave clears cache and in-flight promise; late response after leave cannot repopulate cache.
+  await f.leave();
+  assert.equal(f.snapshot().cachedRelay,undefined);
+  assert.equal(f.snapshot().relayRequest,undefined);
+  const f2=fixture(), lateFetches=[];
+  f2.sandbox.fetch=(url,init)=>{const wait=deferred();lateFetches.push({url,init,...wait});return wait.promise;};
+  const beforeLeave=f2.iceServers();
+  await f2.leave();
+  lateFetches[0].resolve({ok:true,json:async()=>({iceServers:staleServers})});
+  await beforeLeave;
+  assert.equal(f2.snapshot().cachedRelay,undefined,'Late TURN response after leave must not populate cachedRelay');
+});
+
+test('switchDevice preserves noiseSuppression and ideal 720p constraints and degrades gracefully when optional constraints fail',async()=>{
+  const f=fixture();await prepareDefaultDevices(f);
+
+  // Audio switch matches prepare() audio constraints.
+  const audioSwitch=f.switchDevice('audio','usb-mic');
+  assert.deepEqual(structuredClone(f.captures.at(-1).constraints),{
+    audio:{deviceId:{exact:'usb-mic'},echoCancellation:true,noiseSuppression:true},
+    video:false
+  });
+  finishDeviceCapture(f,f.captures.at(-1));
+  await audioSwitch;
+  assert.equal(f.snapshot().local.getAudioTracks()[0].getSettings().deviceId,'usb-mic');
+
+  // Video switch matches prepare() ideal 720p constraints.
+  const videoSwitch=f.switchDevice('video','usb-cam');
+  assert.deepEqual(structuredClone(f.captures.at(-1).constraints),{
+    video:{deviceId:{exact:'usb-cam'},width:{ideal:1280},height:{ideal:720}},
+    audio:false
+  });
+  finishDeviceCapture(f,f.captures.at(-1));
+  await videoSwitch;
+  assert.equal(f.snapshot().local.getVideoTracks()[0].getSettings().deviceId,'usb-cam');
+
+  // Graceful degradation: non-deviceId OverconstrainedError retries with exact deviceId only.
+  const degradedVideo=f.switchDevice('video','legacy-cam');
+  f.captures.at(-1).reject(Object.assign(new Error('720p unsupported'),{name:'OverconstrainedError',constraint:'width'}));
+  await settle();
+  assert.deepEqual(structuredClone(f.captures.at(-1).constraints),{video:{deviceId:{exact:'legacy-cam'}},audio:false});
+  finishDeviceCapture(f,f.captures.at(-1));
+  await degradedVideo;
+  assert.equal(f.snapshot().local.getVideoTracks()[0].getSettings().deviceId,'legacy-cam');
+
+  const degradedAudio=f.switchDevice('audio','legacy-mic');
+  f.captures.at(-1).reject(Object.assign(new Error('noiseSuppression unsupported'),{name:'OverconstrainedError',constraint:'noiseSuppression'}));
+  await settle();
+  assert.deepEqual(structuredClone(f.captures.at(-1).constraints),{audio:{deviceId:{exact:'legacy-mic'}},video:false});
+  finishDeviceCapture(f,f.captures.at(-1));
+  await degradedAudio;
+  assert.equal(f.snapshot().local.getAudioTracks()[0].getSettings().deviceId,'legacy-mic');
+
+  // Missing exact deviceId must NOT fall back to a second capture.
+  const beforeCount=f.captures.length;
+  const missingCam=f.switchDevice('video','missing-cam');
+  f.captures.at(-1).reject(Object.assign(new Error('Device missing'),{name:'OverconstrainedError',constraint:'deviceId'}));
+  await missingCam;
+  assert.equal(f.captures.length,beforeCount+1);
+  assert.equal(f.snapshot().local.getVideoTracks()[0].getSettings().deviceId,'legacy-cam');
 });

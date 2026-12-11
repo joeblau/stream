@@ -424,6 +424,8 @@ final class NativeGuestReturnVideoSender: @unchecked Sendable {
     private let returnSender: NativeGuestReturnSender?
     private let returnVideoSender: NativeGuestReturnVideoSender?
     private var expiry: Task<Void, Never>?
+    private var expiryGeneration: UInt64 = 0
+    private var relayExpires: Date
     private var videoPreparation: Task<Void, Never>?
     private var videoPreparationID: UUID?
     private var videoPreparationJobs: Set<UUID> = []
@@ -443,7 +445,7 @@ final class NativeGuestReturnVideoSender: @unchecked Sendable {
                 servers.append(.init(url: url, username: server.username, credential: credential))
             }
         }
-        self.sink = sink; videoState = events
+        self.sink = sink; videoState = events; relayExpires = relay.expires
         callbacks = NativeInterviewReceiverEvents(sink: sink, media: media, events: events)
         let callbacks = callbacks
         let returnEncoder = try? NativeGuestReturnAudioEncoder()
@@ -463,13 +465,39 @@ final class NativeGuestReturnVideoSender: @unchecked Sendable {
         _ = events(.returnAudio(returnSender == nil ? .unavailable : .preparing))
         if let sender = returnVideoSender { sink.bindVideoRetirement { [weak sender] in sender?.stop() } }
         _ = events(.returnVideo(returnVideoSender == nil ? .unavailable : .off))
-        let delay = max(0, relay.expires.timeIntervalSinceNow)
+        scheduleExpiry(until: relay.expires)
+    }
+    private func scheduleExpiry(until expires: Date) {
+        expiry?.cancel()
+        expiryGeneration &+= 1
+        let generation = expiryGeneration
+        relayExpires = expires
+        let delay = max(0, expires.timeIntervalSinceNow)
+        let events = videoState
         expiry = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(delay)) }
             catch { return }
-            guard let self, !self.isRetired else { return }
+            guard !Task.isCancelled, let self, !self.isRetired, self.expiryGeneration == generation else { return }
             self.retire(); _ = events(.failed(.expired))
         }
+    }
+    /// Extends the adapter's relay expiry timer after `NativeInterviewSession`
+    /// refreshes TURN credentials.
+    ///
+    /// `NativeGuestReceiver` wraps pinned `libdatachannel 0.24.0`
+    /// (`rtc::PeerConnection`), which accepts ICE servers only at construction
+    /// (`SGReceiverCreateConfigured`) and has no `setConfiguration` API to swap
+    /// TURN credentials in place. Once a relay candidate pair is allocated and
+    /// nominated, existing media stays on that active pair while the session's
+    /// refreshed `NativeInterviewRelayConfiguration` is used by any newly
+    /// created or restarted peer (`restartMedia` or next admission). Extending
+    /// the expiry deadline here prevents the adapter from tearing down a
+    /// healthy active call at the initial 600s credential TTL once refresh
+    /// succeeds, while still failing with `.expired` if refresh fails.
+    func updateRelay(_ relay: NativeInterviewRelayConfiguration) {
+        guard !isRetired, !relay.servers.isEmpty, relay.servers.count <= 8,
+              relay.expires > Date(), relay.expires > relayExpires else { return }
+        scheduleExpiry(until: relay.expires)
     }
     func prepareReturnAudio() async {
         if let returnSender, !isRetired, !(await returnSender.prepare()) { returnSender.close() }
@@ -555,7 +583,7 @@ final class NativeGuestReturnVideoSender: @unchecked Sendable {
     }
     func retire() {
         guard !isRetired else { return }
-        isRetired = true; videoPreparation?.cancel(); expiry?.cancel(); expiry = nil; returnSender?.close(); returnVideoSender?.stop(); callbacks.close()
+        isRetired = true; expiryGeneration &+= 1; videoPreparation?.cancel(); expiry?.cancel(); expiry = nil; returnSender?.close(); returnVideoSender?.stop(); callbacks.close()
     }
     deinit { videoPreparation?.cancel(); expiry?.cancel(); returnSender?.close(); returnVideoSender?.stop(); callbacks.close() }
 }

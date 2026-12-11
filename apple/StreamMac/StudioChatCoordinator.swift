@@ -41,6 +41,9 @@ enum StudioGuestPublicChatUpdate {
     private var commentLayoutCache: [LayerNode: CommentTextLayout] = [:]
     private weak var dispatcher: StudioCommandDispatcher?
     private weak var previewProgram: PreviewProgramModel?
+    private weak var accounts: ProviderAccountSession?
+    private var directChatObservation: AnyCancellable?
+    private var accountsObservation: AnyCancellable?
     private var slots: Set<LayerID> = []
     private var alertSlots: Set<LayerID> = []
     private let slotsURL: URL
@@ -90,7 +93,10 @@ enum StudioGuestPublicChatUpdate {
     }
     func bindAccounts(_ accounts: ProviderAccountSession) {
         cancelStaticEmoteLoads()
+        directChatObservation?.cancel(); directChatObservation = nil
+        accountsObservation?.cancel(); accountsObservation = nil
         directChat?.shutdown()
+        self.accounts = accounts
         sourceEpochs = sourceEpochs.filter { !$0.key.hasPrefix("direct:") }
         connections = connections.filter { !$0.key.hasPrefix("direct:") }
         let manager = StudioDirectChatManager(request: { [weak accounts] provider, request in
@@ -98,6 +104,12 @@ enum StudioGuestPublicChatUpdate {
         }, identity: { [weak accounts] provider in
             guard let accounts else { throw CancellationError() }; return try await accounts.chatIdentity(provider)
         }, presetDirectory: DesktopStorage.projectDirectory, emit: { [weak self] action in self?.receive(action) })
+        directChatObservation = manager.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+        accountsObservation = accounts.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
         directChat = manager; accounts.directChat = manager
     }
     func receive(_ data: Data) {
@@ -788,10 +800,167 @@ enum StudioGuestPublicChatUpdate {
             || directChat.snapshot(.twitch).publicReaderState == "connecting" { return true }
         return false
     }
+    struct DestinationViewerSummary: Identifiable, Equatable, Sendable {
+        enum State: Equatable, Sendable {
+            case fresh
+            case stale
+            case clockChanged
+            case unavailable
+            case offline
+            case failed(String)
+            case refreshing
+            case notChecked
+        }
+
+        let provider: ManagedProvider
+        let count: UInt64?
+        let observedAt: Date?
+        let state: State
+        let canRefresh: Bool
+        let retryUntil: Date?
+
+        var id: ManagedProvider { provider }
+    }
+
+    /// Per-destination concurrent viewer readings from authorized direct-chat
+    /// or provider-account observations. Missing counts stay unavailable (never
+    /// zero), and services are never summed into a cross-platform total.
+    func viewerSummaries(at date: Date = Date()) -> [DestinationViewerSummary] {
+        [ManagedProvider.youtube, .twitch].compactMap { viewerSummary(for: $0, at: date) }
+    }
+
+    private func viewerSummary(for provider: ManagedProvider, at date: Date) -> DestinationViewerSummary? {
+        let directSample = directChat?.audience(provider)
+        let directConnected = directChat?.snapshot(provider).isConnected == true
+        let directTarget = directChat?.writeTarget(provider)
+        let canRefresh = directChat?.canRefreshAudience(provider) == true
+        let accountReading = accountViewerReading(for: provider, target: directTarget, at: date)
+
+        let hasDirectAudience = directSample.map { $0.isRefreshing || $0.availability != .notRequested } == true
+        let hasAccountReading = accountReading?.readAt != nil
+        guard directConnected || hasDirectAudience || hasAccountReading else { return nil }
+
+        if let sample = directSample, sample.isRefreshing {
+            return DestinationViewerSummary(
+                provider: provider,
+                count: sample.count,
+                observedAt: sample.observedAt,
+                state: .refreshing,
+                canRefresh: false,
+                retryUntil: sample.retryUntil
+            )
+        }
+
+        let directDate = hasDirectAudience ? (directSample?.observedAt ?? .distantPast) : nil
+        let accountDate = hasAccountReading ? (accountReading?.readAt ?? .distantPast) : nil
+        let preferDirect = hasDirectAudience && (
+            directSample?.availability == .failed
+            || accountDate == nil
+            || (directDate ?? .distantPast) >= (accountDate ?? .distantPast)
+        )
+
+        if let sample = directSample, preferDirect {
+            let state: DestinationViewerSummary.State
+            switch sample.availability {
+            case .available:
+                if sample.count == nil {
+                    state = .unavailable
+                } else if sample.isFresh(at: date) {
+                    state = .fresh
+                } else if let observedAt = sample.observedAt, date.timeIntervalSince(observedAt) < 0 {
+                    state = .clockChanged
+                } else {
+                    state = .stale
+                }
+            case .unavailable:
+                state = .unavailable
+            case .offline:
+                state = .offline
+            case .failed:
+                state = .failed(sample.failure ?? "Refresh failed.")
+            case .notRequested:
+                state = .notChecked
+            }
+            let displayedCount: UInt64? = (state == .clockChanged || state == .offline || state == .unavailable) ? nil : sample.count
+            return DestinationViewerSummary(
+                provider: provider,
+                count: displayedCount,
+                observedAt: sample.observedAt,
+                state: state,
+                canRefresh: canRefresh,
+                retryUntil: sample.retryUntil
+            )
+        }
+
+        if let reading = accountReading, reading.readAt != nil {
+            let state: DestinationViewerSummary.State
+            switch reading.freshness {
+            case .current: state = .fresh
+            case .expired: state = .stale
+            case .clockChanged: state = .clockChanged
+            case .unavailable: state = .unavailable
+            }
+            return DestinationViewerSummary(
+                provider: provider,
+                count: reading.count.flatMap { $0 >= 0 ? UInt64($0) : nil },
+                observedAt: reading.readAt,
+                state: state,
+                canRefresh: canRefresh,
+                retryUntil: directSample?.retryUntil
+            )
+        }
+
+        return DestinationViewerSummary(
+            provider: provider,
+            count: nil,
+            observedAt: nil,
+            state: .notChecked,
+            canRefresh: canRefresh,
+            retryUntil: directSample?.retryUntil
+        )
+    }
+
+    private func accountViewerReading(for provider: ManagedProvider, target: DirectChatWriteTarget?, at date: Date) -> ProviderViewerReading? {
+        guard let accounts else { return nil }
+        if let target {
+            let binding = ProviderDestinationBinding(
+                provider: provider,
+                channelID: target.channelID,
+                eventID: provider == .youtube ? target.broadcastID : nil
+            )
+            let reading = accounts.viewerReading(binding, now: date)
+            return reading.readAt != nil ? reading : nil
+        }
+        let snapshot = accounts.snapshot(provider)
+        guard snapshot.hasCredential, snapshot.failure == nil else { return nil }
+        if provider == .twitch {
+            guard snapshot.channels.count == 1 else { return nil }
+            let binding = ProviderDestinationBinding(provider: .twitch, channelID: snapshot.channels[0].id)
+            let reading = accounts.viewerReading(binding, now: date)
+            return reading.readAt != nil ? reading : nil
+        }
+        if provider == .youtube {
+            var best: ProviderViewerReading?
+            for event in snapshot.events {
+                guard let channelID = event.channelID else { continue }
+                let binding = ProviderDestinationBinding(provider: .youtube, channelID: channelID, eventID: event.id)
+                let reading = accounts.viewerReading(binding, now: date)
+                guard let readAt = reading.readAt else { continue }
+                if let previous = best?.readAt, readAt <= previous { continue }
+                best = reading
+            }
+            return best
+        }
+        return nil
+    }
+
     func shutdown() {
         guard !closed else { return }
         closed = true; alertPromotionEnabled = false; staticEmotesEnabled = false; cancelStaticEmoteLoads()
         guestPublicUpdates.send(.closed)
+        directChatObservation?.cancel(); directChatObservation = nil
+        accountsObservation?.cancel(); accountsObservation = nil
+        accounts = nil
         directChat?.shutdown(); avatarTasks.values.forEach { $0.cancel() }; avatarTasks.removeAll(); restream.disconnectStudioSession()
     }
     private func run(_ command: StudioCommand) -> Bool {

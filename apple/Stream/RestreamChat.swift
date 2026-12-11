@@ -145,6 +145,9 @@ final class RestreamChat: NSObject {
             return false
         }
         personal = account
+        #if os(macOS)
+        notifyProviderAuthorizationChange()
+        #endif
         return true
     }
     func savePersonalCredentials(id: String, secret: String) -> Bool {
@@ -189,14 +192,21 @@ final class RestreamChat: NSObject {
 
     @ObservationIgnored var onStudioEnvelope: ((Data) -> Void)?
     @ObservationIgnored var onStudioReset: (() -> Void)?
+    @ObservationIgnored var onProviderAuthorizationChange: (@MainActor () -> Void)?
+
+    private func notifyProviderAuthorizationChange() {
+        onProviderAuthorizationChange?()
+    }
 
     func disconnectStudioSession() {
         sessionGeneration = UUID()
+        oauthState = nil
         authorizationJob?.cancel(); authorizationJob = nil; brokerSession?.cancel()
         tokenRefreshTask?.cancel(); tokenRefreshTask = nil
-        closeWebSocket()
+        closeWebSocket(invalidateSession: true)
         authSession?.cancel(); authSession = nil
         status = hasCredentials ? .signedOut : .needsCredentials
+        notifyProviderAuthorizationChange()
     }
     #endif
 
@@ -207,31 +217,44 @@ final class RestreamChat: NSObject {
     @ObservationIgnored private var webSocket: URLSessionWebSocketTask?
     @ObservationIgnored private var wsPingTask: Task<Void, Never>?
     @ObservationIgnored private var wsReconnectTask: Task<Void, Never>?
-    @ObservationIgnored private lazy var wsDelegate: RestreamWebSocketDelegate = {
-        let d = RestreamWebSocketDelegate()
-        d.onOpen = { [weak self] task in
+    /// `nonisolated(unsafe)` so `deinit` (nonisolated on a `@MainActor` type)
+    /// can invalidate an active `URLSession` and break its delegate retain.
+    /// All other reads/writes happen on `@MainActor`.
+    @ObservationIgnored private nonisolated(unsafe) var wsSession: URLSession?
+
+    deinit {
+        wsSession?.invalidateAndCancel()
+    }
+
+    private func activeWebSocketSession() -> URLSession {
+        if let wsSession { return wsSession }
+        let delegate = RestreamWebSocketDelegate()
+        delegate.onOpen = { [weak self] task in
             Task { @MainActor [weak self] in
                 guard let self, self.webSocket === task else { return }
                 self.reconnectAttempts = 0
                 self.status = .connected
             }
         }
-        return d
-    }()
-    @ObservationIgnored private lazy var wsSession: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
         config.httpCookieAcceptPolicy = .never
         config.urlCache = nil
         config.waitsForConnectivity = true
-        return URLSession(configuration: config, delegate: wsDelegate, delegateQueue: nil)
-    }()
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        wsSession = session
+        return session
+    }
 
-    private func closeWebSocket() {
+    private func closeWebSocket(invalidateSession: Bool = false) {
         wsPingTask?.cancel(); wsPingTask = nil
         wsReconnectTask?.cancel(); wsReconnectTask = nil
         webSocket?.cancel(with: .goingAway, reason: nil)
         webSocket = nil
+        if invalidateSession {
+            wsSession?.invalidateAndCancel()
+            wsSession = nil
+        }
     }
 
     var hasCredentials: Bool { usesAuthorizationService || personal != nil }
@@ -260,16 +283,17 @@ final class RestreamChat: NSObject {
         guard let url = URL(string: value), let broker = try? RestreamAuthBroker(origin: url) else {
             status = .failed("Enter the trusted HTTPS Restream authorization service URL."); return false
         }
-        sessionGeneration = UUID(); authorizationJob?.cancel(); brokerSession?.retireAuthorization()
+        sessionGeneration = UUID(); oauthState = nil; authorizationJob?.cancel(); brokerSession?.retireAuthorization()
         authSession?.cancel(); authSession = nil
         tokenRefreshTask?.cancel(); tokenRefreshTask = nil
-        closeWebSocket()
+        closeWebSocket(invalidateSession: true)
         guard RestreamKeychain.set(broker.origin.absoluteString, for: "brokerOrigin") else {
             status = .failed("The authorization service configuration could not be saved."); return false
         }
         brokerURL = broker.origin.absoluteString; loadBrokerSession(); status = .signedOut
         #if os(macOS)
         onStudioReset?()
+        notifyProviderAuthorizationChange()
         #endif
         return true
     }
@@ -301,6 +325,7 @@ final class RestreamChat: NSObject {
 
     func signOut() {
         sessionGeneration = UUID()
+        oauthState = nil
         authorizationJob?.cancel(); authorizationJob = nil
         var saved = true
         if usesAuthorizationService {
@@ -317,41 +342,50 @@ final class RestreamChat: NSObject {
         }
         tokenRefreshTask?.cancel(); tokenRefreshTask = nil
         authSession?.cancel(); authSession = nil
-        #if os(macOS)
-        onStudioReset?()
-        #endif
-        closeWebSocket()
+        closeWebSocket(invalidateSession: true)
         messages.removeAll()
         status = saved ? (hasCredentials ? .signedOut : .needsCredentials)
             : .failed("Connection stopped. Stored authorization removal failed; retry sign-out when local storage is available.")
+        #if os(macOS)
+        onStudioReset?()
+        notifyProviderAuthorizationChange()
+        #endif
     }
     /// Cancel this connection without revoking another workspace's account.
     func cancelConnection() {
-        sessionGeneration = UUID(); authorizationJob?.cancel(); authorizationJob = nil
+        sessionGeneration = UUID(); oauthState = nil; authorizationJob?.cancel(); authorizationJob = nil
         brokerSession?.cancel(); tokenRefreshTask?.cancel(); tokenRefreshTask = nil
         authSession?.cancel(); authSession = nil
-        closeWebSocket()
+        closeWebSocket(invalidateSession: true)
+        status = hasCredentials ? .signedOut : .needsCredentials
         #if os(macOS)
         onStudioReset?()
+        notifyProviderAuthorizationChange()
         #endif
-        status = hasCredentials ? .signedOut : .needsCredentials
     }
 
     // Provider code and confidential tokens stay at the configured broker.
     private func startAuthorization() {
         guard let brokerSession else { startPersonalAuthorization(); return }
         sessionGeneration = UUID(); let generation = sessionGeneration
+        oauthState = nil
         authorizationJob?.cancel(); authSession?.cancel(); status = .connecting
         authorizationJob = Task { [weak self] in
             do {
                 let attempt = try await brokerSession.begin()
                 guard let self, self.sessionGeneration == generation, !Task.isCancelled else { return }
+                #if os(macOS)
+                self.notifyProviderAuthorizationChange()
+                #endif
                 let session = ASWebAuthenticationSession(url: attempt.authorizationURL, callbackURLScheme: RestreamAPI.redirectScheme) { @Sendable [weak self] callback, error in
                     Task { @MainActor in
                         guard let self, self.sessionGeneration == generation else { return }
                         if let error {
                             brokerSession.cancel()
                             self.status = (error as? ASWebAuthenticationSessionError)?.code == .canceledLogin ? .signedOut : .failed("Authorization is unavailable. Review the service configuration.")
+                            #if os(macOS)
+                            self.notifyProviderAuthorizationChange()
+                            #endif
                             return
                         }
                         guard let callback else { self.status = .failed("Authorization did not return a callback."); return }
@@ -359,20 +393,35 @@ final class RestreamChat: NSObject {
                             do {
                                 let value = try await brokerSession.complete(attempt, callback: callback)
                                 guard let self, self.sessionGeneration == generation, !Task.isCancelled else { return }
+                                #if os(macOS)
+                                self.notifyProviderAuthorizationChange()
+                                #endif
                                 self.openWebSocket(token: value.access)
                             } catch {
                                 guard let self, self.sessionGeneration == generation, !Task.isCancelled else { return }
                                 self.status = .failed("Authorization could not be accepted. Reconnect through the configured service.")
+                                #if os(macOS)
+                                self.notifyProviderAuthorizationChange()
+                                #endif
                             }
                         }
                     }
                 }
                 session.presentationContextProvider = self; session.prefersEphemeralWebBrowserSession = false
                 self.authSession = session
-                if !session.start() { brokerSession.cancel(); self.status = .failed("Authorization browser could not be opened.") }
+                if !session.start() {
+                    brokerSession.cancel()
+                    self.status = .failed("Authorization browser could not be opened.")
+                    #if os(macOS)
+                    self.notifyProviderAuthorizationChange()
+                    #endif
+                }
             } catch {
                 guard let self, self.sessionGeneration == generation, !Task.isCancelled else { return }
                 self.status = .failed("The Restream authorization service is unavailable or unconfigured.")
+                #if os(macOS)
+                self.notifyProviderAuthorizationChange()
+                #endif
             }
         }
     }
@@ -390,9 +439,17 @@ final class RestreamChat: NSObject {
         let generation = sessionGeneration
         do {
             _ = try await brokerSession.refresh()
+            #if os(macOS)
+            notifyProviderAuthorizationChange()
+            #endif
             return sessionGeneration == generation && !Task.isCancelled
         } catch {
-            if (error as? ProviderFailure)?.kind == .authorization, sessionGeneration == generation { brokerSession.forget() }
+            if (error as? ProviderFailure)?.kind == .authorization, sessionGeneration == generation {
+                brokerSession.forget()
+                #if os(macOS)
+                notifyProviderAuthorizationChange()
+                #endif
+            }
             return false
         }
     }
@@ -426,10 +483,15 @@ final class RestreamChat: NSObject {
         session.presentationContextProvider = self
         session.prefersEphemeralWebBrowserSession = false
         authSession = session
-        if !session.start() { status = .failed("Restream sign-in could not open.") }
+        if !session.start() {
+            oauthState = nil
+            status = .failed("Restream sign-in could not open.")
+        }
     }
 
     private func handleCallback(_ url: URL?, error: Error?) {
+        let expectedState = oauthState
+        oauthState = nil
         if let error {
             // User-cancelled is not an error worth surfacing.
             if (error as? ASWebAuthenticationSessionError)?.code == .canceledLogin {
@@ -445,11 +507,11 @@ final class RestreamChat: NSObject {
               items.filter({ $0.name == "code" }).count == 1,
               items.filter({ $0.name == "state" }).count == 1,
               let code = items.first(where: { $0.name == "code" })?.value, !code.isEmpty,
-              items.first(where: { $0.name == "state" })?.value == oauthState else {
+              let expectedState, !expectedState.isEmpty,
+              items.first(where: { $0.name == "state" })?.value == expectedState else {
             status = .failed("Authorization failed or was tampered with.")
             return
         }
-        oauthState = nil
         let generation = sessionGeneration
         authorizationJob = Task { [weak self] in
             await self?.exchangeCode(code, generation: generation)
@@ -481,7 +543,7 @@ final class RestreamChat: NSObject {
             // Definitive OAuth rejection (400/401): clear dead tokens so the user
             // gets a clean sign-in prompt instead of looping on revoked tokens.
             if sessionGeneration == generation, var account = personal {
-                account.access = nil; account.refresh = nil; account.expiresAt = nil
+                account.access = nil; account.refresh = nil; account.scopes = nil; account.expiresAt = nil
                 _ = persist(account)
             }
             chatLog.error("Personal Restream token revoked; cleared stored grant")
@@ -541,7 +603,7 @@ final class RestreamChat: NSObject {
         var comps = URLComponents(string: RestreamAPI.chatWebSocketURL)!
         comps.queryItems = [.init(name: "accessToken", value: token)]
         guard let url = comps.url else { return }
-        let task = wsSession.webSocketTask(with: url)
+        let task = activeWebSocketSession().webSocketTask(with: url)
         task.maximumMessageSize = 262_144
         webSocket = task
         status = .connecting
@@ -572,7 +634,7 @@ final class RestreamChat: NSObject {
             Task { @MainActor in
                 guard let self, self.webSocket === socket else { return }
                 guard self.hasCredentials, self.accessToken != nil else {
-                    self.closeWebSocket(); self.status = .signedOut
+                    self.closeWebSocket(invalidateSession: true); self.status = .signedOut
                     #if os(macOS)
                     self.onStudioReset?()
                     #endif
@@ -597,6 +659,7 @@ final class RestreamChat: NSObject {
                     self.wsPingTask?.cancel(); self.wsPingTask = nil
                     chatLog.error("Chat socket closed with code \((error as NSError).code)")
                     guard self.reconnectAttempts < 5 else {
+                        self.closeWebSocket(invalidateSession: true)
                         self.status = .failed("Chat disconnected — reconnect to retry."); return
                     }
                     self.reconnectAttempts += 1
@@ -622,6 +685,7 @@ final class RestreamChat: NSObject {
                         if let token = self.accessToken {
                             self.openWebSocket(token: token)
                         } else {
+                            self.closeWebSocket(invalidateSession: true)
                             self.status = .signedOut
                         }
                     }
@@ -715,13 +779,6 @@ extension RestreamChat: ASWebAuthenticationPresentationContextProviding {
     }
 }
 
-private final class RestreamNoRedirect: NSObject, URLSessionTaskDelegate {
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-        completionHandler(nil)
-    }
-}
-
 struct RestreamPersonalSignIn: View {
     let chat: RestreamChat
     @State private var clientID = ""
@@ -736,7 +793,7 @@ struct RestreamPersonalSignIn: View {
             TextField("Client ID", text: $clientID)
                 .autocorrectionDisabled()
             SecureField("Client Secret", text: $secret)
-            Text("Register streamchat://oauth as the redirect URI for your Restream application and enable chat.read.")
+            Text("Register streamchat://oauth as the redirect URI for your Restream application and enable chat.read, channels.read, and stream.read.")
                 .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             Button("Sign in with Restream…") {
                 guard chat.savePersonalCredentials(id: clientID, secret: secret) else { return }

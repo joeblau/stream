@@ -25,8 +25,10 @@ repeat the earlier Program pixel proof.
 
 Audience Events offers manual alert promotion, off at every session start.
 Choose a separate alert slot and a palette for its event type, then use **Stage
-Alert** on an accepted event. Promotion, page changes and hiding require Direct
-Live Editing to be off; **Take** publishes each change. Event arrival, changing
+Alert** on an accepted event. Explicit **Stage Alert**, page changes, and **Hide**
+work in both editing modes: when Direct Live Editing is on they publish to Program
+immediately, and when Direct Live Editing is off they edit the staged scene until
+**Take** publishes each change. Event arrival, changing
 a palette, enabling or disabling promotion, reconnecting, and reloading saved
 preferences never publish or replace a card. Normal Text messages cannot become
 audience alerts. The existing comment queue and comment slot remain independent.
@@ -59,9 +61,10 @@ to Hide and Take, avoiding an unsolicited output change.
 Animated emotes, sticker artwork, reaction feeds and unsupported provider
 events are unavailable here. Only the separately enabled static Twitch tile
 slice supports provider artwork. This sidebar does not refresh viewer metrics from chat
-payloads. Existing authorized provider-account readings in Destinations have
-their own capability and freshness checks; no combined count or unique-person
-claim is made by these cards. Adaptive/animated event media and additional
+payloads. Per-destination viewer count pills in the sidebar display only existing
+authorized direct-chat or provider-account readings (each with its own provider
+label, manual refresh, and freshness/unavailable state); no combined count or
+unique-person claim is made across services. Adaptive/animated event media and additional
 provider permissions or subscriptions require separate implementation and
 qualification.
 
@@ -70,8 +73,8 @@ Local software validation on 2026-10-21 uses
 coordinator, dispatcher, renderer and project metadata with owned temporary
 storage/defaults, nil credentials and refused desktop transport/capture. It
 checks actual Program pixels before and after Take, a native PNG and recording
-paint identity, literal braces/Unicode, off-by-default and direct-live guards,
-separate/shared-capacity slots, staged Hide/pages, removed-event refusal,
+paint identity, literal braces/Unicode, off-by-default guard and explicit
+direct-live publication, separate/shared-capacity slots, staged Hide/pages, removed-event refusal,
 oversized preference refusal, stale-session fences, and palette reload without
 rearming. `run_studio_chat_harness.zsh` checks supported
 classification/filter bounds; the direct-chat fixture checks actual public

@@ -11,6 +11,10 @@ export async function provider(request: Request): Promise<Response> {
     if (u.pathname === '/release') { digestRelease?.(); digestRelease = undefined; held = false; release?.(); release = undefined; }
     if (u.pathname === '/reject') status = 400;
     if (u.pathname === '/redirect') status = 302;
+    if (u.pathname === '/rate-limit') status = 429;
+    if (u.pathname === '/server-error') status = 503;
+    if (u.pathname === '/unauthorized') status = 401;
+    if (u.pathname === '/ok') status = 200;
     return Response.json({ calls, entered: release !== undefined || digestRelease !== undefined });
   }
   if (u.href !== 'https://api.restream.io/oauth/token' || request.method !== 'POST') throw new Error('Unapproved fixture outbound request');

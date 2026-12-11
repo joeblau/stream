@@ -236,7 +236,21 @@ final class ProviderHTTPServerFixture: @unchecked Sendable {
 }
 @MainActor final class FixtureRestream: ProviderRestreamBoundary {
     var hasProviderAuthorization = false
-    func signOut() { hasProviderAuthorization = false }
+    var providerAuthorizationGeneration: UUID?
+    var providerGrantedScopes: Set<String>?
+    var onProviderAuthorizationChange: (@MainActor () -> Void)?
+    func signIn(scopes: Set<String> = ["chat.read", "channels.read", "stream.read"]) {
+        hasProviderAuthorization = true
+        providerAuthorizationGeneration = UUID()
+        providerGrantedScopes = scopes
+        onProviderAuthorizationChange?()
+    }
+    func signOut() {
+        hasProviderAuthorization = false
+        providerAuthorizationGeneration = nil
+        providerGrantedScopes = nil
+        onProviderAuthorizationChange?()
+    }
     func authorizedProviderRequest(_ request: URLRequest) async throws -> Data { throw ProviderFailure(.authorization) }
 }
 @main struct ProviderAccountsHarness {
@@ -257,6 +271,7 @@ final class ProviderHTTPServerFixture: @unchecked Sendable {
         try await sameClientAuthorizationDuringRefresh()
         try await twitchValidationDuringRefresh()
         try await nativeSession()
+        try await nativeTwitchValidationCacheAndRestreamSync()
         try await nativeYouTubeRateLimit()
         try await nativeChatLateReplies()
         try await nativeChatRevocation()
@@ -1010,5 +1025,91 @@ final class ProviderHTTPServerFixture: @unchecked Sendable {
         precondition(lateSession.snapshot(.youtube).channels.isEmpty && !lateSession.snapshot(.youtube).isWorking)
         check(await !lateVault.hasToken(.youtube), "A closed workspace accepted a late OAuth grant")
 
+    }
+    @MainActor static func nativeTwitchValidationCacheAndRestreamSync() async throws {
+        @MainActor final class CallCounter { var count = 0 }
+        let http = ProviderHTTPFixture(), restream = FixtureRestream()
+        let vault = ProviderTokenVault(keychain: MemoryProviderCredentials(), transport: { try await http.send($0) })
+        let initial = try await vault.configure(.twitch, clientID: "client")
+        try await vault.accept(.init(access: "twitch-v1", refresh: "r1", expiresAt: .distantFuture, scopes: []),
+                               provider: .twitch, generation: initial)
+        let session = ProviderAccountSession(restream: restream, vault: vault, transport: { try await http.send($0) }, openBrowser: { url in
+            if url.host == "accounts.google.com" {
+                let items = URLComponents(url: url, resolvingAgainstBaseURL: false)!.queryItems!
+                let redirect = items.first { $0.name == "redirect_uri" }!.value!, state = items.first { $0.name == "state" }!.value!
+                Task { _ = try? await URLSession.shared.data(from: URL(string: "\(redirect)?code=fixture-code&state=\(state)")!) }
+            }
+            return true
+        })
+        defer { session.shutdown() }
+        // Wait for boot validation of the initial Twitch credential.
+        await settle { @MainActor in session.snapshot(.twitch).hasCredential && !session.snapshot(.twitch).scopes.isEmpty }
+        let bootValidations = await http.allRequests().filter { $0.url?.path == "/oauth2/validate" }.count
+        check(bootValidations == 1, "Expected initial Twitch validation on boot")
+        // Same vault generation within 30s reuses the cached validation.
+        session.refresh(.twitch)
+        await settle { @MainActor in !session.snapshot(.twitch).isWorking }
+        check(await http.allRequests().filter { $0.url?.path == "/oauth2/validate" }.count == 1,
+              "Same-generation Twitch refresh unexpectedly revalidated within 30s")
+        // Replacing the token in the shared vault invalidates the generation-keyed cache.
+        let replacement = try await vault.configure(.twitch, clientID: "client")
+        try await vault.accept(.init(access: "twitch-v2", refresh: "r2", expiresAt: .distantFuture, scopes: []),
+                               provider: .twitch, generation: replacement)
+        session.refresh(.twitch)
+        await settle { @MainActor in !session.snapshot(.twitch).isWorking }
+        check(await http.allRequests().filter { $0.url?.path == "/oauth2/validate" }.count == 2,
+              "Token replacement reused stale Twitch validation cache")
+        session.refresh(.twitch)
+        await settle { @MainActor in !session.snapshot(.twitch).isWorking }
+        check(await http.allRequests().filter { $0.url?.path == "/oauth2/validate" }.count == 2,
+              "Second refresh on replaced generation did not reuse fresh validation cache")
+        // Failed authorization intent clears the validation cache immediately.
+        session.authorize(.twitch, clientID: "")
+        await settle { @MainActor in !session.snapshot(.twitch).isWorking }
+        session.refresh(.twitch)
+        await settle { @MainActor in !session.snapshot(.twitch).isWorking }
+        check(await http.allRequests().filter { $0.url?.path == "/oauth2/validate" }.count == 3,
+              "Failed Twitch authorization kept stale validation cache")
+        // Forget clears the validation cache; subsequent re-acceptance validates fresh.
+        session.forget(.twitch)
+        await settle { @MainActor in !session.snapshot(.twitch).isWorking }
+        let reconnected = try await vault.configure(.twitch, clientID: "client")
+        try await vault.accept(.init(access: "twitch-v3", refresh: "r3", expiresAt: .distantFuture, scopes: []),
+                               provider: .twitch, generation: reconnected)
+        session.refresh(.twitch)
+        await settle { @MainActor in !session.snapshot(.twitch).isWorking }
+        check(await http.allRequests().filter { $0.url?.path == "/oauth2/validate" }.count == 4,
+              "Forget did not clear Twitch validation cache")
+
+        // OAuth sign-in must not auto-connect direct chat or spend YouTube chat quota.
+        let chatCalls = CallCounter()
+        let directChat = StudioDirectChatManager(
+            request: { _, _ in chatCalls.count += 1; throw ProviderFailure(.unavailable) },
+            identity: { _ in chatCalls.count += 1; throw ProviderFailure(.unavailable) },
+            emit: { _ in }
+        )
+        session.directChat = directChat
+        session.authorize(.youtube, clientID: "client")
+        await settle { @MainActor in session.snapshot(.youtube).channels.count == 1 && !session.snapshot(.youtube).isWorking }
+        try await Task.sleep(for: .milliseconds(20))
+        precondition(directChat.snapshot(.youtube).state == "Offline" && chatCalls.count == 0,
+                     "YouTube OAuth sign-in unexpectedly auto-connected direct chat")
+        check(await http.allRequests().filter { $0.url?.path == "/youtube/v3/liveChat/messages" }.isEmpty,
+              "YouTube OAuth sign-in emitted liveChat polling requests")
+
+        // Restream sign-in/sign-out syncs hasCredential and scopes immediately without manual refresh.
+        precondition(!session.snapshot(.restream).hasCredential && session.snapshot(.restream).scopes.isEmpty)
+        restream.signIn()
+        precondition(session.snapshot(.restream).hasCredential &&
+                     session.snapshot(.restream).scopes == ["channels.read", "chat.read", "stream.read"],
+                     "Restream sign-in did not immediately sync ProviderAccountSession.hasCredential")
+        restream.signOut()
+        precondition(!session.snapshot(.restream).hasCredential && session.snapshot(.restream).scopes.isEmpty &&
+                     session.snapshot(.restream).verifiedAt == nil,
+                     "Restream sign-out did not immediately clear ProviderAccountSession.hasCredential")
+        session.shutdown()
+        precondition(restream.onProviderAuthorizationChange == nil,
+                     "ProviderAccountSession.shutdown did not clear Restream observation callback")
+        print("PASS: generation-keyed Twitch validation cache, no auto-chat on OAuth sign-in, and immediate Restream hasCredential sync")
     }
 }

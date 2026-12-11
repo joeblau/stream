@@ -21,6 +21,30 @@ private struct ChatComposeRequest: Identifiable {
     let reply: StudioChatMessage?
 }
 
+private enum ChatProviderSeverity: Int, Comparable {
+    case offline = 0
+    case connected = 1
+    case connecting = 2
+    case warning = 3
+    case error = 4
+
+    static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
+}
+
+private struct ChatProviderStatus: Identifiable, Equatable {
+    let provider: ManagedProvider
+    let isConnected: Bool
+    let severity: ChatProviderSeverity
+    let statusLabel: String
+    let detail: String?
+    let target: String?
+    let showsInlineBanner: Bool
+    let isDismissible: Bool
+    let signature: String
+
+    var id: ManagedProvider { provider }
+}
+
 /// The chat column: every connected network's public messages as one
 /// conversation —
 ///
@@ -45,9 +69,21 @@ struct ChatSidebarView: View {
     @State private var showingFilters = false
     @State private var searchText = ""
     @State private var filterScope: ChatFilterScope = .all
+    @State private var alertEventFilter: StudioAudienceEventKind?
     @State private var showingOverlayPopover = false
+    @State private var showingConnectionsPopover = false
+    @State private var dismissedStatusSignatures: Set<String> = []
+    @State private var dismissedReceiptIDs: Set<UUID> = []
+    @State private var observedPendingReceiptIDs: Set<UUID> = []
+    @State private var clockTick: Date = .distantPast
     @State private var composeRequest: ChatComposeRequest?
     @State private var moderationReview: ChatModerationReview?
+
+    private static let routineDirectChatNotices: Set<String> = [
+        "YouTube REST polling follows the provider interval; limited recent history and quota apply.",
+        "Own-channel public EventSub chat. A lost session may leave an unrecoverable message gap.",
+        "Provider acknowledged the action. Sends appear only when delivered by the public reader."
+    ]
 
     private var isFiltering: Bool {
         !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || filterScope != .all
@@ -60,6 +96,16 @@ struct ChatSidebarView: View {
             if seen.insert(message.platform).inserted { result.append(message.platform) }
         }
         return result
+    }
+
+    private var audienceEventCounts: [StudioAudienceEventKind: Int] {
+        var counts: [StudioAudienceEventKind: Int] = [:]
+        for message in coordinator.queue.messages {
+            if let event = message.audienceEvent, event.supportsAlert {
+                counts[event, default: 0] += 1
+            }
+        }
+        return counts
     }
 
     private var displayedMessages: [StudioChatMessage] {
@@ -76,6 +122,9 @@ struct ChatSidebarView: View {
                 $0.author.localizedCaseInsensitiveContains(query) || $0.text.localizedCaseInsensitiveContains(query)
             }
         case .alerts:
+            if let eventKind = alertEventFilter {
+                return coordinator.queue.filtered(search: query, audienceEvent: eventKind)
+            }
             let base = query.isEmpty ? coordinator.queue.messages : coordinator.queue.filtered(search: query)
             return base.filter { $0.audienceEvent?.supportsAlert == true }
         case .platform(let platform):
@@ -88,9 +137,58 @@ struct ChatSidebarView: View {
         return direct.canSend(.youtube) || direct.canSend(.twitch)
     }
 
+    private var pendingReceiptIDs: [UUID] {
+        coordinator.directChat?.receipts.filter(\.state.isPending).map(\.id) ?? []
+    }
+
+    private var activeReceipts: [DirectChatWriteReceipt] {
+        guard let manager = coordinator.directChat else { return [] }
+        let all = manager.receipts
+        guard !all.isEmpty else { return [] }
+        let latestBatchID = all.last?.batchID
+        return all.filter { receipt in
+            if receipt.state.isPending { return true }
+            guard !dismissedReceiptIDs.contains(receipt.id) else { return false }
+            return receipt.batchID == latestBatchID || observedPendingReceiptIDs.contains(receipt.id)
+        }
+    }
+
+    private func needsFreshnessClock(at now: Date, viewerItems: [StudioChatCoordinator.DestinationViewerSummary]) -> Bool {
+        if let direct = coordinator.directChat {
+            for provider in [ManagedProvider.youtube, .twitch] {
+                if let retry = direct.snapshot(provider).retryUntil, retry > now { return true }
+                if let retry = direct.audience(provider).retryUntil, retry > now { return true }
+            }
+        }
+        return viewerItems.contains { item in
+            if item.state == .fresh { return true }
+            if let retry = item.retryUntil, retry > now { return true }
+            return false
+        }
+    }
+
     var body: some View {
+        let _ = clockTick
+        let now = Date()
+        let receipts = activeReceipts
+        let coveredWriteFailureProviders = Set(receipts.compactMap { receipt -> ManagedProvider? in
+            switch receipt.state {
+            case .rejected, .unconfirmed: receipt.provider
+            case .sending, .acknowledged, .notSent, .stopped: nil
+            }
+        })
+        let statuses = providerStatuses(at: now, coveredWriteFailureProviders: coveredWriteFailureProviders)
+        let viewerItems = coordinator.viewerSummaries(at: now)
+        let inlineNotices = statuses.filter { $0.showsInlineBanner && !dismissedStatusSignatures.contains($0.signature) }
+        let runClock = needsFreshnessClock(at: now, viewerItems: viewerItems)
         VStack(alignment: .leading, spacing: 0) {
-            headerBar
+            headerBar(statuses: statuses)
+            if !viewerItems.isEmpty {
+                viewerCountsStrip(viewerItems, at: now)
+            }
+            if !inlineNotices.isEmpty {
+                providerStatusStrip(inlineNotices)
+            }
             if showingFilters || isFiltering {
                 filterBar
             }
@@ -99,6 +197,9 @@ struct ChatSidebarView: View {
             } else if !coordinator.queue.queue.isEmpty {
                 compactQueueBar
             }
+            if !receipts.isEmpty, let manager = coordinator.directChat {
+                deliveryReceiptCard(receipts, manager: manager)
+            }
             if let error = coordinator.error {
                 errorBanner(error)
             }
@@ -106,6 +207,25 @@ struct ChatSidebarView: View {
             messageStream
         }
         .frame(maxWidth: .infinity)
+        .background {
+            if runClock {
+                TimelineView(.periodic(from: .now, by: 5)) { context in
+                    Color.clear
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                        .onChange(of: context.date) { _, date in
+                            clockTick = date
+                        }
+                }
+            }
+        }
+        .onChange(of: pendingReceiptIDs, initial: true) { _, ids in
+            for id in ids { observedPendingReceiptIDs.insert(id) }
+            if let existing = coordinator.directChat.map({ Set($0.receipts.map(\.id)) }) {
+                observedPendingReceiptIDs.formIntersection(existing)
+                dismissedReceiptIDs.formIntersection(existing)
+            }
+        }
         .onDisappear { coordinator.retainReadingPosition(nil) }
         .studioSheet(item: $composeRequest) { request in
             if let manager = coordinator.directChat {
@@ -128,14 +248,14 @@ struct ChatSidebarView: View {
         }
     }
 
-    // MARK: - Header
+    // MARK: - Header, Provider Status & Viewer Counts
 
-    private var headerBar: some View {
+    private func headerBar(statuses: [ChatProviderStatus]) -> some View {
         HStack(spacing: 8) {
             Text("Chat")
                 .studioTextStyle(.headline)
                 .accessibilityAddTraits(.isHeader)
-            connectionBadge
+            connectionBadge(statuses: statuses)
             Spacer(minLength: 4)
             if !coordinator.isAnyChatConnected && !coordinator.isAnyChatConnecting {
                 connectButton("Connect")
@@ -155,18 +275,687 @@ struct ChatSidebarView: View {
     }
 
     @ViewBuilder
-    private var connectionBadge: some View {
-        if coordinator.isAnyChatConnected {
-            Circle()
-                .fill(.green)
-                .frame(width: 7, height: 7)
-                .help("Chat connected")
-                .accessibilityLabel("Chat connected")
-        } else if coordinator.isAnyChatConnecting {
+    private func connectionBadge(statuses: [ChatProviderStatus]) -> some View {
+        let connectedCount = statuses.filter(\.isConnected).count
+        let highestIssue = statuses.filter { $0.severity >= .connecting }.max(by: { $0.severity < $1.severity })
+        if connectedCount > 0 || highestIssue != nil {
+            Button {
+                showingConnectionsPopover = true
+            } label: {
+                HStack(spacing: 4) {
+                    if let issue = highestIssue {
+                        switch issue.severity {
+                        case .error:
+                            Image(systemName: "xmark.octagon.fill")
+                                .studioTextStyle(.caption2)
+                                .foregroundStyle(.red)
+                                .accessibilityHidden(true)
+                            Text(connectedCount > 0 ? "\(connectedCount) · Failed" : "Failed")
+                                .studioTextStyle(.caption2, weight: .semibold)
+                                .foregroundStyle(.primary)
+                        case .warning:
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .studioTextStyle(.caption2)
+                                .foregroundStyle(.orange)
+                                .accessibilityHidden(true)
+                            Text(connectedCount > 0 ? "\(connectedCount) · Notice" : shortHeaderStatus(issue.statusLabel))
+                                .studioTextStyle(.caption2, weight: .semibold)
+                                .foregroundStyle(.primary)
+                        case .connecting:
+                            ProgressView()
+                                .controlSize(.mini)
+                                .accessibilityHidden(true)
+                            Text(connectedCount > 0 ? "\(connectedCount) · Connecting" : "Connecting")
+                                .studioTextStyle(.caption2, weight: .medium)
+                                .foregroundStyle(.studioSecondary)
+                        case .connected, .offline:
+                            EmptyView()
+                        }
+                    } else {
+                        Image(systemName: "checkmark.circle.fill")
+                            .studioTextStyle(.caption2)
+                            .foregroundStyle(.green)
+                            .accessibilityHidden(true)
+                        Text(connectedCount == 1 ? "Live" : "\(connectedCount) Live")
+                            .studioTextStyle(.caption2, weight: .semibold)
+                            .foregroundStyle(.studioSecondary)
+                    }
+                }
+                .lineLimit(1)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(badgeBackground(for: highestIssue?.severity), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .help(connectionSummaryHelp(statuses))
+            .accessibilityLabel(connectionSummaryAccessibility(statuses))
+            .studioPopover(isPresented: $showingConnectionsPopover, arrowEdge: .bottom) {
+                connectionsPopover(statuses)
+            }
+        }
+    }
+
+    private func badgeBackground(for issueSeverity: ChatProviderSeverity?) -> Color {
+        switch issueSeverity {
+        case .error: Color.red.opacity(0.16)
+        case .warning: Color.orange.opacity(0.16)
+        default: Color.primary.opacity(0.07)
+        }
+    }
+
+    private func shortHeaderStatus(_ label: String) -> String {
+        switch label {
+        case "Rate limited": "Limited"
+        case "Reconnecting": "Reconnecting"
+        case "Choose a live broadcast", "No live broadcast": "Setup"
+        default: "Notice"
+        }
+    }
+
+    private func connectionSummaryHelp(_ statuses: [ChatProviderStatus]) -> String {
+        let active = statuses.filter { $0.severity != .offline }
+        let summary = active.map { "\($0.provider.name): \($0.statusLabel)" }.joined(separator: " · ")
+        return summary.isEmpty ? "View per-provider chat connection status" : "\(summary) — click for details"
+    }
+
+    private func connectionSummaryAccessibility(_ statuses: [ChatProviderStatus]) -> String {
+        let active = statuses.filter { $0.severity != .offline }
+        let summary = active.map { "\($0.provider.name) \($0.statusLabel)" }.joined(separator: ", ")
+        return "Chat connections: \(summary)"
+    }
+
+    private func connectionsPopover(_ statuses: [ChatProviderStatus]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Chat Connections")
+                    .studioTextStyle(.headline)
+                Spacer()
+                Button("Settings…") {
+                    showingConnectionsPopover = false
+                    coordinator.openCommentSettings()
+                }
+                .controlSize(.small)
+            }
+            Divider()
+            ForEach(statuses) { item in
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        ChatPlatformIcon(platform: item.provider.name, size: 13)
+                        Text(item.provider.name)
+                            .studioTextStyle(.callout, weight: .semibold)
+                        Spacer(minLength: 6)
+                        providerSeverityIcon(item.severity)
+                        Text(item.statusLabel)
+                            .studioTextStyle(.caption, weight: .medium)
+                            .foregroundStyle(.studioSecondary)
+                    }
+                    if let target = item.target {
+                        Text(target)
+                            .studioTextStyle(.caption2)
+                            .foregroundStyle(.studioSecondary)
+                            .textSelection(.enabled)
+                    }
+                    if let detail = item.detail, !detail.isEmpty {
+                        Text(detail)
+                            .studioTextStyle(.caption)
+                            .foregroundStyle(item.severity >= .warning ? AnyShapeStyle(.primary) : AnyShapeStyle(.studioSecondary))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .padding(14)
+        .frame(width: 310)
+    }
+
+    @ViewBuilder
+    private func providerSeverityIcon(_ severity: ChatProviderSeverity) -> some View {
+        switch severity {
+        case .error:
+            Image(systemName: "xmark.octagon.fill")
+                .studioTextStyle(.caption)
+                .foregroundStyle(.red)
+                .accessibilityHidden(true)
+        case .warning:
+            Image(systemName: "exclamationmark.triangle.fill")
+                .studioTextStyle(.caption)
+                .foregroundStyle(.orange)
+                .accessibilityHidden(true)
+        case .connecting:
             ProgressView()
                 .controlSize(.mini)
-                .help("Connecting to chat…")
+                .accessibilityHidden(true)
+        case .connected:
+            Image(systemName: "checkmark.circle.fill")
+                .studioTextStyle(.caption)
+                .foregroundStyle(.green)
+                .accessibilityHidden(true)
+        case .offline:
+            Image(systemName: "slash.circle")
+                .studioTextStyle(.caption)
+                .foregroundStyle(.studioSecondary)
+                .accessibilityHidden(true)
         }
+    }
+
+    private func providerStatusStrip(_ items: [ChatProviderStatus]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(items) { item in
+                let tint: Color? = switch item.severity {
+                case .error: Color.red.opacity(0.10)
+                case .warning: Color.orange.opacity(0.09)
+                default: nil
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        providerSeverityIcon(item.severity)
+                        ChatPlatformIcon(platform: item.provider.name, size: 11)
+                        Text("\(item.provider.name) · \(item.statusLabel)")
+                            .studioTextStyle(.caption, weight: .semibold)
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        if item.severity >= .warning {
+                            Button("Settings…") { coordinator.openCommentSettings() }
+                                .controlSize(.mini)
+                                .buttonStyle(.bordered)
+                                .accessibilityLabel("Open chat settings for \(item.provider.name)")
+                        }
+                        if item.isDismissible {
+                            Button {
+                                dismissedStatusSignatures.insert(item.signature)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .studioTextStyle(.caption2)
+                                    .foregroundStyle(.studioSecondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Dismiss \(item.provider.name) status notice")
+                        }
+                    }
+                    if let detail = item.detail, !detail.isEmpty {
+                        Text(detail)
+                            .studioTextStyle(.caption)
+                            .foregroundStyle(.studioSecondary)
+                            .lineLimit(3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .studioInteractiveGlass(in: RoundedRectangle(cornerRadius: StudioChromeMetrics.cardRadius, style: .continuous),
+                                        tint: tint)
+                .accessibilityElement(children: .contain)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.bottom, 6)
+    }
+
+    private func providerStatuses(at date: Date, coveredWriteFailureProviders: Set<ManagedProvider>) -> [ChatProviderStatus] {
+        [
+            restreamProviderStatus(),
+            directProviderStatus(.youtube, at: date, coveredWriteFailureProviders: coveredWriteFailureProviders),
+            directProviderStatus(.twitch, at: date, coveredWriteFailureProviders: coveredWriteFailureProviders)
+        ]
+    }
+
+    private func restreamProviderStatus() -> ChatProviderStatus {
+        switch coordinator.restream.status {
+        case .connected:
+            let failedRelays = coordinator.connections
+                .filter { !$0.key.hasPrefix("direct:") && $0.value.state.caseInsensitiveCompare("error") == .orderedSame }
+                .values.map(\.platform)
+                .sorted()
+            if !failedRelays.isEmpty {
+                let detail = "Relayed channel error: \(failedRelays.joined(separator: ", "))."
+                return ChatProviderStatus(
+                    provider: .restream,
+                    isConnected: true,
+                    severity: .warning,
+                    statusLabel: "Relay issue",
+                    detail: detail,
+                    target: nil,
+                    showsInlineBanner: true,
+                    isDismissible: true,
+                    signature: "restream|relay-error|\(detail)"
+                )
+            }
+            return ChatProviderStatus(
+                provider: .restream,
+                isConnected: true,
+                severity: .connected,
+                statusLabel: "Connected",
+                detail: nil,
+                target: nil,
+                showsInlineBanner: false,
+                isDismissible: false,
+                signature: "restream|connected"
+            )
+        case .connecting:
+            return ChatProviderStatus(
+                provider: .restream,
+                isConnected: false,
+                severity: .connecting,
+                statusLabel: "Connecting",
+                detail: "Connecting to Restream chat…",
+                target: nil,
+                showsInlineBanner: true,
+                isDismissible: false,
+                signature: "restream|connecting"
+            )
+        case .failed(let message):
+            return ChatProviderStatus(
+                provider: .restream,
+                isConnected: false,
+                severity: .error,
+                statusLabel: "Failed",
+                detail: message,
+                target: nil,
+                showsInlineBanner: true,
+                isDismissible: true,
+                signature: "restream|failed|\(message)"
+            )
+        case .signedOut, .needsCredentials:
+            return ChatProviderStatus(
+                provider: .restream,
+                isConnected: false,
+                severity: .offline,
+                statusLabel: "Offline",
+                detail: nil,
+                target: nil,
+                showsInlineBanner: false,
+                isDismissible: false,
+                signature: "restream|offline"
+            )
+        }
+    }
+
+    private func directProviderStatus(_ provider: ManagedProvider, at date: Date, coveredWriteFailureProviders: Set<ManagedProvider>) -> ChatProviderStatus {
+        guard let snap = coordinator.directChat?.snapshot(provider) else {
+            return ChatProviderStatus(
+                provider: provider,
+                isConnected: false,
+                severity: .offline,
+                statusLabel: "Offline",
+                detail: nil,
+                target: nil,
+                showsInlineBanner: false,
+                isDismissible: false,
+                signature: "\(provider.rawValue)|offline"
+            )
+        }
+        let target: String? = snap.target.isEmpty ? nil : (provider == .youtube ? "Broadcast: \(snap.target)" : "Channel: \(snap.target)")
+        let cooldownActive = snap.retryUntil.map { $0 > date } == true
+        let cooldownNote = cooldownActive ? snap.retryUntil.map { "Cooldown until \($0.formatted(date: .omitted, time: .standard))." } : nil
+        let degradedNotice = snap.notice.flatMap { Self.routineDirectChatNotices.contains($0) ? nil : $0 }
+
+        if snap.state == "Failed" {
+            let detail = [snap.failure, cooldownNote, degradedNotice].compactMap { $0 }.joined(separator: " ")
+            let resolved = detail.isEmpty ? "Connection failed. Check account authorization in Settings." : detail
+            return ChatProviderStatus(
+                provider: provider,
+                isConnected: false,
+                severity: .error,
+                statusLabel: "Failed",
+                detail: resolved,
+                target: target,
+                showsInlineBanner: true,
+                isDismissible: true,
+                signature: "\(provider.rawValue)|failed|\(resolved)"
+            )
+        }
+
+        if snap.isConnected {
+            if let failure = snap.failure {
+                let detail = [failure, cooldownNote].compactMap { $0 }.joined(separator: " ")
+                let coveredByReceipt = !cooldownActive && coveredWriteFailureProviders.contains(provider)
+                return ChatProviderStatus(
+                    provider: provider,
+                    isConnected: true,
+                    severity: .warning,
+                    statusLabel: cooldownActive ? "Rate limited" : "Action issue",
+                    detail: detail,
+                    target: target,
+                    showsInlineBanner: !coveredByReceipt,
+                    isDismissible: !cooldownActive,
+                    signature: "\(provider.rawValue)|connected-failure|\(detail)"
+                )
+            }
+            if cooldownActive {
+                let detail = [cooldownNote, degradedNotice].compactMap { $0 }.joined(separator: " ")
+                return ChatProviderStatus(
+                    provider: provider,
+                    isConnected: true,
+                    severity: .warning,
+                    statusLabel: "Rate limited",
+                    detail: detail,
+                    target: target,
+                    showsInlineBanner: true,
+                    isDismissible: false,
+                    signature: "\(provider.rawValue)|connected-cooldown|\(detail)"
+                )
+            }
+            if let degradedNotice {
+                return ChatProviderStatus(
+                    provider: provider,
+                    isConnected: true,
+                    severity: .warning,
+                    statusLabel: "Notice",
+                    detail: degradedNotice,
+                    target: target,
+                    showsInlineBanner: true,
+                    isDismissible: true,
+                    signature: "\(provider.rawValue)|connected-notice|\(degradedNotice)"
+                )
+            }
+            return ChatProviderStatus(
+                provider: provider,
+                isConnected: true,
+                severity: .connected,
+                statusLabel: "Connected",
+                detail: snap.notice,
+                target: target,
+                showsInlineBanner: false,
+                isDismissible: false,
+                signature: "\(provider.rawValue)|connected"
+            )
+        }
+
+        if snap.state.hasPrefix("Rate limited;") {
+            let detail = [cooldownNote, snap.notice].compactMap { $0 }.joined(separator: " ")
+            return ChatProviderStatus(
+                provider: provider,
+                isConnected: false,
+                severity: .warning,
+                statusLabel: "Rate limited",
+                detail: detail.isEmpty ? snap.state : detail,
+                target: target,
+                showsInlineBanner: true,
+                isDismissible: false,
+                signature: "\(provider.rawValue)|rate-limited|\(detail)"
+            )
+        }
+
+        if snap.state == "Reconnecting" {
+            let detail = snap.notice ?? "Connection interrupted. Attempting to reconnect…"
+            return ChatProviderStatus(
+                provider: provider,
+                isConnected: false,
+                severity: .warning,
+                statusLabel: "Reconnecting",
+                detail: detail,
+                target: target,
+                showsInlineBanner: true,
+                isDismissible: false,
+                signature: "\(provider.rawValue)|reconnecting|\(detail)"
+            )
+        }
+
+        if snap.publicReaderState == "connecting" {
+            return ChatProviderStatus(
+                provider: provider,
+                isConnected: false,
+                severity: .connecting,
+                statusLabel: "Connecting",
+                detail: snap.state,
+                target: target,
+                showsInlineBanner: true,
+                isDismissible: false,
+                signature: "\(provider.rawValue)|connecting|\(snap.state)"
+            )
+        }
+
+        if snap.state != "Offline" {
+            let fallback: String = switch snap.state {
+            case "Choose a live broadcast": "More than one YouTube broadcast is live. Choose a broadcast in Chat Settings."
+            case "No live broadcast": "No active YouTube live broadcast was found on this account."
+            case "Chat ended": "The live chat session ended."
+            default: snap.state
+            }
+            let detail = [snap.failure, fallback].compactMap { $0 }.joined(separator: " ")
+            return ChatProviderStatus(
+                provider: provider,
+                isConnected: false,
+                severity: .warning,
+                statusLabel: snap.state,
+                detail: detail,
+                target: target,
+                showsInlineBanner: true,
+                isDismissible: true,
+                signature: "\(provider.rawValue)|state|\(snap.state)|\(detail)"
+            )
+        }
+
+        if snap.failure != nil || cooldownActive {
+            let detail = [snap.failure, cooldownNote].compactMap { $0 }.joined(separator: " ")
+            return ChatProviderStatus(
+                provider: provider,
+                isConnected: false,
+                severity: snap.failure != nil ? .error : .warning,
+                statusLabel: snap.failure != nil ? "Failed" : "Rate limited",
+                detail: detail,
+                target: target,
+                showsInlineBanner: true,
+                isDismissible: snap.failure != nil && !cooldownActive,
+                signature: "\(provider.rawValue)|offline-issue|\(detail)"
+            )
+        }
+
+        return ChatProviderStatus(
+            provider: provider,
+            isConnected: false,
+            severity: .offline,
+            statusLabel: "Offline",
+            detail: nil,
+            target: target,
+            showsInlineBanner: false,
+            isDismissible: false,
+            signature: "\(provider.rawValue)|offline"
+        )
+    }
+
+    // MARK: - Per-Destination Viewer Count Pills
+
+    private func viewerCountsStrip(_ items: [StudioChatCoordinator.DestinationViewerSummary], at date: Date) -> some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: 6) {
+                ForEach(items) { item in
+                    viewerCountPill(item, at: date)
+                }
+            }
+        }
+        .scrollIndicators(.never)
+        .padding(.horizontal, 10)
+        .padding(.bottom, 6)
+    }
+
+    private func viewerCountPill(_ item: StudioChatCoordinator.DestinationViewerSummary, at date: Date) -> some View {
+        let canManuallyRefresh = coordinator.directChat?.writeTarget(item.provider) != nil
+        return HStack(spacing: 5) {
+            ChatPlatformIcon(platform: item.provider.name, size: 11)
+            Text(item.provider.name)
+                .studioTextStyle(.caption, weight: .semibold)
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+            viewerReadout(item)
+            if canManuallyRefresh {
+                Button {
+                    coordinator.directChat?.refreshAudience(item.provider)
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .studioTextStyle(.caption2, weight: .semibold)
+                        .foregroundStyle(item.canRefresh ? AnyShapeStyle(.primary) : AnyShapeStyle(.studioSecondary))
+                }
+                .buttonStyle(.plain)
+                .disabled(!item.canRefresh)
+                .accessibilityLabel("Refresh \(item.provider.name) viewer count")
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(Color.primary.opacity(0.06), in: Capsule())
+        .overlay(Capsule().strokeBorder(viewerPillBorder(item.state), lineWidth: 0.75))
+        .help(viewerHelpText(item, at: date))
+        .accessibilityElement(children: .contain)
+    }
+
+    @ViewBuilder
+    private func viewerReadout(_ item: StudioChatCoordinator.DestinationViewerSummary) -> some View {
+        switch item.state {
+        case .fresh:
+            if let count = item.count {
+                HStack(spacing: 3) {
+                    Image(systemName: "eye.fill")
+                        .studioTextStyle(.caption2)
+                        .foregroundStyle(.green)
+                        .accessibilityHidden(true)
+                    Text(count.formatted())
+                        .studioTextStyle(.caption, weight: .semibold)
+                        .monospacedDigit()
+                        .foregroundStyle(.primary)
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(item.provider.name): \(count.formatted()) concurrent viewers, current")
+            }
+        case .stale:
+            HStack(spacing: 3) {
+                Image(systemName: "clock.badge.exclamationmark")
+                    .studioTextStyle(.caption2)
+                    .foregroundStyle(.orange)
+                    .accessibilityHidden(true)
+                if let count = item.count {
+                    Text("\(count.formatted()) · Stale")
+                        .studioTextStyle(.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(.studioSecondary)
+                } else {
+                    Text("Expired")
+                        .studioTextStyle(.caption)
+                        .foregroundStyle(.studioSecondary)
+                }
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(item.count.map { "\(item.provider.name): \($0.formatted()) viewers, out of date" }
+                                ?? "\(item.provider.name): viewer count expired")
+        case .clockChanged:
+            HStack(spacing: 3) {
+                Image(systemName: "clock.badge.exclamationmark")
+                    .studioTextStyle(.caption2)
+                    .foregroundStyle(.orange)
+                    .accessibilityHidden(true)
+                Text("Clock changed")
+                    .studioTextStyle(.caption)
+                    .foregroundStyle(.studioSecondary)
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(item.provider.name): viewer count invalidated by system clock change")
+        case .unavailable:
+            HStack(spacing: 3) {
+                Image(systemName: "eye.slash")
+                    .studioTextStyle(.caption2)
+                    .foregroundStyle(.studioSecondary)
+                    .accessibilityHidden(true)
+                Text("Unavailable")
+                    .studioTextStyle(.caption)
+                    .foregroundStyle(.studioSecondary)
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(item.provider.name): viewer count unavailable")
+        case .offline:
+            HStack(spacing: 3) {
+                Image(systemName: "slash.circle")
+                    .studioTextStyle(.caption2)
+                    .foregroundStyle(.studioSecondary)
+                    .accessibilityHidden(true)
+                Text("Offline")
+                    .studioTextStyle(.caption)
+                    .foregroundStyle(.studioSecondary)
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(item.provider.name): broadcast offline")
+        case .failed:
+            HStack(spacing: 3) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .studioTextStyle(.caption2)
+                    .foregroundStyle(.orange)
+                    .accessibilityHidden(true)
+                Text("Failed")
+                    .studioTextStyle(.caption)
+                    .foregroundStyle(.studioSecondary)
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(item.provider.name): viewer count refresh failed")
+        case .refreshing:
+            HStack(spacing: 3) {
+                ProgressView()
+                    .controlSize(.mini)
+                    .accessibilityHidden(true)
+                Text("Refreshing…")
+                    .studioTextStyle(.caption)
+                    .foregroundStyle(.studioSecondary)
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Refreshing \(item.provider.name) viewer count")
+        case .notChecked:
+            HStack(spacing: 3) {
+                Image(systemName: "eye")
+                    .studioTextStyle(.caption2)
+                    .foregroundStyle(.studioSecondary)
+                    .accessibilityHidden(true)
+                Text("Not checked")
+                    .studioTextStyle(.caption)
+                    .foregroundStyle(.studioSecondary)
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(item.provider.name): viewer count not checked yet")
+        }
+    }
+
+    private func viewerPillBorder(_ state: StudioChatCoordinator.DestinationViewerSummary.State) -> Color {
+        switch state {
+        case .stale, .clockChanged, .failed: Color.orange.opacity(0.45)
+        case .fresh: Color.green.opacity(0.35)
+        default: Color.primary.opacity(0.12)
+        }
+    }
+
+    private func viewerHelpText(_ item: StudioChatCoordinator.DestinationViewerSummary, at date: Date) -> String {
+        let checked = item.observedAt.map { $0.formatted(date: .omitted, time: .standard) }
+        var parts: [String] = []
+        switch item.state {
+        case .fresh:
+            if let count = item.count {
+                parts.append("\(item.provider.name): \(count.formatted()) concurrent viewers\(checked.map { " as of \($0)" } ?? "").")
+            }
+        case .stale:
+            if let count = item.count {
+                parts.append("\(item.provider.name): last known count \(count.formatted())\(checked.map { " from \($0)" } ?? ""). Out of date.")
+            } else {
+                parts.append("\(item.provider.name): viewer reading\(checked.map { " from \($0)" } ?? "") expired.")
+            }
+        case .clockChanged:
+            parts.append("\(item.provider.name): previous reading invalidated after system clock change.")
+        case .unavailable:
+            parts.append("\(item.provider.name) did not report a viewer count\(checked.map { " at \($0)" } ?? "").")
+        case .offline:
+            parts.append("\(item.provider.name) broadcast is offline\(checked.map { " as of \($0)" } ?? "").")
+        case .failed(let reason):
+            parts.append("\(item.provider.name) viewer refresh failed: \(reason)")
+            if let count = item.count {
+                parts.append("Last known count: \(count.formatted())\(checked.map { " at \($0)" } ?? "").")
+            }
+        case .refreshing:
+            parts.append("Refreshing \(item.provider.name) concurrent viewers…")
+        case .notChecked:
+            parts.append("\(item.provider.name) viewer count has not been checked yet. Click refresh to read it.")
+        }
+        if let retryUntil = item.retryUntil, retryUntil > date {
+            parts.append("Refresh available again at \(retryUntil.formatted(date: .omitted, time: .standard)).")
+        }
+        parts.append("Each service reports its own count; counts are never summed across services.")
+        return parts.joined(separator: " ")
     }
 
     /// Everything about the conversation that is not a message: search,
@@ -180,6 +969,7 @@ struct ChatSidebarView: View {
                         showingFilters = false
                         searchText = ""
                         filterScope = .all
+                        alertEventFilter = nil
                     } else {
                         showingFilters = true
                     }
@@ -204,7 +994,7 @@ struct ChatSidebarView: View {
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .foregroundStyle(isFiltering ? Color.accentColor : .secondary)
+        .foregroundStyle(isFiltering ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.studioSecondary))
         .help("Search, post, and pinned comment options")
         .studioPopover(isPresented: $showingOverlayPopover, arrowEdge: .bottom) {
             commentOverlayPopover
@@ -267,18 +1057,22 @@ struct ChatSidebarView: View {
     // MARK: - Search & Filter Strip
 
     private var filterBar: some View {
-        VStack(spacing: 6) {
+        let eventCounts = audienceEventCounts
+        let totalAlertCount = eventCounts.values.reduce(0, +)
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
-                    .font(.caption)
+                    .foregroundStyle(.studioSecondary)
+                    .studioTextStyle(.caption)
+                    .accessibilityHidden(true)
                 TextField("Filter messages…", text: $searchText)
                     .textFieldStyle(.plain)
                     .studioTextStyle(.callout)
                 if !searchText.isEmpty {
                     Button { searchText = "" } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.studioSecondary)
+                            .studioTextStyle(.caption)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Clear search")
@@ -297,15 +1091,28 @@ struct ChatSidebarView: View {
                     if !coordinator.queue.queue.isEmpty || filterScope == .queued {
                         filterPill(.queued, badge: coordinator.queue.queue.count)
                     }
-                    if coordinator.queue.messages.contains(where: { $0.audienceEvent?.supportsAlert == true }) || filterScope == .alerts {
-                        filterPill(.alerts)
-                    }
+                    filterPill(.alerts, badge: totalAlertCount > 0 ? totalAlertCount : nil)
                     ForEach(activePlatforms, id: \.self) { platform in
                         filterPill(.platform(platform))
                     }
                 }
             }
             .scrollIndicators(.never)
+
+            if filterScope == .alerts {
+                ScrollView(.horizontal) {
+                    HStack(spacing: 5) {
+                        alertEventSubFilterPill(nil, label: "All Alerts", symbol: "bell",
+                                                badge: totalAlertCount > 0 ? totalAlertCount : nil)
+                        ForEach(StudioAudienceEventKind.alertKinds, id: \.self) { kind in
+                            let count = eventCounts[kind] ?? 0
+                            alertEventSubFilterPill(kind, label: kind.rawValue, symbol: kind.symbol,
+                                                    badge: count > 0 ? count : nil)
+                        }
+                    }
+                }
+                .scrollIndicators(.never)
+            }
         }
         .padding(.horizontal, 10)
         .padding(.bottom, 8)
@@ -315,6 +1122,7 @@ struct ChatSidebarView: View {
         let selected = filterScope == scope
         return Button {
             filterScope = scope
+            if scope != .alerts { alertEventFilter = nil }
         } label: {
             HStack(spacing: 4) {
                 if case .platform(let name) = scope {
@@ -326,9 +1134,39 @@ struct ChatSidebarView: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .background(selected ? Color.accentColor.opacity(0.22) : Color.primary.opacity(0.06), in: Capsule())
-            .foregroundStyle(selected ? Color.accentColor : .primary)
+            .foregroundStyle(selected ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.primary))
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func alertEventSubFilterPill(_ kind: StudioAudienceEventKind?, label: String, symbol: String, badge: Int?) -> some View {
+        let selected = alertEventFilter == kind
+        let iconStyle: AnyShapeStyle = if selected {
+            AnyShapeStyle(Color.accentColor)
+        } else if let kind {
+            AnyShapeStyle(audienceColor(coordinator.audienceStyle(for: kind)))
+        } else {
+            AnyShapeStyle(.studioSecondary)
+        }
+        return Button {
+            alertEventFilter = kind
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: symbol)
+                    .studioTextStyle(.caption2)
+                    .foregroundStyle(iconStyle)
+                    .accessibilityHidden(true)
+                Text(badge.map { "\($0) \(label)" } ?? label)
+                    .studioTextStyle(.caption, weight: selected ? .semibold : .regular)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(selected ? Color.accentColor.opacity(0.22) : Color.primary.opacity(0.05), in: Capsule())
+            .foregroundStyle(selected ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.primary))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     // MARK: - Pinned On-Air / Queue Card
@@ -340,7 +1178,7 @@ struct ChatSidebarView: View {
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Image(systemName: "pin.fill")
-                    .font(.system(size: 9, weight: .bold))
+                    .studioTextStyle(.caption2, weight: .bold)
                     .foregroundStyle(.red)
                     .accessibilityHidden(true)
                 Text("PINNED")
@@ -403,8 +1241,9 @@ struct ChatSidebarView: View {
     private var compactQueueBar: some View {
         HStack(spacing: 8) {
             Image(systemName: "text.line.first.and.arrowtriangle.forward")
-                .foregroundStyle(.secondary)
-                .font(.caption)
+                .foregroundStyle(.studioSecondary)
+                .studioTextStyle(.caption)
+                .accessibilityHidden(true)
             Text("Queue · \(coordinator.queue.queue.count)")
                 .studioTextStyle(.caption, weight: .semibold)
             if let current = coordinator.queue.current {
@@ -425,24 +1264,143 @@ struct ChatSidebarView: View {
         .padding(.bottom, 8)
     }
 
+    // MARK: - Inline Delivery Receipts
+
+    private func deliveryReceiptCard(_ receipts: [DirectChatWriteReceipt], manager: StudioDirectChatManager) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(receipts) { receipt in
+                deliveryReceiptRow(receipt, manager: manager)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .studioInteractiveGlass(in: RoundedRectangle(cornerRadius: StudioChromeMetrics.cardRadius, style: .continuous),
+                                tint: receiptCardTint(receipts))
+        .padding(.horizontal, 10)
+        .padding(.bottom, 6)
+    }
+
+    private func deliveryReceiptRow(_ receipt: DirectChatWriteReceipt, manager: StudioDirectChatManager) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                receiptStateIcon(receipt.state)
+                ChatPlatformIcon(platform: receipt.provider.name, size: 11)
+                Text("\(receipt.provider.name) · \(receipt.kind.label)")
+                    .studioTextStyle(.caption, weight: .semibold)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if receipt.state.isPending {
+                    Button("Stop Waiting") {
+                        manager.cancelWrite(receiptID: receipt.id)
+                    }
+                    .controlSize(.mini)
+                    .buttonStyle(.bordered)
+                    .help("Stops waiting locally; cannot undo an action the provider already received.")
+                    .accessibilityLabel("Stop waiting for \(receipt.provider.name) \(receipt.kind.label)")
+                } else {
+                    Button {
+                        dismissedReceiptIDs.insert(receipt.id)
+                        observedPendingReceiptIDs.remove(receipt.id)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .studioTextStyle(.caption2)
+                            .foregroundStyle(.studioSecondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss \(receipt.provider.name) delivery status")
+                }
+            }
+            if (receipt.kind == .post || receipt.kind == .reply), !receipt.summary.isEmpty {
+                Text(receipt.summary)
+                    .studioTextStyle(.caption2)
+                    .foregroundStyle(.studioSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            Text(receipt.state.label)
+                .studioTextStyle(.caption)
+                .foregroundStyle(receiptStateIsWarningOrError(receipt.state) ? AnyShapeStyle(.primary) : AnyShapeStyle(.studioSecondary))
+                .lineLimit(3)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityElement(children: .contain)
+    }
+
+    @ViewBuilder
+    private func receiptStateIcon(_ state: DirectChatWriteState) -> some View {
+        switch state {
+        case .sending:
+            ProgressView()
+                .controlSize(.mini)
+                .accessibilityHidden(true)
+        case .acknowledged:
+            Image(systemName: "checkmark.circle.fill")
+                .studioTextStyle(.caption)
+                .foregroundStyle(.green)
+                .accessibilityHidden(true)
+        case .rejected:
+            Image(systemName: "xmark.octagon.fill")
+                .studioTextStyle(.caption)
+                .foregroundStyle(.red)
+                .accessibilityHidden(true)
+        case .notSent, .unconfirmed, .stopped:
+            Image(systemName: "exclamationmark.triangle.fill")
+                .studioTextStyle(.caption)
+                .foregroundStyle(.orange)
+                .accessibilityHidden(true)
+        }
+    }
+
+    private func receiptStateIsWarningOrError(_ state: DirectChatWriteState) -> Bool {
+        switch state {
+        case .rejected, .notSent, .unconfirmed, .stopped: true
+        case .sending, .acknowledged: false
+        }
+    }
+
+    private func receiptCardTint(_ receipts: [DirectChatWriteReceipt]) -> Color? {
+        if receipts.contains(where: { if case .rejected = $0.state { return true }; return false }) {
+            return Color.red.opacity(0.09)
+        }
+        if receipts.contains(where: {
+            switch $0.state {
+            case .notSent, .unconfirmed, .stopped: true
+            default: false
+            }
+        }) {
+            return Color.orange.opacity(0.08)
+        }
+        if receipts.allSatisfy({ $0.state == .acknowledged }) {
+            return Color.green.opacity(0.07)
+        }
+        return nil
+    }
+
     private func errorBanner(_ error: String) -> some View {
         HStack(spacing: 6) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(.orange)
-                .font(.caption)
+                .studioTextStyle(.caption)
+                .accessibilityHidden(true)
             Text(error)
                 .studioTextStyle(.caption)
-                .foregroundStyle(.orange)
-                .lineLimit(2)
+                .foregroundStyle(.primary)
+                .lineLimit(3)
+                .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 4)
             Button { coordinator.error = nil } label: {
                 Image(systemName: "xmark")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .studioTextStyle(.caption2)
+                    .foregroundStyle(.studioSecondary)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Dismiss message")
         }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .studioInteractiveGlass(in: RoundedRectangle(cornerRadius: StudioChromeMetrics.cardRadius, style: .continuous),
+                                tint: Color.orange.opacity(0.08))
         .padding(.horizontal, 10)
         .padding(.bottom, 6)
     }
@@ -532,13 +1490,15 @@ struct ChatSidebarView: View {
         VStack(spacing: 8) {
             if isFiltering {
                 Image(systemName: "line.3.horizontal.decrease.circle")
-                    .font(.title3)
-                    .foregroundStyle(.secondary)
+                    .studioTextStyle(.title3)
+                    .foregroundStyle(.studioSecondary)
+                    .accessibilityHidden(true)
                 Text("No matching messages")
                     .studioTextStyle(.callout, weight: .medium)
                 Button("Clear Filters") {
                     searchText = ""
                     filterScope = .all
+                    alertEventFilter = nil
                 }
                 .controlSize(.small)
             } else if coordinator.isAnyChatConnected {
@@ -727,8 +1687,8 @@ private struct ChatMessageRow: View, Equatable {
     private var pinButton: some View {
         Button(action: onTogglePin) {
             Image(systemName: isPinned ? "pin.fill" : "pin")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(isPinned ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))
+                .studioTextStyle(.caption, weight: .semibold)
+                .foregroundStyle(isPinned ? AnyShapeStyle(.red) : AnyShapeStyle(.studioSecondary))
                 .frame(width: 18, height: 18)
                 .contentShape(Rectangle())
         }
@@ -744,14 +1704,14 @@ private struct ChatMessageRow: View, Equatable {
             HStack(spacing: 4) {
                 Button(action: onFavorite) {
                     Image(systemName: isFavorited ? "star.fill" : "star")
-                        .foregroundStyle(isFavorited ? .yellow : .secondary)
+                        .foregroundStyle(isFavorited ? AnyShapeStyle(.yellow) : AnyShapeStyle(.studioSecondary))
                 }
                 .buttonStyle(.borderless)
                 .help(isFavorited ? "Remove star" : "Star message")
 
                 Button(action: onToggleQueue) {
                     Image(systemName: isQueued ? "text.badge.checkmark" : "text.badge.plus")
-                        .foregroundStyle(isQueued ? Color.accentColor : .secondary)
+                        .foregroundStyle(isQueued ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.studioSecondary))
                 }
                 .buttonStyle(.borderless)
                 .help(isQueued ? "Remove from queue" : "Add to queue")
@@ -934,7 +1894,7 @@ private struct ChatPlatformIcon: View {
         } else {
             Image(systemName: "bubble.left.fill")
                 .font(.system(size: max(9, size - 2)))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(.studioSecondary)
                 .frame(width: size, height: size)
                 .accessibilityHidden(true)
         }
