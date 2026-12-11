@@ -149,6 +149,8 @@ enum StudioSettingsPane: String, CaseIterable, Identifiable, Hashable {
         case .chat: self = .comments
         case .application: self = .general
         case .capturePrivacy: self = .capturePrivacy
+        case .assets: self = .assets
+        case .sources: self = .sources
         }
     }
 }

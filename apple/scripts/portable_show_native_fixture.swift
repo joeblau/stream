@@ -28,13 +28,13 @@ enum GuestFixtureStorage {
         .appendingPathComponent("StreamPortableFixture", isDirectory: true)
     static let recordingsDirectory = fixtureDirectory.appendingPathComponent("Recordings", isDirectory: true)
     static let machineDirectory: URL = {
-        let root = fixtureDirectory.appendingPathComponent("Studio", isDirectory: true)
-        if !FileManager.default.fileExists(atPath: root.appendingPathComponent("projects.v1.json").path) {
-            let catalog = StudioProjectCatalog()
-            let selected = root.appendingPathComponent(StudioProjectCatalog.relativeDirectory(
-                project: catalog.selectedProjectID, profile: catalog.selectedProfileID), isDirectory: true)
-            try! FileManager.default.createDirectory(at: selected, withIntermediateDirectories: true)
-            try! JSONEncoder().encode(catalog).write(to: root.appendingPathComponent("projects.v1.json"), options: .atomic)
+        let root = fixtureDirectory.appendingPathComponent("StudioRoot", isDirectory: true)
+        let studio = root.appendingPathComponent("Studio", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: studio.path) {
+            try! FileManager.default.createDirectory(at: studio, withIntermediateDirectories: true)
+            let initial = Scene(id: SceneID(), name: "Initial Studio Scene", layers: [])
+            let doc = SceneDocument(sources: [], scenes: [initial], selectedID: initial.id)
+            try! JSONEncoder().encode(doc).write(to: studio.appendingPathComponent("stream.scenes.v2.json"), options: .atomic)
         }
         return root
     }()
@@ -50,14 +50,19 @@ struct PortableNativeReport: Codable {
     var id: UUID?
     var phase: String
     var error: String?
-    var project: UUID?
-    var pendingProject: UUID?
-    var projectCount = 0
+    var sceneCount = 0
+    var sceneNames: [String] = []
     var sceneIDs: [UUID] = []
     var assetIDs: [UUID] = []
     var includedBytes: Data?
+    var lutLoadedDimension: Int?
+    var repairMissingAssets: [String] = []
+    var repairMissingLUTs: [String] = []
+    var repairUnavailableSources: [String] = []
+    var backupCount = 0
     var previewPath: String?
     var previewName: String?
+    var previewDefaultMode: String?
     var outputsIdle = false
     var rootAppeared = false
     var outsideDenied = false
@@ -68,6 +73,8 @@ struct PortableNativeReport: Codable {
     var repairDeliveries = 0
     var studioWindows = 0
     var studioWindowVisible = false
+    var keyboardCancelQualified = false
+    var keyboardConfirmQualified = false
     var mediaQualified = false
     var assetMetadataQualified = false
     var mediaContentQualified = false
@@ -80,6 +87,8 @@ struct PortableNativeReport: Codable {
     static var outsideDenied = false
     static var scopeGranted = false
     static var openedRepair: URL?
+    static var keyboardCancelQualified = false
+    static var keyboardConfirmQualified = false
     static var mediaQualified = false
     static var assetMetadataQualified = false
     static var mediaContentQualified = false
@@ -87,9 +96,16 @@ struct PortableNativeReport: Codable {
     static var closeTrace: NSObjectProtocol?
     static var deliveries: [String: Int] = [:]
     static let folder = GuestFixtureStorage.fixtureDirectory
-    static func dropPackage(_ workspace: StudioWorkspace, name: String) throws -> URL {
+    static func dropPackage(_ workspace: StudioWorkspace, name: String, sceneName: String? = nil) throws -> URL {
         let source = folder.appendingPathComponent("OwnedDrop-\(UUID()).streamshow", isDirectory: true)
-        try ShowPackageIO.export(documents: ["stream.scenes.v2.json": JSONEncoder().encode(workspace.runtime.sceneStore.document)],
+        var doc = workspace.runtime.sceneStore.document
+        if let sceneName {
+            let scene = Scene(id: SceneID(), name: sceneName, layers: [
+                LayerNode(name: "Drop text", payload: .text(TextSourcePayload(text: sceneName)), transform: .fullscreen)
+            ])
+            doc = SceneDocument(sources: [], scenes: [scene], selectedID: scene.id)
+        }
+        try ShowPackageIO.export(documents: ["stream.scenes.v2.json": JSONEncoder().encode(doc)],
             media: [], name: name, includeMedia: false, to: source)
         return source
     }
@@ -155,6 +171,7 @@ struct PortableNativeReport: Codable {
                 outsideDenied = error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoPermissionError
             }
             guard outsideDenied else { throw Failure.message("Sandbox did not deny the owned outside file before a native grant") }
+            await waitForLUTLoads(workspace)
             try write(report(workspace, id: nil, phase: "ready"))
             var last = (try? Data(contentsOf: folder.appendingPathComponent("command.json")))
                 .flatMap { try? JSONDecoder().decode(PortableNativeCommand.self, from: $0) }?.id
@@ -165,27 +182,39 @@ struct PortableNativeReport: Codable {
                     last = command.id
                     do {
                         switch command.action {
-                        case "inspect": break
+                        case "inspect":
+                            await waitForLUTLoads(workspace)
                         case "cancelPreview":
                             workspace.importPreview = nil
                             try await waitSheet(presented: false)
-                        case "import": await workspace.importPreviewedPackage()
-                        case "apply": await workspace.applyPending()
+                        case "keyboardCancel":
+                            try await qualifyKeyboardCancel(workspace)
+                        case "keyboardConfirm":
+                            try await qualifyKeyboardConfirm(workspace)
+                        case "import":
+                            await workspace.importPreviewedPackage()
+                            await waitForLUTLoads(workspace)
+                        case "importMerge":
+                            await workspace.importPreviewedPackage(mode: .mergeScenes)
+                            await waitForLUTLoads(workspace)
+                        case "importReplace":
+                            await workspace.importPreviewedPackage(mode: .replaceShow)
+                            await waitForLUTLoads(workspace)
                         case "drop":
-                            let source = try dropPackage(workspace, name: "Native Drop Show")
+                            let source = try dropPackage(workspace, name: "Native Drop Show", sceneName: "Native Imported Scene")
                             guard workspace.acceptPackageDrop([fileProvider(source)]) else { throw Failure.message("Shipping drop rejected a real NSItemProvider file URL") }
                             try await waitPreview(workspace, path: source.path)
                             try await waitSheet(presented: true)
                         case "dropMixed":
-                            let source = try dropPackage(workspace, name: "Native Mixed Drop Show")
+                            let source = try dropPackage(workspace, name: "Native Mixed Drop Show", sceneName: "Mixed Drop Scene")
                             let other = folder.appendingPathComponent("Not a show.txt")
                             try Data("Owned nonpackage drop".utf8).write(to: other)
                             guard workspace.acceptPackageDrop([fileProvider(other), fileProvider(source)]) else { throw Failure.message("Shipping mixed drop rejected typed file URLs") }
                             try await waitPreview(workspace, path: source.path)
                             guard workspace.error == nil else { throw Failure.message("Successful mixed drop retained an old error") }
                         case "dropMultiple":
-                            let first = try dropPackage(workspace, name: "First Drop Show")
-                            let second = try dropPackage(workspace, name: "Second Drop Show")
+                            let first = try dropPackage(workspace, name: "First Drop Show", sceneName: "First Drop")
+                            let second = try dropPackage(workspace, name: "Second Drop Show", sceneName: "Second Drop")
                             guard workspace.acceptPackageDrop([fileProvider(first), fileProvider(second)]) else { throw Failure.message("Shipping multiple drop rejected file URL representation") }
                             for _ in 0..<200 {
                                 if workspace.error == "Open one show package at a time." { break }
@@ -195,24 +224,24 @@ struct PortableNativeReport: Codable {
                                 throw Failure.message("Multiple package drop silently selected a resource")
                             }
                         case "dropThenOpen":
-                            let late = try dropPackage(workspace, name: "Stale Delayed Drop")
-                            let current = try dropPackage(workspace, name: "Latest Explicit Preview")
+                            let late = try dropPackage(workspace, name: "Stale Delayed Drop", sceneName: "Stale Drop")
+                            let current = try dropPackage(workspace, name: "Latest Explicit Preview", sceneName: "Latest Preview")
                             guard workspace.acceptPackageDrop([fileProvider(late, delayed: true)]) else { throw Failure.message("Shipping delayed drop rejected typed URL") }
                             workspace.previewPackage(current)
                             try await waitPreview(workspace, path: current.path)
                             try await Task.sleep(for: .milliseconds(350))
                             guard portableSameFile(workspace.importPreview?.url.path, current.path) else { throw Failure.message("Late dropped URL replaced newer explicit preview") }
                         case "changedPreview":
-                            let source = try dropPackage(workspace, name: "Previewed Original")
+                            let source = try dropPackage(workspace, name: "Previewed Original", sceneName: "Changed Scene")
                             workspace.previewPackage(source)
                             try await waitPreview(workspace, path: source.path)
-                            let count = workspace.catalog.projects.count
+                            let beforeScenes = workspace.runtime.sceneStore.scenes
                             let manifestURL = source.appendingPathComponent("manifest.json")
                             var manifest = try JSONDecoder().decode(PortableShowManifest.self, from: Data(contentsOf: manifestURL))
                             manifest.name = "Changed After Preview"
                             try JSONEncoder().encode(manifest).write(to: manifestURL, options: .atomic)
                             await workspace.importPreviewedPackage()
-                            guard workspace.catalog.projects.count == count,
+                            guard workspace.runtime.sceneStore.scenes == beforeScenes,
                                   workspace.error == "The package changed after its preview. Open it again before importing." else {
                                 throw Failure.message("Import accepted different package contents than the confirmed preview")
                             }
@@ -238,21 +267,6 @@ struct PortableNativeReport: Codable {
                                     error: "Real native chooser did not select the owned file through local public event dispatch"))
                                 continue
                             }
-                        case "relink":
-                            guard let path = command.path,
-                                  let asset = workspace.runtime.dispatcher.assetLibrary.assets.first(where: { $0.storage == .linked }) else { throw Failure.message("No imported missing linked asset") }
-                            let panel = NSOpenPanel()
-                            panel.canChooseDirectories = false
-                            let driver = OwnedPanelDriver(path: path); driver.start()
-                            let response = panel.runModal(); driver.stop()
-                            guard response == .OK, let url = panel.url, portableSameFile(url.path, path) else {
-                                try write(report(workspace, id: command.id, phase: "relink-unqualified",
-                                    error: "Actual native picker supplied no owned relink grant")); continue
-                            }
-                            scopeGranted = url.startAccessingSecurityScopedResource()
-                            defer { if scopeGranted { url.stopAccessingSecurityScopedResource() } }
-                            guard await workspace.runtime.dispatcher.assetLibrary.relink(asset.id, to: url) else { throw Failure.message("Shipping sandbox relink failed") }
-                            workspace.runtime.flush()
                         case "relinkOpened":
                             // LaunchServices completion identifies the process;
                             // its real Apple event may still be queued there.
@@ -290,12 +304,101 @@ struct PortableNativeReport: Codable {
                 }
                 try await Task.sleep(for: .milliseconds(20))
             }
-            throw Failure.message("Owned native fixture exceeded its110-second lifetime")
+            throw Failure.message("Owned native fixture exceeded its 110-second lifetime")
         } catch {
             try? write(report(workspace, id: nil, phase: "failed", error: error.localizedDescription))
             NSApp.terminate(nil)
         }
     }
+
+    static func sendOwnedSheetKey(_ text: String, code: UInt16, to sheet: NSWindow) {
+        NSApp.activate(ignoringOtherApps: true)
+        sheet.makeKeyAndOrderFront(nil)
+        let now = ProcessInfo.processInfo.systemUptime
+        if let down = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                       timestamp: now, windowNumber: sheet.windowNumber,
+                                       context: nil, characters: text, charactersIgnoringModifiers: text,
+                                       isARepeat: false, keyCode: code) {
+            NSApp.sendEvent(down)
+        }
+        if let up = NSEvent.keyEvent(with: .keyUp, location: .zero, modifierFlags: [],
+                                     timestamp: now + 0.01, windowNumber: sheet.windowNumber,
+                                     context: nil, characters: text, charactersIgnoringModifiers: text,
+                                     isARepeat: false, keyCode: code) {
+            NSApp.sendEvent(up)
+        }
+    }
+
+    static func qualifyKeyboardCancel(_ workspace: StudioWorkspace) async throws {
+        try await waitSheet(presented: true)
+        guard workspace.importPreview != nil,
+              let studio = NSApp.windows.first(where: { $0.title == "Stream Studio" }),
+              let sheet = studio.attachedSheet else {
+            throw Failure.message("Preview sheet was not attached before keyboard Escape test")
+        }
+        let scenesBefore = workspace.runtime.sceneStore.scenes
+        try await Task.sleep(for: .milliseconds(150))
+        sendOwnedSheetKey("\u{1b}", code: 53, to: sheet) // Escape -> .cancelAction
+        try await waitSheet(presented: false)
+        for _ in 0..<150 {
+            if workspace.importPreview == nil { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        guard workspace.importPreview == nil, workspace.runtime.sceneStore.scenes == scenesBefore else {
+            throw Failure.message("Keyboard Escape did not dismiss ShowPackagePreviewSheet cleanly without importing")
+        }
+        keyboardCancelQualified = true
+    }
+
+    static func qualifyKeyboardConfirm(_ workspace: StudioWorkspace) async throws {
+        try await waitSheet(presented: true)
+        guard workspace.importPreview != nil,
+              let studio = NSApp.windows.first(where: { $0.title == "Stream Studio" }),
+              let sheet = studio.attachedSheet else {
+            throw Failure.message("Preview sheet was not attached before keyboard Return confirmation test")
+        }
+        let runtimeBefore = ObjectIdentifier(workspace.runtime)
+        try await Task.sleep(for: .milliseconds(150))
+        sendOwnedSheetKey("\t", code: 48, to: sheet) // Tab navigation inside sheet
+        try await Task.sleep(for: .milliseconds(100))
+        guard workspace.importPreview != nil, studio.attachedSheet != nil else {
+            throw Failure.message("Keyboard Tab unexpectedly dismissed ShowPackagePreviewSheet")
+        }
+        sendOwnedSheetKey("\r", code: 36, to: sheet) // Return -> .defaultAction ("Import")
+        for _ in 0..<600 {
+            if !workspace.packageBusy && workspace.importPreview == nil
+                && ObjectIdentifier(workspace.runtime) != runtimeBefore { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        guard !workspace.packageBusy, workspace.importPreview == nil,
+              ObjectIdentifier(workspace.runtime) != runtimeBefore else {
+            throw Failure.message("Keyboard Return did not trigger ShowPackagePreviewSheet Import confirmation (error=\(workspace.error ?? "none"))")
+        }
+        try await waitSheet(presented: false)
+        await waitForLUTLoads(workspace)
+        keyboardConfirmQualified = true
+    }
+
+    static func waitForLUTLoads(_ workspace: StudioWorkspace) async {
+        let lutIDs = Set(
+            (workspace.runtime.sceneStore.sources.compactMap(\.effectDefaults)
+             + workspace.runtime.sceneStore.scenes.flatMap(\.layers).compactMap(\.effectOverrides))
+                .compactMap { $0.lut.assetID }
+        )
+        guard !lutIDs.isEmpty else { return }
+        for _ in 0..<300 {
+            let statuses = workspace.runtime.dispatcher.lutLibrary.statuses
+            let allSettled = lutIDs.allSatisfy { id in
+                switch statuses[id] {
+                case .ready, .failed: return true
+                case .loading, nil: return false
+                }
+            }
+            if allSettled { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
     static func waitSheet(presented: Bool) async throws {
         // These wire commands otherwise outrun the shipping SwiftUI sheet's
         // native dismissal. An old nil-binding callback can then cancel a new
@@ -306,7 +409,7 @@ struct PortableNativeReport: Codable {
                (studio.attachedSheet != nil) == presented { return }
             try await Task.sleep(for: .milliseconds(10))
         }
-        throw Failure.message("Actual preview sheet transition exceeded three seconds")
+        throw Failure.message("Actual preview sheet transition exceeded three seconds (expected presented=\(presented))")
     }
     static func waitPreview(_ workspace: StudioWorkspace, path: String) async throws {
         for _ in 0..<300 {
@@ -317,27 +420,45 @@ struct PortableNativeReport: Codable {
     }
     static func report(_ workspace: StudioWorkspace, id: UUID?, phase: String, error: String? = nil) -> PortableNativeReport {
         var value = PortableNativeReport(id: id, phase: phase, error: error)
-        value.project = workspace.selection.project; value.pendingProject = workspace.pending?.project
-        value.projectCount = workspace.catalog.projects.count
+        value.sceneCount = workspace.runtime.sceneStore.scenes.count
+        value.sceneNames = workspace.runtime.sceneStore.scenes.map(\.name)
         value.sceneIDs = workspace.runtime.sceneStore.scenes.map { $0.id.rawValue }
         value.assetIDs = workspace.runtime.dispatcher.assetLibrary.assets.map { $0.id.rawValue }
-        value.previewPath = workspace.importPreview?.url.path; value.previewName = workspace.importPreview?.name
+        value.backupCount = workspace.sceneBackups.count
+        value.previewPath = workspace.importPreview?.url.path
+        value.previewName = workspace.importPreview?.name
+        value.previewDefaultMode = workspace.importPreview?.defaultImportMode.rawValue
         value.previewDeliveries = value.previewPath.flatMap { deliveries[$0] } ?? 0
         value.repairDeliveries = deliveries.filter { URL(fileURLWithPath: $0.key).pathExtension == "png" }.values.reduce(0, +)
         value.packageBusy = workspace.packageBusy
         value.error = error ?? workspace.error
         value.outputsIdle = !workspace.runtime.controller.isPreviewing && !workspace.runtime.controller.outputSessionActive
             && !workspace.runtime.recorder.state.isActive && !workspace.runtime.controller.secondaryRecorder.state.isActive
-        value.rootAppeared = rootAppeared && previewSuppressed > 0; value.outsideDenied = outsideDenied
+        value.rootAppeared = rootAppeared && previewSuppressed > 0
+        value.outsideDenied = outsideDenied
         let windows = NSApp.windows.filter { $0.title == "Stream Studio" }
-        value.studioWindows = windows.count; value.studioWindowVisible = windows.count == 1 && windows[0].isVisible
+        value.studioWindows = windows.count
+        value.studioWindowVisible = windows.count == 1 && windows[0].isVisible
         value.scopeGranted = scopeGranted
+        value.keyboardCancelQualified = keyboardCancelQualified
+        value.keyboardConfirmQualified = keyboardConfirmQualified
         value.mediaQualified = mediaQualified
         value.assetMetadataQualified = assetMetadataQualified
         value.mediaContentQualified = mediaContentQualified
+        if let summary = workspace.importRepairSummary {
+            value.repairMissingAssets = summary.missingAssetNames
+            value.repairMissingLUTs = summary.missingLUTNames
+            value.repairUnavailableSources = summary.unavailableSourceNames
+        }
         for asset in workspace.runtime.dispatcher.assetLibrary.assets {
             if let access = workspace.runtime.dispatcher.assetLibrary.access(for: asset.id), access.isAccessible {
-                if asset.storage == .projectCopy { value.includedBytes = try? Data(contentsOf: access.url) }
+                if asset.storage == .projectCopy {
+                    value.includedBytes = try? Data(contentsOf: access.url)
+                    if asset.fileName.lowercased().hasSuffix(".cube"),
+                       let entry = LUTTableStore.shared.entry(asset.id) {
+                        value.lutLoadedDimension = entry.cube.dimension
+                    }
+                }
                 if asset.storage == .linked { value.linkedReadable = (try? Data(contentsOf: access.url)) != nil }
             }
         }

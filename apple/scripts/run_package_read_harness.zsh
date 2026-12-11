@@ -38,7 +38,7 @@ def replace_source(target, root, folder, name)
 end
 replace_source(target, root, folder, 'StudioWorkspace.swift') do |source|
   first = source.index('    func previewPackage(_ url: URL) {')
-  last = source.index('    func importPreviewedPackage() async {', first)
+  last = source.index('    func importPreviewedPackage(mode: ShowImportConflictMode? = nil) async {', first)
   abort 'Package preview transaction boundary changed' unless first && last
   preview = source[first...last]
   seam = 'let result = await Task.detached { Result { try ShowPackageIO.preview(url) } }.value'
@@ -50,9 +50,9 @@ replace_source(target, root, folder, 'StudioWorkspace.swift') do |source|
   seam = 'ShowPackageIO.importFiles(from: preview.url, to: destination, previewedManifest: preview.manifest)'
   abort 'Actual import IO boundary changed' unless source.include?(seam)
   source = source.sub(seam, 'await PackageReadProbe.importFiles(from: preview.url, to: destination, previewedManifest: preview.manifest)')
-  readback = 'let readback = try? Data(contentsOf: catalogURL)'
-  abort 'Actual catalog readback boundary changed' unless source.scan(readback).length == 1
-  source.sub(readback, 'let readback = try? PackageCatalogReadProbe.readback(catalogURL)')
+  readback = 'let readback = try? Data(contentsOf: scenesURL)'
+  abort 'Actual show readback boundary changed' unless source.scan(readback).length == 1
+  source.sub(readback, 'let readback = try? PackageShowReadProbe.readback(scenesURL)')
 end
 replace_source(target, root, folder, 'ProviderAccountSession.swift') do |source|
   seam = 'transport: @escaping ProviderTokenVault.Transport = ProviderTokenVault.network'

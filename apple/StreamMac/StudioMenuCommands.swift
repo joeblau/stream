@@ -61,8 +61,24 @@ struct StudioMenuCommands: Commands {
     let dispatcher: StudioCommandDispatcher
     let openSetupGuide: () -> Void
     let reinstallStreamDeckPlugin: () -> Void
+    let canImportShowPackage: Bool
+    let canExportShowPackage: Bool
+    let importShowPackage: () -> Void
+    let exportShowPackage: () -> Void
+    let exportSelectedScene: () -> Void
 
     var body: some Commands {
+        CommandGroup(after: .newItem) {
+            Divider()
+            Button("Import Show Package…", action: importShowPackage)
+                .keyboardShortcut("o", modifiers: .command)
+                .disabled(!canImportShowPackage)
+            Button("Export Show Package…", action: exportShowPackage)
+                .keyboardShortcut("e", modifiers: [.command, .shift])
+                .disabled(!canExportShowPackage)
+            Button("Export Selected Scene…", action: exportSelectedScene)
+                .disabled(!canExportShowPackage || menu.values.selectedSceneID == nil)
+        }
         // S12 (issue #75): undo/redo for scene edits, routed through the
         // dispatcher like every studio action. The labels name the edit
         // ⌘Z / ⇧⌘Z would apply ("Undo Move Layer").

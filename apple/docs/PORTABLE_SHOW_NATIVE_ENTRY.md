@@ -1,8 +1,6 @@
 # Portable show native entry
 
-A `.streamshow` opened through LaunchServices reaches the retained Workspace's
-package preview. Import creates a separate project and stages it for explicit
-Apply. Opening a file does not start capture, recording or publishing.
+A `.streamshow` opened through LaunchServices, Finder drop, or File › Import Show Package reaches the retained single-workspace Studio's `ShowPackagePreviewSheet`. The producer explicitly reviews the package name, scenes, file count, included-media status, and redaction notice, then chooses **Merge into Current Show** (default for scene packages, deduplicating conflicting scene names) or **Replace Current Show (keeps backup)** (default for full shows, recording a pre-import backup via `ProjectDocumentHistory` before replacing and reloading `StudioRuntime`). Opening a file does not start capture, recording or publishing.
 
 `StudioPackageOpenReceiver` receives this application's public `aevt/odoc`
 open-document event. The observed shipping single-Window SwiftUI route closed
@@ -251,3 +249,72 @@ and frame durations; loops/end/recovery; delayed/starved pulls; zero-trim error
 and repair; stale loads, scope release, terminal PCM drain and animated callback
 retirement. These tests retain the production decoder and clock; their external
 bookmark boundary counts owned scope tokens without claiming a sandbox grant.
+
+## Single-workspace Studio restoration and keyboard sheet qualification, 2026-12-11
+
+Portable `.streamshow` export, preview, conflict-safe import (`mergeScenes` and
+`replaceShow`), `.cube` LUT packaging/reloading (#108 AC 3), and post-import
+repair summaries (`ShowImportRepairSummary` / `ShowImportRepairBanner`) were
+restored directly into single-workspace Studio without reintroducing the removed
+multi-project catalog or project browser:
+
+- `apple/project.yml` exports `com.joeblau.stream.show` (`.streamshow` package)
+  under `CFBundleDocumentTypes` and `UTExportedTypeDeclarations`.
+- `StudioPackageOpenReceiver` restores `aevt/odoc` delivery (installed in
+  `RecordingTerminationDelegate.applicationDidFinishLaunching` and shut down on
+  termination) alongside `.onOpenURL`, `.onDrop(of: [.streamShow, .fileURL])`,
+  and File menu commands (`Import Show Package…` `⌘O`, `Export Show Package…`
+  `⇧⌘E`, `Export Selected Scene…`).
+- `StudioWorkspace` provides generation-fenced preview reads, bounded drop
+  intake, full-show and selected-scene export (filtering `AssetLibraryDocument`
+  to referenced assets including `.cube` LUTs), durable `mergeScenes` (appending
+  remapped scenes/sources/assets/LUTs/styles/macros/soundboard/decks with
+  `"Name (Imported)"` deduplication), and atomic `replaceShow` (recording a
+  `ProjectDocumentHistory` backup before replacing and reloading `StudioRuntime`).
+- `ShowPackagePreviewSheet` provides keyboard-accessible `Cancel` (`Escape`) and
+  `Import` (`Return` `.defaultAction`), conflict mode selection, and redaction
+  notices; `ShowImportRepairBanner` links directly to Settings › Assets and
+  Settings › Sources when imported linked assets/LUTs or redacted hardware
+  sources need attention.
+
+Verified on Mac (arm64), macOS 27.2.1 (26B131), Xcode 27.2 (27B52) in an
+unlocked desktop session (`kCGSSessionOnConsoleKey = 1`, `kCGSessionLoginDoneKey = 1`):
+
+- **Signed sandbox native harness** (`zsh apple/scripts/run_portable_show_native_harness.zsh`,
+  artifacts in `apple/build/portable-show-native-validation/artifacts-94782443-0bda-4d48-899d-6d76e0e48b6c`):
+  - Ad hoc deep signature and exact three sandbox/user-selected/bookmark
+    entitlements verified.
+  - Real `ShowPackagePreviewSheet` keyboard **Escape** (`keyCode 53`) dismissed
+    the preview sheet without mutating scenes; reopening via LaunchServices and
+    sending **Tab** (`keyCode 48`) + **Return** (`keyCode 36`) confirmed the
+    real `Import` `.defaultAction` button and executed `replaceShow` with a
+    pre-import backup, remapped scene/asset IDs, loaded 2³ `.cube` LUT
+    (`lutLoadedDimension == 2`), and populated `ShowImportRepairSummary`
+    (`Missing linked PNG`, `Studio Camera`, `Demo Display`).
+  - Real `NSItemProvider` single-scene drop defaulted to `mergeScenes`,
+    deduplicated `"Native Imported Scene"` to `"Native Imported Scene (Imported)"`,
+    and preserved the copied `.cube` LUT and linked PNG; mixed, multiple,
+    deferred, and changed-manifest drops all passed.
+  - Real LaunchServices PNG grant repaired the missing linked asset via an
+    app-scope bookmark; production `AVAudioFile` sound-pad decode produced
+    `copiedPCMChunks: 2`, `copiedProgramChunks: 1`, `repairedPCMChunks: 3`,
+    `repairedProgramChunks: 2` after original file removal (`media-qualification.json`).
+  - Cold sandbox restart preserved persisted scenes, remapped IDs, loaded 2³
+    `.cube` LUT, and readable app-scope bookmark while denying unrelated sibling
+    reads; source `.streamshow` bytes stayed identical.
+  - Cold LaunchServices open-file launch and multi-package rejection passed.
+  - Real out-of-process `NSOpenPanel` Powerbox modal still cancelled/aborted
+    under local `NSEvent` dispatch and remains honestly reported as **UNQUALIFIED**
+    (in-process `ShowPackagePreviewSheet` keyboard Escape/Tab/Return **PASSED**).
+- **Single-workspace + `.cube` LUT harness** (`zsh apple/scripts/run_studio_workspace_harness.zsh`):
+  PASSED full-show & selected-scene `.cube` LUT export (verifying unreferenced
+  assets are excluded from selected-scene packages), `mergeScenes` deduplication
+  and `LUTTableStore` reload, missing-LUT repair summary on references-only
+  import, and `replaceShow` backup + reload.
+- **Core + ownership + generation + transaction suites**:
+  - `StreamCoreTests/PortableShowTests`: 10/10 passed (including `.cube` LUT
+    `assetID` remapping and `audience-styles.json` portability).
+  - `test_package_read_generation.py`: 4/4 passed.
+  - `run_package_read_methods_harness.zsh`, `run_package_import_transaction_harness.zsh`,
+    and `run_package_read_harness.zsh`: all PASSED.
+  - `Studio` build + `validate_desktop_distribution.py`: PASSED.

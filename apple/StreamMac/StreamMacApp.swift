@@ -28,6 +28,7 @@ struct StreamMacApp: App {
             MainWindowView(firstRunCompleted: $hasCompletedFirstRun)
                 .environmentObject(workspace)
                 .environment(\.providerAccounts, workspace.runtime.providerAccounts)
+                .onOpenURL { workspace.previewPackage($0) }
                 .environmentObject(sceneStore)
                 .environmentObject(previewProgram)
                 .environmentObject(streamController)
@@ -48,6 +49,10 @@ struct StreamMacApp: App {
                     SceneRecoveryView(backup: backup)
                         .environmentObject(workspace)
                 }
+                .studioSheet(item: $workspace.importPreview) { preview in
+                    ShowPackagePreviewSheet(preview: preview)
+                        .environmentObject(workspace)
+                }
                 // P03 (issue #80): the asset library — parked on the
                 // dispatcher, injected for the library panel (environment
                 // object) and the G01 image-layer views (environment key).
@@ -66,6 +71,7 @@ struct StreamMacApp: App {
                 // The smallest supported production layout (1024×640): all
                 // panels stay usable, and any of them can collapse from there.
                 .frame(minWidth: 1024, minHeight: 640)
+                .onAppear { StudioPackageOpenReceiver.shared.bind(workspace) }
                 // Retire the entire injected subtree with its original runtime.
                 .id(ObjectIdentifier(workspace.runtime))
         }
@@ -86,7 +92,12 @@ struct StreamMacApp: App {
             // which changes only when something these menus show changes.
             StudioMenuCommands(menu: commandRuntime.menuState, dispatcher: commandRuntime.dispatcher,
                                openSetupGuide: { hasCompletedFirstRun = false },
-                               reinstallStreamDeckPlugin: { Task { await installStreamDeckPlugin() } })
+                               reinstallStreamDeckPlugin: { Task { await installStreamDeckPlugin() } },
+                               canImportShowPackage: workspace.canSwitch && !workspace.packageBusy,
+                               canExportShowPackage: !workspace.packageBusy,
+                               importShowPackage: { workspace.choosePackage() },
+                               exportShowPackage: { workspace.chooseExportDestination(selectedSceneOnly: false) },
+                               exportSelectedScene: { workspace.chooseExportDestination(selectedSceneOnly: true) })
         }
     }
     private func installStreamDeckPlugin() async {

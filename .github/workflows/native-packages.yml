@@ -11,11 +11,13 @@ on:
       - 'apple/Vendor/**'
       - 'apple/scripts/*portable_show_native*'
       - 'apple/scripts/*package_read*'
+      - 'apple/scripts/*package_import_transaction*'
       - 'apple/scripts/guest_fixture_boundaries.rb'
       - 'apple/scripts/desktop_transport_fixture.rb'
       - 'apple/scripts/repair_desktop_transport_archives.py'
       - 'apple/scripts/patches/**'
       - 'apple/docs/PORTABLE_SHOW_NATIVE_ENTRY.md'
+      - 'apple/docs/PORTABLE_IMPORT_DURABILITY.md'
       - 'apple/docs/PACKAGE_READ_OWNERSHIP.md'
       - '.github/workflows/native-packages.yml'
   workflow_dispatch:
@@ -60,6 +62,32 @@ jobs:
             -resultBundlePath build/native-package-core.xcresult \
             CODE_SIGNING_ALLOWED=NO -skipPackagePluginValidation \
             2>&1 | tee build/native-package-results/core.log
+      - name: Qualify package generation, read methods, and durable import transactions
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest discover -s apple/scripts -p test_package_read_generation.py -v \
+            2>&1 | tee apple/build/native-package-results/generation.log
+          PACKAGE_METHODS_CORE_PRODUCTS="$PWD/apple/build/native-package-core/Build/Products/Debug" \
+            zsh apple/scripts/run_package_read_methods_harness.zsh \
+            2>&1 | tee apple/build/native-package-results/read-methods.log
+          PACKAGE_METHODS_CORE_PRODUCTS="$PWD/apple/build/native-package-core/Build/Products/Debug" \
+            zsh apple/scripts/run_package_import_transaction_harness.zsh \
+            2>&1 | tee apple/build/native-package-results/import-transactions.log
+      - name: Qualify actual read and import ownership
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          PACKAGE_READ_BUILD_PATH="$PWD/apple/build/native-package-ci" \
+            zsh apple/scripts/run_package_read_harness.zsh \
+            2>&1 | tee apple/build/native-package-results/read-ownership.log
+      - name: Qualify signed native sandbox package delivery
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          PORTABLE_NATIVE_BUILD_PATH="$PWD/apple/build/native-package-ci" \
+            zsh apple/scripts/run_portable_show_native_harness.zsh \
+            2>&1 | tee apple/build/native-package-results/sandbox.log
       - name: Retain native receipts, package bytes and Core results
         if: always()
         uses: actions/upload-artifact@v4
@@ -68,5 +96,9 @@ jobs:
           path: |
             apple/build/native-package-results
             apple/build/native-package-core.xcresult
+            apple/build/portable-show-native-validation/artifacts-*
+            apple/build/portable-show-native-validation/actual-entitlements.plist
+            apple/build/portable-show-native-validation/sandbox.entitlements
+            apple/build/package-read-validation/artifacts-*
           if-no-files-found: warn
           retention-days: 14

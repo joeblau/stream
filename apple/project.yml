@@ -248,6 +248,18 @@ targets:
         StudioRestreamAuthorizationOrigin: $(STREAM_RESTREAM_AUTH_ORIGIN)
         StreamVirtualOutputAppGroup: $(DEVELOPMENT_TEAM).com.joeblau.Stream.VirtualOutputs
         StreamVirtualOutputTeam: $(DEVELOPMENT_TEAM)
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: Stream Show
+            CFBundleTypeRole: Editor
+            LSHandlerRank: Owner
+            LSItemContentTypes: [com.joeblau.stream.show]
+            LSTypeIsPackage: true
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: com.joeblau.stream.show
+            UTTypeDescription: Stream Show Package
+            UTTypeConformsTo: [com.apple.package, public.directory]
+            UTTypeTagSpecification:
+              public.filename-extension: [streamshow]
     entitlements:
       path: StreamMac/StreamMac.entitlements
       properties:

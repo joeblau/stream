@@ -30,11 +30,13 @@ final class SettingsSession: ObservableObject {
     /// the settings view after scrolling.
     @Published var requestedSection: Section?
 
-    /// The settings pane's top-level sections, for deep-linking (W06).
+    /// The settings pane's top-level sections, for deep-linking (W06 / #155).
     enum Section: String, Sendable {
         case connection, video, audio, chat, application
         /// C03 (issue #78): global capture-privacy defaults.
         case capturePrivacy
+        /// Portable show post-import repair deep links.
+        case assets, sources
     }
 
     /// Opens the settings pane, optionally scrolled to a section — the entry

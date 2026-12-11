@@ -252,6 +252,109 @@ private func require(_ value: @autoclosure () throws -> Bool, _ message: String)
         workspace.recovery.reviewRecordings?()
         try require(workspace.showRecordingLibrary, "Recovery did not open attached recording library")
 
+        // Portable show + .cube LUT export/import verification (#155 + #108 AC 3).
+        let lutCubeBytes = Data((["LUT_3D_SIZE 2"] + (0..<8).map { "\($0 % 2) \(($0 / 2) % 2) \($0 / 4)" }).joined(separator: "\n").utf8)
+        let lutFileURL = root.appendingPathComponent("workspace-look.cube")
+        try lutCubeBytes.write(to: lutFileURL)
+        let unusedFileURL = root.appendingPathComponent("unused-asset.png")
+        let unusedPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a1p8AAAAASUVORK5CYII=")!
+        try unusedPNG.write(to: unusedFileURL)
+        let lutAsset = try (await workspace.runtime.dispatcher.assetLibrary.importFile(at: lutFileURL, mode: .copy)).unwrap("LUT asset import failed")
+        let unusedAsset = try (await workspace.runtime.dispatcher.assetLibrary.importFile(at: unusedFileURL, mode: .copy)).unwrap("Unused asset import failed")
+        let selectedSceneBeforeExport = try workspace.runtime.sceneStore.selected.unwrap("Selected scene missing")
+        let firstLayerID = try (selectedSceneBeforeExport.layers.first?.id).unwrap("First layer missing")
+        var gradedEffects = SourceEffects()
+        gradedEffects.lut.assetID = lutAsset.id
+        gradedEffects.lut.intensity = 0.85
+        let setLUTResult = workspace.runtime.dispatcher.execute(.setLayerSourceEffects(firstLayerID, gradedEffects, in: selectedSceneBeforeExport.id))
+        try require(setLUTResult.error == nil, "Applying LUT to layer failed: \(setLUTResult.error?.description ?? "")")
+        if !workspace.runtime.previewProgram.directLiveEditing {
+            _ = workspace.runtime.dispatcher.execute(.take)
+        }
+        for _ in 0..<300 {
+            if LUTTableStore.shared.entry(lutAsset.id)?.cube.dimension == 2 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try require(LUTTableStore.shared.entry(lutAsset.id)?.cube.dimension == 2, "Original .cube LUT did not load in LUTTableStore")
+
+        let scenePackageURL = root.appendingPathComponent("SelectedSceneLUT.streamshow", isDirectory: true)
+        let refPackageURL = root.appendingPathComponent("SelectedSceneLUTRef.streamshow", isDirectory: true)
+        let fullPackageURL = root.appendingPathComponent("FullShowLUT.streamshow", isDirectory: true)
+        try await workspace.exportPackage(name: "Selected Scene LUT", includeMedia: true, selectedSceneOnly: true, to: scenePackageURL)
+        try await workspace.exportPackage(name: "Selected Scene LUT Ref", includeMedia: false, selectedSceneOnly: true, to: refPackageURL)
+        try await workspace.exportPackage(name: "Full Show LUT", includeMedia: true, selectedSceneOnly: false, to: fullPackageURL)
+
+        let scenePkgPreview = try ShowPackageIO.preview(scenePackageURL)
+        try require(scenePkgPreview.defaultImportMode == .mergeScenes && scenePkgPreview.includedMedia,
+            "Selected-scene package did not report mergeScenes default with included media")
+        try require(scenePkgPreview.manifest.files.contains(where: { $0.path.hasSuffix("/workspace-look.cube") }),
+            "Selected-scene export omitted referenced .cube LUT")
+        try require(!scenePkgPreview.manifest.files.contains(where: { $0.path.hasSuffix("/unused-asset.png") }),
+            "Selected-scene export leaked unreferenced asset")
+        let fullPkgPreview = try ShowPackageIO.preview(fullPackageURL)
+        try require(fullPkgPreview.defaultImportMode == .replaceShow
+            && fullPkgPreview.manifest.files.contains(where: { $0.path.hasSuffix("/workspace-look.cube") })
+            && fullPkgPreview.manifest.files.contains(where: { $0.path.hasSuffix("/unused-asset.png") }),
+            "Full-show export did not default to replaceShow or include show assets")
+
+        // Merge selected-scene package and verify remapped .cube LUT reloads cleanly.
+        let beforeMergeCount = workspace.runtime.sceneStore.scenes.count
+        let retiredBeforeMerge = workspace.runtime
+        workspace.previewPackage(scenePackageURL)
+        for _ in 0..<300 {
+            if !workspace.packageBusy && workspace.importPreview?.url == scenePackageURL { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try require(workspace.importPreview?.url == scenePackageURL, "Scene LUT package preview failed")
+        await workspace.importPreviewedPackage(mode: .mergeScenes)
+        try await waitForView(workspace, retired: retiredBeforeMerge)
+        try require(workspace.runtime.sceneStore.scenes.count == beforeMergeCount + 1,
+            "mergeScenes did not append imported LUT scene")
+        let mergedScene = try workspace.runtime.sceneStore.scenes.last.unwrap("Merged scene missing")
+        try require(mergedScene.name == "\(selectedSceneBeforeExport.name) (Imported)",
+            "mergeScenes did not deduplicate conflicting scene name")
+        let mergedLUTID = try mergedScene.layers.compactMap({ $0.effectOverrides?.lut.assetID }).first.unwrap("Merged scene lost LUT assetID")
+        try require(mergedLUTID != lutAsset.id, "Merged scene did not remap LUT assetID")
+        for _ in 0..<300 {
+            if LUTTableStore.shared.entry(mergedLUTID)?.cube.dimension == 2 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try require(LUTTableStore.shared.entry(mergedLUTID)?.cube.dimension == 2,
+            "Imported copied .cube LUT did not reload into LUTTableStore after mergeScenes")
+
+        // Merge references-only LUT package and verify repair summary flags missing LUT.
+        let retiredBeforeRef = workspace.runtime
+        workspace.previewPackage(refPackageURL)
+        for _ in 0..<300 {
+            if !workspace.packageBusy && workspace.importPreview?.url == refPackageURL { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        await workspace.importPreviewedPackage(mode: .mergeScenes)
+        try await waitForView(workspace, retired: retiredBeforeRef)
+        try require(workspace.importRepairSummary?.missingLUTNames.contains("workspace-look") == true,
+            "References-only LUT import did not flag missing LUT in importRepairSummary")
+
+        // Replace full show and verify backup history + reloaded .cube LUT.
+        let retiredBeforeReplace = workspace.runtime
+        workspace.previewPackage(fullPackageURL)
+        for _ in 0..<300 {
+            if !workspace.packageBusy && workspace.importPreview?.url == fullPackageURL { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        await workspace.importPreviewedPackage(mode: .replaceShow)
+        try await waitForView(workspace, retired: retiredBeforeReplace)
+        try require(!workspace.sceneBackups.isEmpty, "replaceShow did not retain a pre-import scene backup")
+        let replacedLUTID = try workspace.runtime.sceneStore.scenes.flatMap(\.layers).compactMap({ $0.effectOverrides?.lut.assetID }).first.unwrap("Replaced show lost LUT assetID")
+        try require(replacedLUTID != lutAsset.id && replacedLUTID != mergedLUTID, "replaceShow did not remap LUT assetID")
+        for _ in 0..<300 {
+            if LUTTableStore.shared.entry(replacedLUTID)?.cube.dimension == 2 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try require(LUTTableStore.shared.entry(replacedLUTID)?.cube.dimension == 2,
+            "Imported copied .cube LUT did not reload into LUTTableStore after replaceShow")
+        _ = unusedAsset
+        print("PASS: portable show + .cube LUT export (full & selected-scene), mergeScenes deduplication/reload, missing-LUT repair summary, and replaceShow backup/reload")
+
         // A truncated current scene file must offer explicit recovery, retain
         // the unreadable original, and never start an output after relaunch.
         workspace.runtime.flush()

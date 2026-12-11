@@ -43,7 +43,7 @@ enum PackageReadProbe {
     private static func expire(_ id: UUID) {
         state.lock.lock(); let waiter = state.waiters.removeValue(forKey: id); state.lock.unlock()
         waiter?.completion.resume(throwing: NSError(domain: "PackageReadHarness", code: 3,
-            userInfo: [NSLocalizedDescriptionKey: "Owned actual IO completion hold exceeded15 seconds"]))
+            userInfo: [NSLocalizedDescriptionKey: "Owned actual IO completion hold exceeded 15 seconds"]))
     }
     private static func completedIO(_ kind: String, _ url: URL) async throws {
         // Suspend only the completion of the real IO. Blocking four Swift
@@ -94,9 +94,9 @@ private func require(_ value: @autoclosure () throws -> Bool, _ message: String)
     if try !value() { throw NSError(domain: "PackageReadHarness", code: 1, userInfo: [NSLocalizedDescriptionKey: message]) }
 }
 
-// Only generated owned harnesses call this readback boundary. Actual catalog
+// Only generated owned harnesses call this readback boundary. Actual show
 // writes and all normal reads remain real Foundation file IO.
-@MainActor enum PackageCatalogReadProbe {
+@MainActor enum PackageShowReadProbe {
     enum Reply { case actual, unavailable, unexpected }
     static var nextReply = Reply.actual
     static func readback(_ url: URL) throws -> Data {
@@ -138,13 +138,14 @@ private func require(_ value: @autoclosure () throws -> Bool, _ message: String)
             ?? GuestFixtureStorage.machineDirectory.appendingPathComponent("PackageReads", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let packages = try (0..<8).map { try package("OwnedPackage\($0)", root: root) }
-        // Seed the isolated catalog/profile before constructing the real graph;
+        // Seed the isolated Studio workspace before constructing the real graph;
         // first-launch legacy migration is outside package-read qualification.
-        let seed = StudioProjectCatalog()
-        try JSONEncoder().encode(seed).write(to: GuestFixtureStorage.machineDirectory.appendingPathComponent("projects.v1.json"))
-        try FileManager.default.createDirectory(at: GuestFixtureStorage.machineDirectory.appendingPathComponent(
-            StudioProjectCatalog.relativeDirectory(project: seed.selectedProjectID, profile: seed.selectedProfileID)),
-            withIntermediateDirectories: true)
+        let studioDirectory = GuestFixtureStorage.machineDirectory.appendingPathComponent("Studio", isDirectory: true)
+        try FileManager.default.createDirectory(at: studioDirectory, withIntermediateDirectories: true)
+        let initialScene = Scene(id: SceneID(), name: "Initial Studio Scene", layers: [])
+        let initialDocument = SceneDocument(sources: [], scenes: [initialScene], selectedID: initialScene.id)
+        let scenesURL = studioDirectory.appendingPathComponent("stream.scenes.v2.json")
+        try JSONEncoder().encode(initialDocument).write(to: scenesURL, options: .atomic)
         let workspace = StudioWorkspace()
         let a = packages[0], b = packages[1], c = packages[2]
         PackageReadProbe.hold("preview", a); workspace.previewPackage(a)
@@ -208,9 +209,9 @@ private func require(_ value: @autoclosure () throws -> Bool, _ message: String)
 
         workspace.previewPackage(a)
         try await wait("Import source A preview missing") { workspace.importPreview?.url == a && !workspace.packageBusy }
+        let scenesBeforeImport = try Data(contentsOf: scenesURL)
         PackageReadProbe.hold("import", a)
-        let oldCount = workspace.catalog.projects.count
-        let importing = Task { await workspace.importPreviewedPackage() }
+        let importing = Task { await workspace.importPreviewedPackage(mode: .replaceShow) }
         try await wait("Actual A import was not held") { PackageReadProbe.count("import", a) == 1 }
         let readsB = PackageReadProbe.count("preview", b)
         workspace.previewPackage(b)
@@ -221,29 +222,34 @@ private func require(_ value: @autoclosure () throws -> Bool, _ message: String)
             "Native delivery allocated another read during active import")
         workspace.importPreview = nil; importing.cancel()
         workspace.previewPackage(b)
-        await workspace.importPreviewedPackage()
-        try require(workspace.packageBusy && workspace.catalog.projects.count == oldCount
-            && PackageReadProbe.count("preview", b) == readsB,
+        await workspace.importPreviewedPackage(mode: .replaceShow)
+        try require(workspace.packageBusy && PackageReadProbe.count("preview", b) == readsB,
             "Sheet/task cancellation released an occupied import or admitted another package")
         PackageReadProbe.release("import", a); await importing.value
-        try require(!workspace.packageBusy && workspace.catalog.projects.count == oldCount && workspace.pending == nil,
-            "Canceled import published or staged its uncommitted copied show")
-        let savedAfterCancel = try JSONDecoder().decode(StudioProjectCatalog.self,
-            from: Data(contentsOf: root.appendingPathComponent("projects.v1.json")))
-        try require(savedAfterCancel == workspace.catalog, "Canceled import changed the durable catalog")
-        print("PASS: canceled actual import stays busy until IO returns, then refuses commit/staging")
+        try require(!workspace.packageBusy && (try Data(contentsOf: scenesURL)) == scenesBeforeImport,
+            "Canceled import mutated durable Studio scenes")
+        print("PASS: canceled actual import stays busy until IO returns, then refuses commit")
+
         workspace.previewPackage(a)
         try await wait("Fresh deliberate A retry preview missing") { workspace.importPreview?.url == a && !workspace.packageBusy }
+        await workspace.importPreviewedPackage(mode: .replaceShow)
+        try require(!workspace.packageBusy && workspace.importPreview == nil && workspace.error == nil,
+            "Fresh deliberate replaceShow retry did not commit")
+        let replacedData = try Data(contentsOf: scenesURL)
+        let replaced = try JSONDecoder().decode(SceneDocument.self, from: replacedData)
+        try replacedData.write(to: root.appendingPathComponent("actual-imported-scenes.json"), options: .atomic)
+        try require(replaced.scenes.map(\.name) == ["OwnedPackage0"],
+            "Actual imported show data came from a replacement package")
+
+        workspace.previewPackage(b)
+        try await wait("Merge source B preview missing") { workspace.importPreview?.url == b && !workspace.packageBusy }
+        try require(workspace.importPreview?.defaultImportMode == .mergeScenes,
+            "Scene-only package did not default to mergeScenes")
         await workspace.importPreviewedPackage()
-        try require(!workspace.packageBusy && workspace.catalog.projects.count == oldCount + 1,
-            "Fresh deliberate import retry did not commit")
-        let staged = try workspace.pending.unwrap("Imported show was not staged")
-        let data = try Data(contentsOf: workspace.directory(for: staged).appendingPathComponent("stream.scenes.v2.json"))
-        let imported = try JSONDecoder().decode(SceneDocument.self, from: data)
-        try data.write(to: root.appendingPathComponent("actual-imported-scenes.json"), options: .atomic)
-        try require(workspace.catalog.projects.last?.name == "OwnedPackage0" && imported.scenes.first?.name == "OwnedPackage0",
-            "Actual imported data/catalog came from a replacement package")
-        print("PASS: fresh explicit retry commits catalog and actual copied scene from source A")
+        let merged = try JSONDecoder().decode(SceneDocument.self, from: Data(contentsOf: scenesURL))
+        try require(merged.scenes.map(\.name) == ["OwnedPackage0", "OwnedPackage1"],
+            "Default mergeScenes import did not append B without overwriting A")
+        print("PASS: fresh explicit retry commits replaceShow from source A and mergeScenes from source B")
         try require(!workspace.runtime.controller.outputSessionActive && !workspace.runtime.recorder.state.isActive,
             "Package fixture allocated an output")
         print("Owned synthetic package/read evidence: \(root.path)")

@@ -1,21 +1,58 @@
 # Portable import durability
 
-An imported show is now published to the workspace and staged only after its candidate catalog has been persisted and the exact saved bytes have been read back. Unaccepted catalog recovery refuses import before copying. A failed precommit save removes only the newly owned imported profile; a history-pruning error after a verified catalog commit keeps the show and reports a saved-show warning.
+In single-workspace Studio, an imported `.streamshow` package is committed to the
+active workspace (`stream.scenes.v2.json`, `stream.assets.v1.json`, `Assets/`,
+and companion documents) only after staged SHA-256 verification, remapping,
+durable atomic write through `ProjectDocumentHistory`, and exact readback
+verification of `stream.scenes.v2.json`.
 
-The importer rechecks the current durable catalog after detached copying, preserving legitimate intervening edits. Cancel revokes the captured preview/task's commit and error authority while capacity remains occupied until actual IO finishes. An ambiguous attempted save retains the copied files and blocks normal catalog edits, saves and imports until reload. Startup distinguishes confirmed absence from unreadable, invalid or dangling existing catalog paths, preserving originals and requiring deliberate recovery.
+- **Unresolved recovery refusal**: unaccepted `sceneRecovery` refuses import
+  before copying any files and retains the preview for retry.
+- **Pre-commit rollback**: a failed write before `stream.scenes.v2.json` changes
+  (such as a blocked `History/stream.scenes.v2.json` directory) restores the
+  prior `stream.assets.v1.json` and removes only newly copied `Assets/<newID>`
+  directories, leaving pre-existing show files and assets untouched.
+- **Intervening edits**: `mergeScenes` flushes and re-reads current durable
+  scenes after detached package IO completes, preserving legitimate edits made
+  while copying and deduplicating conflicting scene names.
+- **Post-commit history pruning**: an error pruning old backups after atomic
+  `stream.scenes.v2.json` confirmation keeps the committed show and its copied
+  `.cube` LUT / media assets, reloads `StudioRuntime`, and reports a saved-show
+  warning.
+- **Retired cancellation authority**: closing the preview sheet or canceling
+  the import task revokes commit and error authority while keeping `packageBusy`
+  held until detached IO returns.
+- **Ambiguous readback**: an unreadable or unexpected post-write readback keeps
+  copied assets and the union asset registry on disk, sets `showWriteUncertain`,
+  and blocks stale saves/imports until Studio reloads.
 
-The [machine receipt](PORTABLE_IMPORT_DURABILITY_2026-10-22.json) binds 22 source files and 32 retained artifacts. Two actual native fixtures passed with a copied StreamCore framework, `swiftc -j2`, the shared two-slot wrapper and unchanged 45-second child bounds. The transaction cases exercise real history-blocker and immutable-backup pruning failures, actual concurrent archive/save, sheet-only cancellation followed by a real import error, and actual unreadable-file restart handling. Only the final post-write readback is replaced for the two unavailable/unexpected readback controls. The five-phase actual package IO fixture retains its manifest and capacity assertions; its corrected cancellation contract is followed by a fresh explicit retry that still verifies source-A scene content. Four generation tests passed.
+## 2026-12-11 verification (macOS 27.2.1, Xcode 27.2, arm64)
 
-An exact original import-method control failed the recovery-refusal assertion as expected. This control uses the original method in the new inert fixture shell with the same held real IO boundary; it is not an untouched full-app run. The initial fixture setup failure and invalid control splice compile failure remain retained separately.
+- `python3 -B -m unittest discover -s apple/scripts -p test_package_read_generation.py -v`:
+  4/4 tests passed (validating both `run_package_read_harness.zsh`'s Ruby
+  replacement with required `previewedManifest` binding and
+  `generate_package_read_methods.py`'s 17-slice single-workspace extraction).
+- `PACKAGE_METHODS_CORE_PRODUCTS="$PWD/apple/build/mac/Build/Products/Debug" zsh apple/scripts/run_package_read_methods_harness.zsh`:
+  PASSED (slow/stale preview fencing, 4-read capacity retention across
+  cancellation, malformed failure fencing, canceled-import commit refusal,
+  explicit `replaceShow` + default `mergeScenes` commit).
+- `PACKAGE_METHODS_CORE_PRODUCTS="$PWD/apple/build/mac/Build/Products/Debug" zsh apple/scripts/run_package_import_transaction_harness.zsh`:
+  PASSED (legacy `StudioCatalogRead` preservation, unresolved `sceneRecovery`
+  refusal, pre-commit `.cube` LUT asset rollback + explicit retry, intervening
+  edit preservation during `mergeScenes`, post-commit immutable-backup pruning
+  warning with retained `.cube` LUT bytes, retired throwing IO cancellation, and
+  unreadable/unexpected readback uncertainty blocking until reopen).
+- `zsh apple/scripts/run_package_read_harness.zsh`:
+  PASSED against the full `StudioRuntime` graph (`LIBDISPATCH_COOPERATIVE_POOL_STRICT=1`),
+  verifying zero active outputs/recorders.
 
-These tests instantiate no StudioRuntime, controller or recorder and do not qualify Finder, LaunchServices, a native keyboard chooser, sandbox entitlements or full-window interaction. They leave the original #155 interaction qualification open.
-
-To reproduce using already-built matching StreamCore products:
+To reproduce using already-built matching `StreamCore` products:
 
 ```sh
-PACKAGE_METHODS_CORE_PRODUCTS=/owned/immutable-products \
+PACKAGE_METHODS_CORE_PRODUCTS="$PWD/apple/build/mac/Build/Products/Debug" \
   zsh apple/scripts/run_package_import_transaction_harness.zsh
-PACKAGE_METHODS_CORE_PRODUCTS=/owned/immutable-products \
+PACKAGE_METHODS_CORE_PRODUCTS="$PWD/apple/build/mac/Build/Products/Debug" \
   zsh apple/scripts/run_package_read_methods_harness.zsh
-python3 -B -m unittest discover -s apple/scripts -p test_package_read_generation.py
+python3 -B -m unittest discover -s apple/scripts -p test_package_read_generation.py -v
+zsh apple/scripts/run_package_read_harness.zsh
 ```

@@ -204,4 +204,41 @@ import Testing
         }
     }
 
+    @Test func cubeLUTAssetIDRemapsAcrossDocumentsAndPathsAndAudienceStylesArePortable() throws {
+        #expect(PortableShow.documentNames.contains("audience-styles.json"))
+        let lutID = UUID().uuidString
+        let sceneInput = try JSONSerialization.data(withJSONObject: [
+            "sources": [["id": UUID().uuidString, "effectDefaults": ["lut": ["assetID": lutID, "intensity": 0.75, "colorSpace": "linearSRGB"]]]],
+            "scenes": [["id": UUID().uuidString, "name": "Graded Scene", "layers": [
+                ["id": UUID().uuidString, "effectOverrides": ["lut": ["assetID": lutID, "intensity": 0.5, "colorSpace": "sRGB"]]]
+            ]]],
+            "effectPresets": [["id": UUID().uuidString, "name": "Film Look", "effects": ["lut": ["assetID": lutID]]]]
+        ])
+        let assetInput = try JSONSerialization.data(withJSONObject: [
+            "version": 1,
+            "assets": [["id": lutID, "name": "Film LUT", "storage": "projectCopy", "relativePath": "Assets/\(lutID)/film.cube", "fileName": "film.cube", "bookmarkData": "machine-secret", "lastKnownPath": "/Users/me/film.cube"]]
+        ])
+        var exportMap: [String: String] = [:]
+        let exportedAssets = try PortableShow.redact(assetInput, idMap: &exportMap)
+        let exportedAssetText = String(decoding: exportedAssets, as: UTF8.self)
+        #expect(!exportedAssetText.contains("machine-secret"))
+        #expect(!exportedAssetText.contains("/Users/me/film.cube"))
+
+        var importMap: [String: String] = [:]
+        let importedScenes = try PortableShow.redact(sceneInput, remappingIDs: true, idMap: &importMap)
+        let importedAssets = try PortableShow.redact(exportedAssets, remappingIDs: true, idMap: &importMap)
+        let remappedPath = PortableShow.remapIDReferences("Assets/\(lutID)/film.cube", idMap: &importMap)
+        let mappedLUTID = try #require(importMap[lutID.uppercased()])
+        #expect(mappedLUTID != lutID)
+        #expect(remappedPath == "Assets/\(mappedLUTID)/film.cube")
+        #expect(String(decoding: importedScenes, as: UTF8.self).contains(mappedLUTID))
+        #expect(!String(decoding: importedScenes, as: UTF8.self).contains(lutID))
+        let assetObj = try #require(JSONSerialization.jsonObject(with: importedAssets) as? [String: Any])
+        let assets = try #require(assetObj["assets"] as? [[String: Any]])
+        #expect(assets.first?["id"] as? String == mappedLUTID)
+        #expect(assets.first?["relativePath"] as? String == remappedPath)
+        #expect(assets.first?["bookmarkData"] == nil)
+        #expect(assets.first?["lastKnownPath"] as? String == "")
+    }
+
 }

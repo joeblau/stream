@@ -155,6 +155,7 @@ struct MainWindowView: View {
             transport: transportControls
         )
         .ignoresSafeArea(.container, edges: .top)
+        .onDrop(of: [.streamShow, .fileURL], isTargeted: nil) { workspace.acceptPackageDrop($0) }
         .studioSheet(isPresented: $showLayerEditor) {
             VStack(alignment: .trailing) {
                 LayerPanelView { imagePickerPresented = true }
@@ -247,7 +248,7 @@ struct MainWindowView: View {
             }
             localControl.interactionBlocked = { [weak workspace] in
                 guard let workspace else { return true }
-                return !UserDefaults.standard.bool(forKey: "onboarding.hasCompletedFirstRun") || workspace.permissionChoicePending || workspace.isSwitching
+                return !UserDefaults.standard.bool(forKey: "onboarding.hasCompletedFirstRun") || workspace.permissionChoicePending || workspace.isSwitching || workspace.packageBusy
             }
             workspace.permissionChoicePending = permissionPrompt != nil
             localControl.bind(to: dispatcher)
@@ -463,6 +464,33 @@ struct MainWindowView: View {
         GeometryReader { proxy in
             monitorPanel
             .frame(width: proxy.size.width, height: proxy.size.height)
+            .overlay(alignment: .top) {
+                VStack(spacing: 8) {
+                    if let summary = workspace.importRepairSummary, summary.hasRepairItems {
+                        ShowImportRepairBanner(
+                            summary: summary,
+                            openAssets: { dispatcher.execute(.openSettings(.assets)) },
+                            openSources: { dispatcher.execute(.openSettings(.sources)) },
+                            dismiss: { workspace.importRepairSummary = nil }
+                        )
+                    }
+                    if workspace.importPreview == nil, workspace.sceneRecovery == nil,
+                       let workspaceError = workspace.error {
+                        HStack(spacing: 8) {
+                            Label(workspaceError, systemImage: "exclamationmark.triangle.fill")
+                                .studioTextStyle(.callout)
+                                .foregroundStyle(.orange)
+                            Spacer(minLength: 8)
+                            Button("Dismiss") { workspace.error = nil }
+                                .controlSize(.small)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background { StudioGlassBackdrop(shape: RoundedRectangle(cornerRadius: StudioChromeMetrics.cardRadius, style: .continuous)) }
+                    }
+                }
+                .padding(10)
+            }
             .overlay(alignment: .bottomLeading) {
                 if showDiagnostics { StatsHUDView(stream: controller).padding(10) }
             }

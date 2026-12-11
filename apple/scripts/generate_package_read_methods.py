@@ -32,11 +32,9 @@ def generate(folder, transaction=False):
 
     ws = "StreamMac/StudioWorkspace.swift"
     properties = []
-    for line in ["    @Published private(set) var catalog: StudioProjectCatalog\n",
-                 "    @Published var pending: Selection?\n",
-                 "    @Published var error: String?\n",
-                 "    @Published var showProjects = false\n",
-                 "    @Published var recoveryFile: URL?\n"]:
+    for line in ["    @Published var error: String?\n",
+                 "    @Published private(set) var isSwitching = false\n",
+                 "    @Published var sceneRecovery: Backup?\n"]:
         source = (APPLE / ws).read_text()
         if source.count(line) != 1:
             raise ValueError("Workspace property changed: " + line)
@@ -44,17 +42,15 @@ def generate(folder, transaction=False):
         properties.append(line)
     properties.append(slice_file(ws, "    @Published var importPreview:",
                                   "    @Published var showRecordingLibrary"))
-    fields = slice_file(ws, "    struct Selection: Equatable {", "    var selection: Selection")
+    fields = slice_file(ws, "    let directory: URL", "    var canSwitch: Bool")
+    backup_type = slice_file(ws, "    struct Backup: Identifiable {", "    var sceneBackups: [Backup]")
     methods = []
     for start, end in [
-        ("    func directory(for selection:", "    func stage(project:"),
-        ("    private func saveCatalog()", "    func acceptRecoveredCatalog()"),
-        ("    func previewPackage(_ url:", "    func importPreviewedPackage()"),
-        ("    func importPreviewedPackage()", "    func exportPackage("),
-        ("    private func beginPackageWrite()", "    /// Capture retained security grants")]:
+        ("    private func allowShowWrite()", "    func restore(_ backup:"),
+        ("    func previewPackage(_ url:", "    func chooseExportDestination("),
+        ("    private func beginPackageWrite()", "    // MARK: - Runtime lifecycle hooks for package commit"),
+    ]:
         methods.append(slice_file(ws, start, end))
-    if transaction:
-        methods.append(slice_file(ws, "    func archive(_ id:", "    func addProfile(named"))
     preview = "let result = await Task.detached { Result { try ShowPackageIO.preview(url) } }.value"
     bound = "ShowPackageIO.importFiles(from: preview.url, to: destination, previewedManifest: preview.manifest)"
     body = "".join(methods)
@@ -62,37 +58,57 @@ def generate(folder, transaction=False):
         raise ValueError("Actual manifest-bound IO boundary changed")
     body = body.replace(preview, "let result = await Task.detached { await PackageReadProbe.preview(url) }.value")
     body = body.replace(bound, "await " + bound.replace("ShowPackageIO", "PackageReadProbe"))
-    readback = "let readback = try? Data(contentsOf: catalogURL)"
+    readback = "let readback = try? Data(contentsOf: scenesURL)"
     if body.count(readback) != 1:
-        raise ValueError("Actual catalog readback boundary changed")
-    body = body.replace(readback, "let readback = try? PackageCatalogReadProbe.readback(catalogURL)")
+        raise ValueError("Actual show readback boundary changed")
+    body = body.replace(readback, "let readback = try? PackageShowReadProbe.readback(scenesURL)")
     task = "        Task { [weak self] in\n"
     if body.count(task) != 1:
         raise ValueError("Preview completion boundary changed")
     body = body.replace(task, task + "            defer { PackageReadProbe.previewReturned(url) }\n")
-    export = slice_file(ws, "    func exportPackage(includeMedia:", "        let panel = NSSavePanel()")
-    export += '        preconditionFailure("Package-only fixture reached native export panel boundary")\n    }\n'
-    init = """
-    // Fixture-only root/catalog initialization. No StudioRuntime exists here.
+    export = slice_file(ws, "    func chooseExportDestination(selectedSceneOnly:", "        let panel = NSSavePanel()")
+    export += '        _ = operation\n        preconditionFailure("Package-only fixture reached native export panel boundary")\n    }\n'
+    export += slice_file(ws, "    func exportPackage(includeMedia: Bool, selectedSceneOnly: Bool)", "    func exportPackage(name:")
+    inert_hooks = """
+    var canSwitch: Bool { !isSwitching }
+
+    // Fixture-only single-workspace directory initialization. No StudioRuntime exists here.
     init() {
-        root = GuestFixtureStorage.machineDirectory
-        catalogURL = root.appendingPathComponent("projects.v1.json")
-        catalog = try! JSONDecoder().decode(StudioProjectCatalog.self, from: Data(contentsOf: catalogURL))
+        directory = GuestFixtureStorage.machineDirectory.appendingPathComponent("Studio", isDirectory: true)
+        projectID = UUID(uuidString: "00000000-0000-4000-8000-000000000001")!
+        profileID = UUID(uuidString: "00000000-0000-4000-8000-000000000002")!
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        sceneRecovery = Self.recoveryCandidate(in: directory)
+    }
+
+    private func flushForPackageCommit() {}
+
+    private func reloadRuntimeAfterPackageImport(packageName: String,
+                                                 mode: ShowImportConflictMode,
+                                                 importedScenes: SceneDocument,
+                                                 importedAssets: AssetLibraryDocument) async {
+        sceneRecovery = nil
+        let summary = ShowPackageMerger.repairSummary(
+            packageName: packageName,
+            mode: mode,
+            importedScenes: importedScenes,
+            importedAssets: importedAssets,
+            isAssetAccessible: { asset in
+                guard asset.storage == .projectCopy, let rel = asset.relativePath else { return false }
+                return FileManager.default.fileExists(atPath: directory.appendingPathComponent(rel).path)
+            },
+            hasAsset: { id in importedAssets.assets.contains(where: { $0.id == id }) },
+            connectedCameraIDs: nil,
+            connectedDisplayIDs: nil
+        )
+        importRepairSummary = summary.hasRepairItems ? summary : nil
     }
 """
-    if transaction:
-        init = """
-    // Fixture-only root, actual loader and automatic-save guard; no runtime.
-    init() {
-        root = GuestFixtureStorage.machineDirectory
-        catalogURL = root.appendingPathComponent("projects.v1.json")
-        let loaded = StudioCatalogRead.load(at: catalogURL)
-        catalog = loaded.catalog
-        recoveryFile = loaded.recoveryFile
-        if recoveryFile == nil { saveCatalog() }
-    }
-"""
-    workspace = "import AppKit\nimport Combine\nimport Foundation\nimport StreamCore\n\n@MainActor final class StudioWorkspace: ObservableObject {\n" + "".join(properties) + fields + init + body + export + "}\n"
+    workspace = (
+        "import AppKit\nimport Combine\nimport Foundation\nimport StreamCore\nimport UniformTypeIdentifiers\n\n"
+        "@MainActor final class StudioWorkspace: ObservableObject {\n"
+        + "".join(properties) + fields + backup_type + inert_hooks + body + export + "}\n"
+    )
     dependencies = "import Foundation\nimport Security\nimport StreamCore\n\n"
     dependencies += slice_file("StreamMac/StudioCatalogRead.swift", "import Foundation")
     dependencies += slice_file("StreamMac/AssetLibraryStore.swift", "final class ResolvedAssetAccess:")
@@ -121,7 +137,7 @@ enum GuestFixtureStorage {
                  "PackageReadHarness.swift": harness}
     for name, source in generated.items():
         (folder / name).write_text(source)
-    receipt = dict(scope="Package IO and copied Workspace transactions only; no StudioRuntime/controller/recorder, UI, permissions, devices, preferences or network",
+    receipt = dict(scope="Package IO and copied single-workspace StudioWorkspace transactions only; no StudioRuntime/controller/recorder, UI, permissions, devices, preferences or network",
                    slices=records, generated={name: sha(value) for name, value in generated.items()},
                    harnessOmission="Only final full-runtime output predicate; original normal harness retains it",
                    ioProbes="Actual IO, required previewedManifest forwarded unchanged; bounded async completion holds")
