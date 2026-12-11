@@ -14,7 +14,7 @@ control=source[source.index(marker)..]
 File.write(File.join(folder,'HoldValidation.swift'), "import AppKit\nimport SwiftUI\n"+control+File.read('scripts/native_talkback_button_harness.swift'))
 RUBY
 xcrun swiftc -swift-version 6 -parse-as-library -target "$(uname -m)-apple-macos14.0" \
-  -framework AppKit -framework SwiftUI "$BUTTON_DIR/HoldValidation.swift" -o "$BUTTON_DIR/HoldValidation"
+  -framework AppKit -framework SwiftUI StreamMac/StudioAccessibility.swift "$BUTTON_DIR/HoldValidation.swift" -o "$BUTTON_DIR/HoldValidation"
 if [[ " ${*} " == *" --external-ax "* ]]; then
     xcrun swiftc scripts/studio_accessibility_client.swift -o "$BUTTON_DIR/AccessibilityClient"
 fi

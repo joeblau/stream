@@ -50,8 +50,6 @@ struct MainWindowView: View {
     @AppStorage("studio.showScenesPanel") private var showScenesPanel = true
     @AppStorage("studio.showChatPanel") private var showChatPanel = true
     @AppStorage("studio.showDiagnostics") private var showDiagnostics = true
-    /// The settings group shown when the page opens (restored across launches).
-    @AppStorage("studio.settingsPane") private var settingsPaneID = StudioSettingsPane.general.rawValue
     /// Corner radius of the program screen.
     private static let monitorCornerRadius: CGFloat = 12
     @State private var noticeText: String?
@@ -65,6 +63,8 @@ struct MainWindowView: View {
     }
     @State private var inspectorTab = InspectorTab.chat
     @Namespace private var inspectorTabSelection
+    @FocusState private var focusedInspectorTab: InspectorTab?
+    @FocusState private var goLiveFocused: Bool
     /// The scene / selected-layer properties popover of the layer editor.
     @State private var showLayerProperties = false
     @State private var imagePickerPresented = false
@@ -108,14 +108,14 @@ struct MainWindowView: View {
         .background(ManagedStartSheetHost(controller: controller, willPresent: {
             panelBeforeSheet = focusedPanel; nativeFocus.remember("controller-sheet")
         }, didDismiss: {
-            focusedPanel = panelBeforeSheet; panelBeforeSheet = nil
-            nativeFocus.restore("controller-sheet")
+            let panel = panelBeforeSheet; panelBeforeSheet = nil
+            nativeFocus.restore("controller-sheet", fallback: { focusedPanel = panel })
         }))
         .background(StudioControllerEndingReview(coordinator: controller.ending, willPresent: {
             panelBeforeSheet = focusedPanel; nativeFocus.remember("controller-sheet")
         }, didDismiss: {
-            focusedPanel = panelBeforeSheet; panelBeforeSheet = nil
-            nativeFocus.restore("controller-sheet")
+            let panel = panelBeforeSheet; panelBeforeSheet = nil
+            nativeFocus.restore("controller-sheet", fallback: { focusedPanel = panel })
         }))
 
     }
@@ -131,9 +131,9 @@ struct MainWindowView: View {
             sidebar: SceneBrowserView(openLayerEditor: { showLayerEditor = true },
                                       openProperties: { showLayerProperties = true },
                                       importImage: { url, id in await addImageLayer(from: url, to: id) })
+                .studioPanelSurface()
                 .focusable()
                 .focused($focusedPanel, equals: .scenes)
-                .focusEffectDisabled()
                 .accessibilityElement(children: .contain)
                 .accessibilityLabel("Scenes panel")
                 .accessibilitySortPriority(5),
@@ -141,18 +141,23 @@ struct MainWindowView: View {
                 .studioPanelSurface()
                 .focusable()
                 .focused($focusedPanel, equals: .canvas)
-                .focusEffectDisabled()
                 .accessibilityElement(children: .contain)
                 .accessibilityLabel("Program panel")
                 .accessibilitySortPriority(4),
             inspector: inspectorContent
+                .studioPanelSurface()
                 .focusable()
                 .focused($focusedPanel, equals: .chat)
-                .focusEffectDisabled()
                 .accessibilityElement(children: .contain)
                 .accessibilityLabel("Studio inspector")
                 .accessibilitySortPriority(3),
-            transport: transportControls
+            transport: transportControls,
+            onVisibilityTransitionFinished: {
+                // Child text/slider controls can own native focus while the
+                // container FocusState is nil. Preserve a surviving native control,
+                // or deliberately choose the canvas if that control was collapsed.
+                nativeFocus.restore("panel-change", fallback: { focusedPanel = .canvas })
+            }
         )
         .ignoresSafeArea(.container, edges: .top)
         .onDrop(of: [.streamShow, .fileURL], isTargeted: nil) { workspace.acceptPackageDrop($0) }
@@ -174,46 +179,24 @@ struct MainWindowView: View {
             .frame(width: 420, height: 520)
         }
         .background(StudioShortcutWindowAttachment(shortcuts: shortcuts))
-        .background {
-            StudioSettingsWindow(isPresented: $session.isPresented) {
-                settingsPane
-                    .frame(minWidth: 720, minHeight: 460)
-                    .studioSheet(isPresented: $shortcuts.palettePresented, onDismiss: paletteDidDismiss) {
-                        StudioCommandPalette(shortcuts: shortcuts, actions: commandActions)
-                    }
-                    .studioSheet(isPresented: $shortcuts.editorPresented, onDismiss: restoreCommandFocus) {
-                        StudioShortcutEditor(shortcuts: shortcuts, actions: commandActions)
-                    }
-                    .environmentObject(workspace)
-                    .environmentObject(sceneStore)
-                    .environmentObject(controller)
-                    .environmentObject(controller.capturePool)
-                    .environmentObject(controller.deviceMonitor)
-                    .environmentObject(session)
-                    .environmentObject(permissions)
-                    .environmentObject(recorder)
-                    .environmentObject(dispatcher)
-                    .environmentObject(previewProgram)
-                    .environmentObject(localControl)
-                    .environmentObject(dispatcher.assetLibrary)
-                    .environment(\.assetLibraryStore, dispatcher.assetLibrary)
-                    .environment(\.providerAccounts, workspace.runtime.providerAccounts)
-                    .modifier(StudioInterfaceModifier())
-            }
-        }
-        .studioSheet(isPresented: Binding(get: { !session.isPresented && shortcuts.palettePresented },
-                                    set: { shortcuts.palettePresented = $0 }), onDismiss: paletteDidDismiss) {
+        .background(settingsWindowBackground)
+        .studioSheet(isPresented: mainPalettePresented, onDismiss: paletteDidDismiss) {
             StudioCommandPalette(shortcuts: shortcuts, actions: commandActions)
         }
-        .studioSheet(isPresented: Binding(get: { !session.isPresented && shortcuts.editorPresented },
-                                    set: { shortcuts.editorPresented = $0 }), onDismiss: restoreCommandFocus) {
+        .studioSheet(isPresented: mainEditorPresented, onDismiss: restoreCommandFocus) {
             StudioShortcutEditor(shortcuts: shortcuts, actions: commandActions)
         }
         .onChange(of: shortcuts.palettePresented) { _, presented in
-            if presented { panelBeforeCommands = focusedPanel; shortcuts.rememberCommandFocus() }
+            if presented {
+                shortcuts.rememberCommandFocus()
+                if shortcuts.commandSheetTarget == .main { panelBeforeCommands = focusedPanel }
+            }
         }
         .onChange(of: shortcuts.editorPresented) { _, presented in
-            if presented && panelBeforeCommands == nil { panelBeforeCommands = focusedPanel; shortcuts.rememberCommandFocus() }
+            if presented {
+                shortcuts.rememberCommandFocus()
+                if shortcuts.commandSheetTarget == .main && panelBeforeCommands == nil { panelBeforeCommands = focusedPanel }
+            }
         }
         .background {
             // W02 session policy: closing the window while streaming/recording
@@ -246,9 +229,10 @@ struct MainWindowView: View {
             shortcuts.onExecute = { action in
                 if let command = action.command { performStudioCommand(command) }
             }
-            localControl.interactionBlocked = { [weak workspace] in
-                guard let workspace else { return true }
-                return !UserDefaults.standard.bool(forKey: "onboarding.hasCompletedFirstRun") || workspace.permissionChoicePending || workspace.isSwitching || workspace.packageBusy
+            let currentWorkspace = workspace
+            localControl.interactionBlocked = { [weak currentWorkspace] in
+                guard let currentWorkspace else { return true }
+                return !UserDefaults.standard.bool(forKey: "onboarding.hasCompletedFirstRun") || currentWorkspace.permissionChoicePending || currentWorkspace.isSwitching || currentWorkspace.packageBusy
             }
             workspace.permissionChoicePending = permissionPrompt != nil
             localControl.bind(to: dispatcher)
@@ -306,7 +290,10 @@ struct MainWindowView: View {
         .onChange(of: permissionPrompt) { _, prompt in
             workspace.permissionChoicePending = prompt != nil
             if prompt != nil { panelBeforeSheet = focusedPanel; nativeFocus.remember("permission") }
-            else { focusedPanel = panelBeforeSheet; panelBeforeSheet = nil; nativeFocus.restore("permission") }
+            else {
+                let panel = panelBeforeSheet; panelBeforeSheet = nil
+                nativeFocus.restore("permission", fallback: { focusedPanel = panel })
+            }
         }
         .onChange(of: firstRunCompleted) { _, complete in
             if complete { focusedPanel = .canvas }
@@ -332,15 +319,12 @@ struct MainWindowView: View {
         }
         .onChange(of: session.isPresented) { _, presented in
             if presented { showLayerProperties = false }
-            // Restore the originating panel when the sheet closes.
+            // Remember the originating control before the Settings window takes key focus.
+            // Restoration runs from StudioSettingsWindow.onDidClose after the window closes
+            // and the main Studio window regains key status.
             if presented {
                 panelBeforeSettings = focusedPanel
                 nativeFocus.remember("settings")
-                focusedPanel = .settings
-            } else {
-                focusedPanel = panelBeforeSettings
-                panelBeforeSettings = nil
-                nativeFocus.restore("settings")
             }
         }
         .alert("Stream",
@@ -351,6 +335,50 @@ struct MainWindowView: View {
             Button("OK") { controller.errorMessage = nil }
         } message: { message in
             Text(message)
+        }
+    }
+
+    private var mainPalettePresented: Binding<Bool> {
+        Binding(
+            get: { shortcuts.commandSheetTarget == .main && shortcuts.palettePresented },
+            set: { shortcuts.palettePresented = $0 }
+        )
+    }
+
+    private var mainEditorPresented: Binding<Bool> {
+        Binding(
+            get: { shortcuts.commandSheetTarget == .main && shortcuts.editorPresented },
+            set: { shortcuts.editorPresented = $0 }
+        )
+    }
+
+    private var settingsWindowBackground: some View {
+        StudioSettingsWindow(isPresented: $session.isPresented, onWillOpen: {
+            panelBeforeSettings = focusedPanel
+            nativeFocus.remember("settings")
+        }, onDidClose: {
+            shortcuts.dismissSettingsSheets()
+            let panel = panelBeforeSettings
+            panelBeforeSettings = nil
+            nativeFocus.restore("settings", fallback: { focusedPanel = panel })
+        }) {
+            settingsPane
+                .frame(minWidth: 720, minHeight: 460)
+                .environmentObject(workspace)
+                .environmentObject(sceneStore)
+                .environmentObject(controller)
+                .environmentObject(controller.capturePool)
+                .environmentObject(controller.deviceMonitor)
+                .environmentObject(session)
+                .environmentObject(permissions)
+                .environmentObject(recorder)
+                .environmentObject(dispatcher)
+                .environmentObject(previewProgram)
+                .environmentObject(localControl)
+                .environmentObject(dispatcher.assetLibrary)
+                .environment(\.assetLibraryStore, dispatcher.assetLibrary)
+                .environment(\.providerAccounts, workspace.runtime.providerAccounts)
+                .modifier(StudioInterfaceModifier())
         }
     }
 
@@ -368,9 +396,12 @@ struct MainWindowView: View {
         guard !shortcuts.palettePresented && !shortcuts.editorPresented else { return }
         // A text field may own native focus without its containing panel's
         // FocusState being selected. Preserve nil so the panel fallback does
-        // not compete with the native control restored below.
-        focusedPanel = panelBeforeCommands
-        panelBeforeCommands = nil
+        // not compete with the native control restored below, and never mutate
+        // main-window panel focus while dismissing a Settings-window palette.
+        if shortcuts.commandSheetTarget == .main {
+            focusedPanel = panelBeforeCommands
+            panelBeforeCommands = nil
+        }
         shortcuts.restoreCommandFocus()
     }
 
@@ -383,17 +414,23 @@ struct MainWindowView: View {
             case .settings: session.isPresented
             }
         }, set: { visible in
-            nativeFocus.remember("panel-change")
             switch panel {
-            case .scenes: showScenesPanel = visible
-            case .chat: showChatPanel = visible
-            case .settings: session.isPresented = visible
-            case .canvas: break
+            case .scenes:
+                guard showScenesPanel != visible else { return }
+                nativeFocus.remember("panel-change")
+                showScenesPanel = visible
+            case .chat:
+                guard showChatPanel != visible else { return }
+                nativeFocus.remember("panel-change")
+                showChatPanel = visible
+            case .settings:
+                guard session.isPresented != visible else { return }
+                nativeFocus.remember("panel-change")
+                session.isPresented = visible
+                nativeFocus.restore("panel-change", fallback: { focusedPanel = .canvas })
+            case .canvas:
+                break
             }
-            // Child text/slider controls can own native focus while the
-            // container FocusState is nil. Preserve a surviving native control,
-            // or deliberately choose the canvas if that control was removed.
-            nativeFocus.restore("panel-change", fallback: { focusedPanel = .canvas })
         })
     }
 
@@ -408,24 +445,22 @@ struct MainWindowView: View {
 
     // MARK: - Settings page (W04)
 
-    private var settingsPaneSelection: Binding<StudioSettingsPane> {
-        Binding(get: { StudioSettingsPane(rawValue: settingsPaneID) ?? .general },
-                set: { settingsPaneID = $0.rawValue })
-    }
-
     private var settingsPane: some View {
-        StudioSettingsPage(selection: settingsPaneSelection,
-                           session: session,
-                           shortcuts: shortcuts,
-                           chat: chat,
-                           showStatusStrip: $showDiagnostics,
-                           onClose: { dispatcher.execute(.closeSettings) },
-                           onResetLayout: resetPanelLayout,
-                           addGuestLayout: { scene in
-                               if let error = dispatcher.execute(.insertScene(scene)).error {
-                                   shortcuts.message = error.description
-                               }
-                           })
+        StudioSettingsHostContent(
+            session: session,
+            shortcuts: shortcuts,
+            chat: chat,
+            showStatusStrip: $showDiagnostics,
+            onClose: { dispatcher.execute(.closeSettings) },
+            onResetLayout: resetPanelLayout,
+            addGuestLayout: { scene in
+                if let error = dispatcher.execute(.insertScene(scene)).error {
+                    shortcuts.message = error.description
+                }
+            },
+            paletteDidDismiss: paletteDidDismiss,
+            restoreCommandFocus: restoreCommandFocus
+        )
     }
 
     /// General group action: back to the default studio layout.
@@ -772,7 +807,10 @@ struct MainWindowView: View {
             HStack(spacing: 8) {
                 streamStatusBadge
                 if controller.isRehearsing {
-                    Label("LOCAL REHEARSAL", systemImage: "record.circle").foregroundStyle(.orange)
+                    Label("LOCAL REHEARSAL", systemImage: "record.circle")
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(.orange)
                 }
                 goLiveButton
                 recordButton
@@ -810,18 +848,22 @@ struct MainWindowView: View {
         .help(recorder.canStop ? "Stop recording" : "Start recording")
     }
 
-    private var inspectorContent: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 0) {
+    private var inspectorTabBar: some View {
+        StudioControlRow(accessibilityLabel: "Inspector tabs") {
+            HStack(spacing: 2) {
                 ForEach(InspectorTab.allCases, id: \.self) { tab in
+                    let selected = inspectorTab == tab
                     Button {
                         inspectorTab = tab
                     } label: {
                         Text(tab.rawValue)
-                            .frame(maxWidth: .infinity)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 10)
                             .padding(.vertical, 4)
+                            .frame(maxWidth: .infinity)
                             .background {
-                                if inspectorTab == tab {
+                                if selected {
                                     Capsule()
                                         .fill(Color.primary.opacity(0.15))
                                         .matchedGeometryEffect(id: "selectedTab", in: inspectorTabSelection)
@@ -830,13 +872,22 @@ struct MainWindowView: View {
                             .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityAddTraits(inspectorTab == tab ? .isSelected : [])
+                    .focused($focusedInspectorTab, equals: tab)
+                    .focusEffectDisabled(true)
+                    .studioKeyboardFocusRing(isFocused: focusedInspectorTab == tab, cornerRadius: 12)
+                    .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
                 }
             }
             .padding(2)
             .studioInteractiveGlass(in: Capsule())
             .animation(reduceMotion ? nil : .snappy(duration: 0.25, extraBounce: 0), value: inspectorTab)
-            .padding(10)
+        }
+        .padding(10)
+    }
+
+    private var inspectorContent: some View {
+        VStack(spacing: 0) {
+            inspectorTabBar
 
             switch inspectorTab {
             case .chat:
@@ -883,6 +934,8 @@ struct MainWindowView: View {
                 .frame(width: 8, height: 8)
             Text(text)
                 .studioTextStyle(.headline)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .foregroundStyle(color)
         }
         .transition(.opacity)
@@ -907,6 +960,8 @@ struct MainWindowView: View {
                     performStudioCommand(.startStream)
                 } label: {
                     Text(dispatcher.state.stream == .idle ? "Go Live" : "Retry Go Live")
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 5)
                         .studioInteractiveGlass(in: Capsule(), tint: .green.opacity(0.38))
@@ -914,11 +969,16 @@ struct MainWindowView: View {
                 }
                 .accessibilityLabel(dispatcher.state.stream == .idle ? "Public Go Live" : "Retry Public Go Live")
                 .buttonStyle(.plain)
+                .focused($goLiveFocused)
+                .focusEffectDisabled(true)
+                .studioKeyboardFocusRing(isFocused: goLiveFocused, cornerRadius: 16)
             case .connecting:
                 Button {
                     dispatcher.execute(.stopStream)
                 } label: {
                     Text("Cancel")
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 .modifier(StudioGlassButtonStyle(prominent: true))
                 .tint(.orange)
@@ -927,12 +987,16 @@ struct MainWindowView: View {
                     performStudioCommand(.stopStream)
                 } label: {
                     Text("End Stream")
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 .modifier(StudioGlassButtonStyle(prominent: true))
                 .tint(.red)
             case .stopping:
                 Button {} label: {
                     Text("Stopping…")
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 .modifier(StudioGlassButtonStyle(prominent: false))
                 .disabled(true)
@@ -946,6 +1010,45 @@ struct MainWindowView: View {
 }
 
 // MARK: - Transition settings (S09, issue #100)
+
+@MainActor private struct StudioSettingsHostContent: View {
+    @AppStorage("studio.settingsPane") private var settingsPaneID = StudioSettingsPane.general.rawValue
+    let session: SettingsSession
+    @ObservedObject var shortcuts: StudioShortcutController
+    let chat: RestreamChat
+    @Binding var showStatusStrip: Bool
+    let onClose: () -> Void
+    let onResetLayout: () -> Void
+    let addGuestLayout: (Scene) -> Void
+    let paletteDidDismiss: () -> Void
+    let restoreCommandFocus: () -> Void
+
+    private var selection: Binding<StudioSettingsPane> {
+        Binding(get: { StudioSettingsPane(rawValue: settingsPaneID) ?? .general },
+                set: { settingsPaneID = $0.rawValue })
+    }
+
+    var body: some View {
+        StudioSettingsPage(selection: selection,
+                           session: session,
+                           shortcuts: shortcuts,
+                           chat: chat,
+                           showStatusStrip: $showStatusStrip,
+                           onClose: onClose,
+                           onResetLayout: onResetLayout,
+                           addGuestLayout: addGuestLayout)
+            .studioSheet(isPresented: Binding(
+                get: { shortcuts.commandSheetTarget == .settings && shortcuts.palettePresented },
+                set: { shortcuts.palettePresented = $0 }), onDismiss: paletteDidDismiss) {
+                StudioCommandPalette(shortcuts: shortcuts, actions: shortcuts.actions())
+            }
+            .studioSheet(isPresented: Binding(
+                get: { shortcuts.commandSheetTarget == .settings && shortcuts.editorPresented },
+                set: { shortcuts.editorPresented = $0 }), onDismiss: restoreCommandFocus) {
+                StudioShortcutEditor(shortcuts: shortcuts, actions: shortcuts.actions())
+            }
+    }
+}
 
 @MainActor private struct ManagedStartSheetHost: View {
     @ObservedObject var controller: StreamController

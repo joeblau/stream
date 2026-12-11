@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Owned offscreen sizing/scroll proof; never constructs the studio runtime.
 
-Only the two shipping control-row bodies are extracted. Owner types and
-popover-owning children are memory-only boundary stubs; all actions are inert.
-The real StudioAccessibility text style and StudioControlRow are compiled.
-No visible windows, input injection, media, documents or permissions are used.
-This is a layout proof, not native VoiceOver/focus/contrast qualification.
+Only the shipping toolbar transport controls and inspector tab bar are extracted
+from MainWindowView.swift. Owner types are memory-only boundary stubs; all
+actions are inert. The real StudioAccessibility, StudioControlRow and
+StudioGlass sources are compiled. No visible windows, input injection, media,
+documents or permissions are used. This is a layout proof, not native
+VoiceOver/focus/contrast qualification.
 """
 import argparse
 import datetime
@@ -21,29 +22,73 @@ import uuid
 HEADER = r'''
 import AppKit
 import SwiftUI
-struct FixtureWorkspace { var showRecordingLibrary = false }
-enum FixtureRecordingState { case idle, recording, paused, stopping; var isRecording: Bool { self == .recording } }
-enum FixturePreview { case idle, active }
-enum FixtureStream: Equatable { case idle, failed(String), connecting, live, reconnecting(String), stopping; var isLive: Bool { self == .live } }
-struct FixtureState { var recording = FixtureRecordingState.idle; var preview = FixturePreview.idle; var stream = FixtureStream.idle; var hasPendingStagedEdits = true }
-enum FixtureCommand { case startRecording, stopRecording, resumeRecording, pauseRecording, startNewRecordingFile, addRecordingMarker(String), startPreview, stopPreview, startStream, stopStream, take, revert }
-struct FixtureDispatcher { var state = FixtureState(); func execute(_ command: FixtureCommand) {}; func canExecute(_ command: FixtureCommand) -> Bool { true } }
-struct FixtureRecorder { var canStop = false; var state = FixtureRecordingState.idle }
-struct FixtureController { var isRehearsing = false }
-struct RecordingOptionsView: View { let recorder: FixtureRecorder; var body: some View { Button("Recording Options", systemImage: "slider.horizontal.3") {}.labelStyle(.iconOnly) } }
-struct RecordingLibraryView: View { let recorder: FixtureRecorder; var openRequest: Binding<Bool>?; let addMarker: (String) -> Void; var body: some View { Button("Recording Library", systemImage: "film.stack") {}.labelStyle(.iconOnly) } }
+
+enum FixtureRecordingState: Equatable {
+    case idle, recording, paused, stopping
+    var isActive: Bool { self == .recording || self == .paused }
+}
+enum FixtureStream: Equatable {
+    case idle, failed(String), connecting, live, reconnecting(String), stopping
+    var isLive: Bool { self == .live }
+}
+struct FixtureState {
+    var stream = FixtureStream.idle
+}
+enum FixtureCommand {
+    case startRecording, stopRecording, startStream, stopStream
+}
+struct FixtureDispatcher {
+    var state = FixtureState()
+    func execute(_ command: FixtureCommand) {}
+    func canExecute(_ command: FixtureCommand) -> Bool { true }
+}
+struct FixtureRecorder {
+    var canStop = false
+    var state = FixtureRecordingState.idle
+}
+struct FixtureController {
+    var isRehearsing = false
+}
+
 struct FixtureControlsView: View {
-    var kind: String
-    init(kind: String) { self.kind = kind }
-    @State private var workspace = FixtureWorkspace()
-    private let dispatcher = FixtureDispatcher(), recorder = FixtureRecorder(), controller = FixtureController()
+    enum Mode {
+        case inspectorTabs
+        case transport(stream: FixtureStream, rehearsing: Bool)
+    }
+    let mode: Mode
+    private let dispatcher: FixtureDispatcher
+    private let recorder = FixtureRecorder()
+    private let controller: FixtureController
     private var reduceMotion = true
-    private enum FixtureSettingsPane { case assets, destinations }
-    private func showSettings(_ pane: FixtureSettingsPane) {}
-    @State private var showPreflight = false
-    private var directLiveBinding: Binding<Bool> { .constant(false) }
-    var body: some View { transportBar }
+    @State private var inspectorTab = InspectorTab.chat
+    @Namespace private var inspectorTabSelection
+    @FocusState private var focusedInspectorTab: InspectorTab?
+    @FocusState private var goLiveFocused: Bool
+
+    init(mode: Mode) {
+        self.mode = mode
+        switch mode {
+        case .inspectorTabs:
+            self.dispatcher = FixtureDispatcher()
+            self.controller = FixtureController()
+        case .transport(let stream, let rehearsing):
+            self.dispatcher = FixtureDispatcher(state: FixtureState(stream: stream))
+            self.controller = FixtureController(isRehearsing: rehearsing)
+        }
+    }
+
+    private func performStudioCommand(_ command: FixtureCommand) {}
+
+    var body: some View {
+        switch mode {
+        case .inspectorTabs:
+            inspectorTabBar
+        case .transport:
+            transportControls
+        }
+    }
 '''
+
 MAIN = r'''
 
 @main struct ControlRowLayoutProof {
@@ -68,123 +113,163 @@ MAIN = r'''
               "applicationRunning": NSApp.isRunning, "activationPolicy": NSApp.activationPolicy().rawValue,
               "preferredStyle": NSScroller.preferredScrollerStyle.rawValue])
         func require(_ condition: Bool, _ message: String) throws {
-            if !condition { emit(["event": "assertionFailure", "message": message]); throw NSError(domain: "StudioControlRows", code: 1,
-                userInfo: [NSLocalizedDescriptionKey: message]) }
+            if !condition {
+                emit(["event": "assertionFailure", "message": message])
+                throw NSError(domain: "StudioControlRows", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+            }
         }
         func settle(_ window: NSWindow, _ hosting: NSViewController) {
             window.layoutIfNeeded()
             RunLoop.current.run(until: Date().addingTimeInterval(0.05))
             hosting.view.layoutSubtreeIfNeeded()
         }
+        func scrolls(_ view: NSView) -> [NSScrollView] {
+            (view as? NSScrollView).map { [$0] } ?? view.subviews.flatMap { scrolls($0) }
+        }
+        func controls(_ view: NSView) -> [NSControl] {
+            if view is NSScroller { return [] }
+            return ((view as? NSControl).map { [$0] } ?? []) + view.subviews.flatMap { controls($0) }
+        }
+
+        var caseCount = 0
+
+        // 1. 4-tab Inspector bar (Chat/Video/Audio/Library) in StudioControlRow
+        // at 250pt inspector minimum width and 420pt wide width across 11...20pt.
         for value in 11...20 {
             let points = Double(value)
-            for kind in ["transport"] {
-                // Each explicit native style owns a fresh hosting hierarchy;
-                // this checks static layout, not OS style-change delivery.
-                for style in [NSScroller.Style.overlay, .legacy] {
-                    emit(["event": "caseBegin", "kind": kind, "textPoints": value, "requestedStyle": style.rawValue])
-                    let root = FixtureControlsView(kind: kind)
-                        .font(.system(size: points))
-                        .environment(\.studioTextScale, points / 13)
-                        .environment(\.dynamicTypeSize, points >= 18 ? .accessibility1 : points >= 16 ? .xxxLarge : points >= 14 ? .xLarge : .large)
-                    let hosting = NSHostingController(rootView: root)
-                    let narrow = hosting.sizeThatFits(in: CGSize(width: 320, height: 640))
-                    let wide = hosting.sizeThatFits(in: CGSize(width: 844, height: 640))
-                    try require(narrow.width <= 320.5, "\(kind) at \(points) points exceeds 320-point canvas minimum: \(narrow)")
-                    try require(narrow.height <= wide.height + 0.5, "\(kind) wraps controls vertically at \(points) points: narrow \(narrow) vs wide \(wide)")
-                    let window = NSWindow(contentRect: CGRect(x: -10000, y: -10000, width: 320, height: narrow.height), styleMask: .borderless, backing: .buffered, defer: false)
-                    window.isReleasedWhenClosed = false
-                    defer { window.close() }
-                    hosting.sizingOptions = []
-                    window.contentViewController = hosting
-                    window.setContentSize(narrow)
-                    hosting.view.frame = CGRect(origin: .zero, size: narrow)
-                    settle(window, hosting)
-                    func scrolls(_ view: NSView) -> [NSScrollView] {
-                        (view as? NSScrollView).map { [$0] } ?? view.subviews.flatMap { scrolls($0) }
-                    }
-                    let views = scrolls(hosting.view)
-                    try require(views.count == 1, "Expected one native scroll container for unchanged row")
-                    let scroll = views[0]
-                    guard let document = scroll.documentView else { throw CocoaError(.coderInvalidValue) }
-                    func observe(_ phase: String) {
-                        let current = scrolls(hosting.view)
-                        emit(["event": "layout", "phase": phase, "kind": kind, "textPoints": value,
-                              "requestedStyle": style.rawValue, "actualStyle": scroll.scrollerStyle.rawValue,
-                              "preferredStyle": NSScroller.preferredScrollerStyle.rawValue,
-                              "applicationRunning": NSApp.isRunning,
-                              "horizontalScrollerClass": scroll.horizontalScroller.map { String(describing: type(of: $0)) } ?? "nil",
-                              "verticalScrollerClass": scroll.verticalScroller.map { String(describing: type(of: $0)) } ?? "nil",
-                              "horizontalScrollerStyle": scroll.horizontalScroller?.scrollerStyle.rawValue ?? -1,
-                              "verticalScrollerStyle": scroll.verticalScroller?.scrollerStyle.rawValue ?? -1,
-                              "hasHorizontalScroller": scroll.hasHorizontalScroller,
-                              "hasVerticalScroller": scroll.hasVerticalScroller, "rulersVisible": scroll.rulersVisible,
-                              "horizontalRulerAccessory": scroll.horizontalRulerView?.accessoryView != nil,
-                              "verticalRulerAccessory": scroll.verticalRulerView?.accessoryView != nil,
-                              "scrollSubviewClasses": scroll.subviews.map { String(describing: type(of: $0)) },
-                              "capturedScrollID": String(describing: ObjectIdentifier(scroll)),
-                              "capturedDocumentID": String(describing: ObjectIdentifier(document)),
-                              "capturedScrollStillInHierarchy": current.contains { $0 === scroll },
-                              "capturedDocumentStillInstalled": scroll.documentView === document,
-                              "currentScrolls": current.map { view in
-                                  ["id": String(describing: ObjectIdentifier(view)),
-                                   "class": String(describing: type(of: view)), "style": view.scrollerStyle.rawValue,
-                                   "documentID": view.documentView.map { String(describing: ObjectIdentifier($0)) } ?? "nil",
-                                   "frame": NSStringFromRect(view.frame), "visible": NSStringFromRect(view.documentVisibleRect)] as [String: Any]
-                              },
-                              "narrow": NSStringFromSize(narrow), "wide": NSStringFromSize(wide),
-                              "scrollFrame": NSStringFromRect(scroll.frame), "hostBounds": NSStringFromRect(hosting.view.bounds),
-                              "documentFrame": NSStringFromRect(document.frame), "visibleRect": NSStringFromRect(scroll.documentVisibleRect),
-                              "windowVisible": window.isVisible, "windowKey": window.isKeyWindow])
-                    }
-                    observe("beforeStyleAssignment")
-                    // Only this owned scroll view changes style. No system
-                    // preferences are changed to force classic scrollers.
-                    scroll.scrollerStyle = style
-                    observe("immediatelyAfterStyleAssignment")
-                    settle(window, hosting)
-                    observe("afterStyleLayout")
-                    // Realization/style changes can update intrinsic height.
-                    // Use exactly that reported height, with no padded allowance.
-                    let measured = hosting.sizeThatFits(in: CGSize(width: 320, height: 640))
-                    observe("afterIntrinsicMeasurement")
-                    emit(["event": "measurement", "kind": kind, "textPoints": value,
-                          "requestedStyle": style.rawValue, "measured": NSStringFromSize(measured)])
-                    window.setContentSize(measured)
-                    hosting.view.frame = CGRect(origin: .zero, size: measured)
-                    settle(window, hosting)
-                    observe("beforeStyleAssertion")
-                    try require(scroll.scrollerStyle == style, "The owned native style must remain selected")
-                    try require(!window.isVisible && !window.isKeyWindow, "Owned proof window must stay hidden and inactive")
-                    try require(abs(scroll.documentVisibleRect.width - 320) < 0.5, "Actual native viewport must fit canvas minimum")
-                    try require(scroll.frame.minY >= -0.5 && scroll.frame.maxY <= hosting.view.bounds.height + 0.5,
-                        "Reported intrinsic height must contain native scroll view: \(kind) desiredStyle=\(style.rawValue) actualStyle=\(scroll.scrollerStyle.rawValue) measured=\(measured) scroll=\(scroll.frame) host=\(hosting.view.bounds) document=\(document.frame) visible=\(scroll.documentVisibleRect)")
-                    try require(document.frame.height > 0 && scroll.documentVisibleRect.height + 0.5 >= document.frame.height,
-                        "Reported intrinsic height must expose full control height, including classic scrollbar space: \(kind) measured=\(measured) scroll=\(scroll.frame) document=\(document.frame) visible=\(scroll.documentVisibleRect)")
-                    try require(document.frame.width >= 320, "Overflow content was clipped instead of retained")
-                    let contentWidth = document.frame.width
-                    scroll.contentView.scroll(to: CGPoint(x: max(0, contentWidth - scroll.contentView.bounds.width), y: 0))
-                    scroll.reflectScrolledClipView(scroll.contentView)
-                    observe("afterTrailingScroll")
-                    try require(abs(scroll.documentVisibleRect.maxX - contentWidth) < 0.5, "Native scrolling must reach the row's trailing controls")
-                    window.setContentSize(CGSize(width: 844, height: measured.height))
-                    hosting.view.frame.size.width = 844
-                    settle(window, hosting)
-                    observe("afterWideLayout")
-                    try require(abs(scroll.documentVisibleRect.width - 844) < 0.5 && document.frame.width >= 843.5,
-                        "Wide row must fill viewport, preserving existing Spacer alignment")
-                    line("PASS row=\(kind) textPoints=\(value) scroller=\(style == .legacy ? "legacy" : "overlay") minimumCanvasWidth=\(measured.width) reportedHeight=\(measured.height) contentHeight=\(document.frame.height) retainedContentWidth=\(contentWidth) nativeScrollReachedTrailingEdge=true wideViewport=\(scroll.documentVisibleRect.width)")
+            let kind = "inspectorTabs"
+            for style in [NSScroller.Style.overlay, .legacy] {
+                caseCount += 1
+                emit(["event": "caseBegin", "kind": kind, "textPoints": value, "requestedStyle": style.rawValue])
+                let root = FixtureControlsView(mode: .inspectorTabs)
+                    .font(.system(size: points))
+                    .environment(\.studioTextScale, points / 13)
+                    .environment(\.dynamicTypeSize, points >= 18 ? .accessibility1 : points >= 16 ? .xxxLarge : points >= 14 ? .xLarge : .large)
+                let hosting = NSHostingController(rootView: root)
+                let narrow = hosting.sizeThatFits(in: CGSize(width: 250, height: 640))
+                let wide = hosting.sizeThatFits(in: CGSize(width: 420, height: 640))
+                try require(narrow.width <= 250.5, "\(kind) at \(points) points exceeds 250-point inspector minimum: \(narrow)")
+                try require(narrow.height <= wide.height + 0.5, "\(kind) wraps tabs vertically at \(points) points: narrow \(narrow) vs wide \(wide)")
+                let window = NSWindow(contentRect: CGRect(x: -10000, y: -10000, width: 250, height: narrow.height),
+                                      styleMask: .borderless, backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                defer { window.close() }
+                hosting.sizingOptions = []
+                window.contentViewController = hosting
+                window.setContentSize(CGSize(width: 250, height: narrow.height))
+                hosting.view.frame = CGRect(origin: .zero, size: CGSize(width: 250, height: narrow.height))
+                settle(window, hosting)
+                let views = scrolls(hosting.view)
+                try require(views.count == 1, "Expected one native scroll container for \(kind), found \(views.count)")
+                let scroll = views[0]
+                guard let document = scroll.documentView else { throw CocoaError(.coderInvalidValue) }
+                func observe(_ phase: String) {
+                    let current = scrolls(hosting.view)
+                    emit(["event": "layout", "phase": phase, "kind": kind, "textPoints": value,
+                          "requestedStyle": style.rawValue, "actualStyle": scroll.scrollerStyle.rawValue,
+                          "preferredStyle": NSScroller.preferredScrollerStyle.rawValue,
+                          "applicationRunning": NSApp.isRunning,
+                          "capturedScrollStillInHierarchy": current.contains { $0 === scroll },
+                          "capturedDocumentStillInstalled": scroll.documentView === document,
+                          "narrow": NSStringFromSize(narrow), "wide": NSStringFromSize(wide),
+                          "scrollFrame": NSStringFromRect(scroll.frame), "hostBounds": NSStringFromRect(hosting.view.bounds),
+                          "documentFrame": NSStringFromRect(document.frame), "visibleRect": NSStringFromRect(scroll.documentVisibleRect),
+                          "windowVisible": window.isVisible, "windowKey": window.isKeyWindow])
                 }
+                observe("beforeStyleAssignment")
+                scroll.scrollerStyle = style
+                settle(window, hosting)
+                let measured = hosting.sizeThatFits(in: CGSize(width: 250, height: 640))
+                emit(["event": "measurement", "kind": kind, "textPoints": value,
+                      "requestedStyle": style.rawValue, "measured": NSStringFromSize(measured)])
+                window.setContentSize(CGSize(width: 250, height: measured.height))
+                hosting.view.frame = CGRect(origin: .zero, size: CGSize(width: 250, height: measured.height))
+                settle(window, hosting)
+                observe("afterStyleLayout")
+                try require(scroll.scrollerStyle == style, "The owned native style must remain selected")
+                try require(!window.isVisible && !window.isKeyWindow, "Owned proof window must stay hidden and inactive")
+                try require(abs(scroll.documentVisibleRect.width - 230) < 1.0,
+                            "Actual native inspector viewport must fit 250pt inspector minus padding: \(scroll.documentVisibleRect)")
+                try require(scroll.frame.minY >= -0.5 && scroll.frame.maxY <= hosting.view.bounds.height + 0.5,
+                            "Reported intrinsic height must contain native scroll view: \(kind) style=\(style.rawValue) measured=\(measured) scroll=\(scroll.frame) host=\(hosting.view.bounds)")
+                try require(document.frame.height > 0 && scroll.documentVisibleRect.height + 0.5 >= document.frame.height,
+                            "Reported intrinsic height must expose full tab bar height, including classic scrollbar space: \(kind) measured=\(measured) document=\(document.frame) visible=\(scroll.documentVisibleRect)")
+                try require(document.frame.width >= 229.5, "Overflow inspector tabs were clipped instead of retained: \(document.frame)")
+                let contentWidth = document.frame.width
+                scroll.contentView.scroll(to: CGPoint(x: max(0, contentWidth - scroll.contentView.bounds.width), y: 0))
+                scroll.reflectScrolledClipView(scroll.contentView)
+                observe("afterTrailingScroll")
+                try require(abs(scroll.documentVisibleRect.maxX - contentWidth) < 0.5,
+                            "Native scrolling must reach trailing Library tab: visible=\(scroll.documentVisibleRect) contentWidth=\(contentWidth)")
+                window.setContentSize(CGSize(width: 420, height: measured.height))
+                hosting.view.frame = CGRect(origin: .zero, size: CGSize(width: 420, height: measured.height))
+                settle(window, hosting)
+                observe("afterWideLayout")
+                try require(abs(scroll.documentVisibleRect.width - 400) < 1.0 && document.frame.width >= 399.5,
+                            "Wide inspector tab row must fill viewport: visible=\(scroll.documentVisibleRect) document=\(document.frame)")
+                line("PASS row=\(kind) textPoints=\(value) scroller=\(style == .legacy ? "legacy" : "overlay") minimumInspectorWidth=250 reportedHeight=\(measured.height) contentHeight=\(document.frame.height) retainedContentWidth=\(contentWidth) nativeScrollReachedTrailingEdge=true wideViewport=\(scroll.documentVisibleRect.width)")
             }
         }
-        line("PASS: 20 owned offscreen row/style cases at configured 11...20-point text; source rows and styles, exact intrinsic height/native scrolling, no runtime/devices/global input/AX claim")
+
+        // 2. Window toolbar transport controls (Go Live / End Stream / Record /
+        // status badges) across 11...20pt text for compact 1024x640 budget.
+        let transportStates: [(String, FixtureStream, Bool)] = [
+            ("transport-idle", .idle, false),
+            ("transport-live", .live, false),
+            ("transport-rehearsing", .idle, true),
+        ]
+        for value in 11...20 {
+            let points = Double(value)
+            for (kind, stream, rehearsing) in transportStates {
+                caseCount += 1
+                emit(["event": "caseBegin", "kind": kind, "textPoints": value])
+                let root = FixtureControlsView(mode: .transport(stream: stream, rehearsing: rehearsing))
+                    .font(.system(size: points))
+                    .environment(\.studioTextScale, points / 13)
+                    .environment(\.dynamicTypeSize, points >= 18 ? .accessibility1 : points >= 16 ? .xxxLarge : points >= 14 ? .xLarge : .large)
+                let hosting = NSHostingController(rootView: root)
+                // In a 1024x640 compact window with both sidebars collapsed or
+                // open, the toolbar transport item sits in the center between
+                // sidebar and inspector toggle buttons (center column min 480pt,
+                // compact toolbar allowance up to 640pt with status badges).
+                let maxWidth: CGFloat = rehearsing ? 640.0 : 480.0
+                let narrow = hosting.sizeThatFits(in: CGSize(width: maxWidth, height: 640))
+                let wide = hosting.sizeThatFits(in: CGSize(width: 1024, height: 640))
+                try require(narrow.width > 0 && narrow.width <= maxWidth + 0.5,
+                            "\(kind) at \(points) points exceeds compact toolbar budget \(maxWidth): \(narrow)")
+                try require(narrow.height > 0 && narrow.height <= wide.height + 0.5,
+                            "\(kind) wraps toolbar controls vertically at \(points) points: narrow \(narrow) vs wide \(wide)")
+                let window = NSWindow(contentRect: CGRect(x: -10000, y: -10000, width: narrow.width, height: narrow.height),
+                                      styleMask: .borderless, backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                defer { window.close() }
+                hosting.sizingOptions = []
+                window.contentViewController = hosting
+                window.setContentSize(narrow)
+                hosting.view.frame = CGRect(origin: .zero, size: narrow)
+                settle(window, hosting)
+                try require(!window.isVisible && !window.isKeyWindow, "Owned transport window must stay hidden and inactive")
+                let native = controls(hosting.view)
+                let switches = native.filter { $0 is NSSwitch }
+                try require(switches.count == 1, "Expected one native Record NSSwitch in \(kind), found \(switches.count)")
+                for control in native {
+                    let rect = control.convert(control.bounds, to: hosting.view)
+                    try require(control.window === window && !control.isHiddenOrHasHiddenAncestor,
+                                "Mounted transport control became hidden in \(kind): \(type(of: control))")
+                    try require(rect.minX >= -0.5 && rect.maxX <= hosting.view.bounds.width + 0.5
+                                && rect.minY >= -0.5 && rect.maxY <= hosting.view.bounds.height + 0.5,
+                                "Transport control clipped outside bounds in \(kind): \(rect) vs \(hosting.view.bounds)")
+                }
+                line("PASS row=\(kind) textPoints=\(value) width=\(narrow.width) height=\(narrow.height) switches=\(switches.count) nativeControls=\(native.count)")
+            }
+        }
+
+        line("PASS: \(caseCount) owned offscreen inspector-tab and toolbar-transport cases at configured 11...20-point text; real StudioControlRow/StudioAccessibility/StudioGlass styles, exact intrinsic height/native scrolling, no runtime/devices/global input/AX claim")
     }
 }
 
 @MainActor final class ControlRowNoticeObserver: NSObject {
     @objc func changed(_ notification: Notification) {
-        // AppKit documents the preferred-style notification object as private;
-        // retain only its public name and current public style value.
         ControlRowLayoutProof.emit(["event": "notification", "name": notification.name.rawValue,
                                    "preferredStyle": NSScroller.preferredScrollerStyle.rawValue,
                                    "applicationRunning": NSApp.isRunning])
@@ -193,8 +278,7 @@ MAIN = r'''
 '''
 
 
-def property_source(source, name):
-    marker = f"    private var {name}: some View {{"
+def block_source(source, marker, prefix=""):
     start = source.index(marker)
     opening = source.index("{", start)
     depth = 1
@@ -205,8 +289,7 @@ def property_source(source, name):
         elif source[end] == "}":
             depth -= 1
         end += 1
-    annotation = "    @ViewBuilder\n" if name in ("streamStatusBadge", "goLiveButton") else ""
-    return annotation + source[start:end]
+    return prefix + source[start:end]
 
 
 def main():
@@ -218,19 +301,26 @@ def main():
     args = parser.parse_args()
     apple = Path(__file__).resolve().parents[1]
     source = (args.main_window_source or apple / "StreamMac/MainWindowView.swift").read_text()
-    rows = "\n".join(property_source(source, name) for name in
-                     ("transportBar", "streamStatusBadge", "goLiveButton"))
-    # The status badge is a separate method rather than a computed property.
-    start = source.index("    private func badge(")
-    end = source.index("    /// One button per streaming", start)
-    rows += "\n" + source[start:end]
+    extracted = [
+        block_source(source, "    private enum InspectorTab: String, CaseIterable {"),
+        block_source(source, "    private var transportControls: some View {"),
+        block_source(source, "    private var recordButton: some View {"),
+        block_source(source, "    private var inspectorTabBar: some View {"),
+        block_source(source, "    private var streamStatusBadge: some View {", prefix="    @ViewBuilder\n"),
+        block_source(source, "    private func badge(_ text: String, color: Color) -> some View {"),
+        block_source(source, "    private var goLiveButton: some View {", prefix="    @ViewBuilder\n"),
+    ]
+    rows = "\n\n".join(extracted)
     folder = args.artifact_dir or apple / "build/studio-control-rows-validation/artifacts" / ("invocation-" + str(uuid.uuid4()))
     folder.mkdir(parents=True, exist_ok=False)
     fixture = folder / "OwnedControlRows.swift"
     fixture.write_text(HEADER + rows + "\n}\n" + MAIN)
     executable = folder / "ControlRows"
-    inputs = [apple / "StreamMac/StudioAccessibility.swift", apple / "StreamMac/StudioControlRow.swift",
-              args.main_window_source or apple / "StreamMac/MainWindowView.swift", Path(__file__).resolve()]
+    inputs = [apple / "StreamMac/StudioAccessibility.swift",
+              apple / "StreamMac/StudioControlRow.swift",
+              apple / "StreamMac/StudioGlass.swift",
+              args.main_window_source or apple / "StreamMac/MainWindowView.swift",
+              Path(__file__).resolve()]
     metadata = {"startedAt": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                 "scope": "Offscreen component layout only; no runtime, visible/key window, input, AX, media or settings changes.",
                 "sourceSHA256": {}, "stages": []}
@@ -278,7 +368,6 @@ def main():
         finally:
             record["seconds"] = time.monotonic() - started
             persist()
-            # Native output is already durable. Echo cannot backpressure it.
             sys.stdout.buffer.write((folder / (stage + ".log")).read_bytes())
             sys.stdout.buffer.flush()
 
@@ -288,6 +377,7 @@ def main():
                         "-strict-concurrency=complete", "-j2", "-parse-as-library",
                         str(apple / "StreamMac/StudioAccessibility.swift"),
                         str(apple / "StreamMac/StudioControlRow.swift"),
+                        str(apple / "StreamMac/StudioGlass.swift"),
                         str(fixture), "-o", str(executable)], 60)
         run("runtime", [str(executable)], 90)
     finally:

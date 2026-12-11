@@ -762,6 +762,8 @@ private struct SettingsApplyBar: View {
 /// Presents Settings as a modal with standard AppKit window controls.
 struct StudioSettingsWindow<Content: View>: NSViewRepresentable {
     @Binding var isPresented: Bool
+    var onWillOpen: (() -> Void)? = nil
+    var onDidClose: (() -> Void)? = nil
     @ViewBuilder var content: () -> Content
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -769,11 +771,14 @@ struct StudioSettingsWindow<Content: View>: NSViewRepresentable {
 
     func updateNSView(_ view: NSView, context: Context) {
         let coordinator = context.coordinator
+        if let parent = view.window { coordinator.parentWindow = parent }
+        coordinator.onDidClose = onDidClose
         guard isPresented else {
             coordinator.window?.close()
             return
         }
         guard coordinator.window == nil else { return }
+        onWillOpen?()
         let window = SettingsNavigationWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
@@ -801,17 +806,28 @@ struct StudioSettingsWindow<Content: View>: NSViewRepresentable {
 
     static func dismantleNSView(_ view: NSView, coordinator: Coordinator) {
         coordinator.dismiss = nil
+        coordinator.onDidClose = nil
         coordinator.window?.close()
     }
 
     @MainActor final class Coordinator: NSObject, NSWindowDelegate {
         var window: NSWindow?
+        weak var parentWindow: NSWindow?
         var dismiss: (() -> Void)?
+        var onDidClose: (() -> Void)?
 
         func windowWillClose(_ notification: Notification) {
             if NSApp.modalWindow === window { NSApp.stopModal() }
             window = nil
-            dismiss?()
+            let closeCallback = onDidClose
+            let parent = parentWindow
+            DispatchQueue.main.async { [weak self, weak parent] in
+                self?.dismiss?()
+                if let parent, parent.isVisible {
+                    parent.makeKeyAndOrderFront(nil)
+                }
+                closeCallback?()
+            }
         }
     }
 }

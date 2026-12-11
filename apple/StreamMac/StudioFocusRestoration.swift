@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 import SwiftUI
 
 /// Each presentation keeps its own weak native control bookmark. Field editors
@@ -35,8 +36,17 @@ import SwiftUI
             guard let self, let window, self.window === window,
                   self.restorationGeneration == generation,
                   window.attachedSheet == nil else { return }
+            CATransaction.flush()
+            window.layoutIfNeeded()
             if let view = bookmark.responder as? NSView, view.window === window,
-               !view.isHiddenOrHasHiddenAncestor, window.makeFirstResponder(view) { return }
+               !view.isHiddenOrHasHiddenAncestor {
+                if window.firstResponder === view
+                    || ((window.firstResponder as? NSTextView)?.isFieldEditor == true
+                        && ((window.firstResponder as? NSTextView)?.delegate as? NSView) === view) {
+                    return
+                }
+                if window.makeFirstResponder(view) { return }
+            }
             fallback?()
         }
     }

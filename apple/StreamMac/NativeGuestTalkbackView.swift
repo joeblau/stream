@@ -46,10 +46,12 @@ struct NativeGuestTalkbackView: View {
 private struct NativeTalkbackHoldButton: NSViewRepresentable {
     let active: Bool, enabled: Bool
     let change: (Bool) -> Bool
+    @Environment(\.studioKeyboardFocusVisible) private var keyboardFocusVisible
     final class HoldButton: NSButton {
         var change: ((Bool) -> Bool)?
         private var held = false
         private var accessibilityRelease: Timer?
+        private var focusObservers: [NSObjectProtocol] = []
         @discardableResult private func setHeld(_ value: Bool) -> Bool {
             guard held != value else { return true }
             held = value
@@ -91,7 +93,17 @@ private struct NativeTalkbackHoldButton: NSViewRepresentable {
             }
             updateAccessibleState()
         }
+        override func draw(_ dirtyRect: NSRect) {
+            super.draw(dirtyRect)
+            StudioKeyboardFocusMonitor.drawAppKitFocusRing(in: self, cornerRadius: 5)
+        }
+        override func becomeFirstResponder() -> Bool {
+            let result = super.becomeFirstResponder()
+            needsDisplay = true
+            return result
+        }
         override func mouseDown(with event: NSEvent) {
+            StudioKeyboardFocusMonitor.shared.setKeyboardNavigating(false)
             guard isEnabled, setHeld(true) else { return }
             defer { setHeld(false) }; super.mouseDown(with: event)
         }
@@ -105,9 +117,36 @@ private struct NativeTalkbackHoldButton: NSViewRepresentable {
         override func keyUp(with event: NSEvent) {
             if event.keyCode == 49 { setHeld(false) } else { super.keyUp(with: event) }
         }
-        override func resignFirstResponder() -> Bool { setHeld(false); return super.resignFirstResponder() }
+        override func resignFirstResponder() -> Bool {
+            setHeld(false)
+            let result = super.resignFirstResponder()
+            needsDisplay = true
+            return result
+        }
+        func stopObservingFocus() {
+            for observer in focusObservers { NotificationCenter.default.removeObserver(observer) }
+            focusObservers.removeAll()
+        }
         override func viewWillMove(toWindow newWindow: NSWindow?) {
-            if newWindow == nil { setHeld(false) }; super.viewWillMove(toWindow: newWindow)
+            stopObservingFocus()
+            if let newWindow {
+                StudioKeyboardFocusMonitor.shared.ensureInstalled()
+                focusObservers.append(NotificationCenter.default.addObserver(forName: StudioKeyboardFocusMonitor.didChangeNotification,
+                    object: nil, queue: .main) { [weak self] _ in
+                        MainActor.assumeIsolated { self?.needsDisplay = true }
+                    })
+                focusObservers.append(NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification,
+                    object: newWindow, queue: .main) { [weak self] _ in
+                        MainActor.assumeIsolated { self?.needsDisplay = true }
+                    })
+                focusObservers.append(NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification,
+                    object: newWindow, queue: .main) { [weak self] _ in
+                        MainActor.assumeIsolated { self?.needsDisplay = true }
+                    })
+            } else {
+                setHeld(false)
+            }
+            super.viewWillMove(toWindow: newWindow)
         }
     }
     func makeNSView(context: Context) -> HoldButton {
@@ -120,5 +159,10 @@ private struct NativeTalkbackHoldButton: NSViewRepresentable {
         button.change = change; button.isEnabled = enabled
         button.reconcile(active: active)
         button.title = active ? "Private Microphone Active — Release" : "Hold to Talk Privately"
+        _ = keyboardFocusVisible
+        button.needsDisplay = true
+    }
+    static func dismantleNSView(_ button: HoldButton, coordinator: Void) {
+        button.stopObservingFocus()
     }
 }

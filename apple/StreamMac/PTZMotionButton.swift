@@ -12,6 +12,7 @@ struct PTZMotionButton: NSViewRepresentable {
     let onStop: (PTZController.MotionLease) -> Void
     let onWindowDeactivated: () -> Void
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.studioKeyboardFocusVisible) private var keyboardFocusVisible
 
     func makeNSView(context: Context) -> PTZMotionNSButton { PTZMotionNSButton(frame: .zero) }
     func updateNSView(_ button: PTZMotionNSButton, context: Context) {
@@ -26,6 +27,8 @@ struct PTZMotionButton: NSViewRepresentable {
         button.onStop = onStop; button.onWindowDeactivated = onWindowDeactivated
         if !isEnabled { button.invalidateControl() }
         button.isEnabled = isEnabled
+        _ = keyboardFocusVisible
+        button.needsDisplay = true
     }
     static func dismantleNSView(_ button: PTZMotionNSButton, coordinator: Void) { button.teardownControl() }
 }
@@ -43,18 +46,29 @@ struct PTZMotionButton: NSViewRepresentable {
     override init(frame: NSRect) {
         super.init(frame: frame)
         setButtonType(.momentaryPushIn)
-        // AppKit buttons do not inherit SwiftUI's disabled focus effect.
+        // Suppress AppKit's pointer-click focus ring; draw a subtle ring only
+        // during keyboard navigation when focused.
         focusRingType = .none
         target = self; action = #selector(activateNative)
     }
     required init?(coder: NSCoder) { nil }
     override var acceptsFirstResponder: Bool { true }
+    override func becomeFirstResponder() -> Bool {
+        let result = super.becomeFirstResponder()
+        needsDisplay = true
+        return result
+    }
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        StudioKeyboardFocusMonitor.drawAppKitFocusRing(in: self, cornerRadius: 5)
+    }
     @objc private func activateNative() {
         guard isEnabled, !pointerDriving else { return }
         ownInput(onNudge())
     }
     override func mouseDown(with event: NSEvent) {
         guard isEnabled, !pointerDriving else { return }
+        StudioKeyboardFocusMonitor.shared.setKeyboardNavigating(false)
         window?.makeFirstResponder(self)
         pointerDriving = true; highlight(true)
         releaseMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseUp) { [weak self] event in
@@ -89,7 +103,7 @@ struct PTZMotionButton: NSViewRepresentable {
     }
     override func resignFirstResponder() -> Bool {
         let result = super.resignFirstResponder()
-        if result { invalidateControl() }
+        if result { invalidateControl(); needsDisplay = true }
         return result
     }
     override func viewWillMove(toWindow newWindow: NSWindow?) {
@@ -97,11 +111,20 @@ struct PTZMotionButton: NSViewRepresentable {
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
         observers.removeAll()
         if let newWindow {
+            StudioKeyboardFocusMonitor.shared.ensureInstalled()
+            observers.append(NotificationCenter.default.addObserver(forName: StudioKeyboardFocusMonitor.didChangeNotification,
+                object: nil, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.needsDisplay = true }
+                })
+            observers.append(NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification,
+                object: newWindow, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.needsDisplay = true }
+                })
             observers.append(NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification,
                 object: newWindow, queue: .main) { [weak self, weak newWindow] _ in
                     MainActor.assumeIsolated {
                         guard let self, let newWindow, self.window === newWindow, !newWindow.isKeyWindow else { return }
-                        self.invalidateControl(); self.onWindowDeactivated()
+                        self.invalidateControl(); self.onWindowDeactivated(); self.needsDisplay = true
                     }
                 })
             observers.append(NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification,

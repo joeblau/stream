@@ -9,6 +9,9 @@ struct SceneDisclosureDetails<Actions: View>: View {
     @EnvironmentObject private var dispatcher: StudioCommandDispatcher
     @EnvironmentObject private var sceneStore: SceneStore
     @EnvironmentObject private var previewProgram: PreviewProgramModel
+    @EnvironmentObject private var permissions: PermissionsManager
+    @EnvironmentObject private var capturePool: CaptureSourcePool
+    @FocusState private var focusedLayerID: LayerID?
     @State private var dropTarget: LayerID?
     @State private var picking = false
     @State private var fileKind = FileKind.image
@@ -57,39 +60,12 @@ struct SceneDisclosureDetails<Actions: View>: View {
             Divider()
 
             if scene.layers.isEmpty {
-                Text("No layers").font(.caption).foregroundStyle(.secondary)
+                Text("No layers")
+                    .studioTextStyle(.caption)
+                    .foregroundStyle(.studioSecondary)
             }
             ForEach(scene.frontToBackLayers) { layer in
-                HStack(spacing: 6) {
-                    Image(systemName: layer.payload.systemImage).frame(width: 16)
-                    Text(layer.name).lineLimit(1)
-                    Spacer(minLength: 0)
-                    if layer.isLocked { Image(systemName: "lock.fill") }
-                    if !layer.isVisible { Image(systemName: "eye.slash") }
-                }
-                .font(.callout)
-                .foregroundStyle(layer.isVisible ? Color.primary : .secondary)
-                .padding(.vertical, 2)
-                .background {
-                    if dropTarget == layer.id || (previewProgram.stagedScene?.id == scene.id && sceneStore.selectedLayerIDs.contains(layer.id)) {
-                        RoundedRectangle(cornerRadius: 4).fill(Color.accentColor.opacity(0.16))
-                    }
-                }
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    if previewProgram.stagedScene?.id == scene.id { sceneStore.selectedLayerIDs = [layer.id] }
-                }
-                .draggable("\(scene.id.rawValue.uuidString)/\(layer.id.rawValue.uuidString)")
-                .dropDestination(for: String.self) { items, _ in
-                    guard let item = items.first else { return false }
-                    let parts = item.split(separator: "/")
-                    guard parts.count == 2, parts[0] == scene.id.rawValue.uuidString,
-                          let uuid = UUID(uuidString: String(parts[1])) else { return false }
-                    return dispatcher.execute(.reorderSceneLayer(LayerID(uuid), onto: layer.id, in: scene.id)).error == nil
-                } isTargeted: { targeted in
-                    if targeted { dropTarget = layer.id }
-                    else if dropTarget == layer.id { dropTarget = nil }
-                }
+                layerRow(layer)
             }
         }
         .padding(10)
@@ -110,6 +86,160 @@ struct SceneDisclosureDetails<Actions: View>: View {
         Image(systemName: symbol)
             .frame(width: 24, height: 24)
             .studioInteractiveGlass(in: Circle())
+    }
+
+    private func layerRow(_ layer: LayerNode) -> some View {
+        let isSelected = previewProgram.stagedScene?.id == scene.id && sceneStore.selectedLayerIDs.contains(layer.id)
+        let isLocked = sceneStore.isLocked(scene.id) || scene.isEffectivelyLocked(layer)
+        let warning = missingReason(for: layer)
+        return Button {
+            selectLayer(layer)
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: layer.payload.systemImage)
+                    .frame(width: 16)
+                    .accessibilityHidden(true)
+                Text(layer.name).lineLimit(1)
+                if let warning {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .symbolRenderingMode(.multicolor)
+                        .imageScale(.small)
+                        .help(warning)
+                        .accessibilityHidden(true)
+                }
+                Spacer(minLength: 0)
+                if isLocked {
+                    Image(systemName: "lock.fill")
+                        .accessibilityHidden(true)
+                }
+                if !layer.isVisible {
+                    Image(systemName: "eye.slash")
+                        .accessibilityHidden(true)
+                }
+            }
+            .studioTextStyle(.callout)
+            .foregroundStyle(layer.isVisible ? AnyShapeStyle(Color.primary) : AnyShapeStyle(.studioSecondary))
+            .padding(.horizontal, 4)
+            .padding(.vertical, 2)
+            .background {
+                if dropTarget == layer.id || isSelected {
+                    RoundedRectangle(cornerRadius: 4).fill(Color.accentColor.opacity(0.16))
+                }
+            }
+            .contentShape(Rectangle())
+            .accessibilityElement(children: .combine)
+        }
+        .buttonStyle(.plain)
+        .focused($focusedLayerID, equals: layer.id)
+        .focusEffectDisabled(true)
+        .studioKeyboardFocusRing(isFocused: focusedLayerID == layer.id, cornerRadius: 4)
+        .onKeyPress(.return) {
+            selectLayer(layer)
+            return .handled
+        }
+        .accessibilityLabel(layer.name)
+        .accessibilityValue(layerAccessibilityValue(layer, isSelected: isSelected, isLocked: isLocked, warning: warning))
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityActions {
+            Button("Select") { selectLayer(layer) }
+            if !isLocked {
+                Button(layer.isVisible ? "Hide" : "Show") { toggleVisibility(layer) }
+                if canMoveLayer(layer, offset: 1) {
+                    Button("Move Forward") { moveLayer(layer, offset: 1) }
+                }
+                if canMoveLayer(layer, offset: -1) {
+                    Button("Move Backward") { moveLayer(layer, offset: -1) }
+                }
+            }
+        }
+        .draggable("\(scene.id.rawValue.uuidString)/\(layer.id.rawValue.uuidString)")
+        .dropDestination(for: String.self) { items, _ in
+            guard !sceneStore.isLocked(scene.id), let item = items.first else { return false }
+            let parts = item.split(separator: "/")
+            guard parts.count == 2, parts[0] == scene.id.rawValue.uuidString,
+                  let uuid = UUID(uuidString: String(parts[1])) else { return false }
+            return dispatcher.execute(.reorderSceneLayer(LayerID(uuid), onto: layer.id, in: scene.id)).error == nil
+        } isTargeted: { targeted in
+            if targeted { dropTarget = layer.id }
+            else if dropTarget == layer.id { dropTarget = nil }
+        }
+    }
+
+    private func selectLayer(_ layer: LayerNode) {
+        if previewProgram.stagedScene?.id == scene.id {
+            sceneStore.selectedLayerIDs = [layer.id]
+        }
+    }
+
+    private func toggleVisibility(_ layer: LayerNode) {
+        guard !sceneStore.isLocked(scene.id), !scene.isEffectivelyLocked(layer) else { return }
+        if previewProgram.stagedScene?.id == scene.id {
+            dispatcher.execute(.setLayerVisibility(layer.id, visible: !layer.isVisible, in: scene.id))
+        } else if let index = scene.layers.firstIndex(where: { $0.id == layer.id }) {
+            var updated = scene
+            updated.layers[index].isVisible.toggle()
+            dispatcher.execute(.updateScene(updated))
+        }
+    }
+
+    private func canMoveLayer(_ layer: LayerNode, offset: Int) -> Bool {
+        guard !sceneStore.isLocked(scene.id), !scene.isEffectivelyLocked(layer),
+              let index = scene.layers.firstIndex(where: { $0.id == layer.id }) else { return false }
+        return scene.layers.indices.contains(index + offset)
+    }
+
+    private func moveLayer(_ layer: LayerNode, offset: Int) {
+        guard !sceneStore.isLocked(scene.id), !scene.isEffectivelyLocked(layer),
+              let index = scene.layers.firstIndex(where: { $0.id == layer.id }) else { return }
+        let targetIndex = index + offset
+        guard scene.layers.indices.contains(targetIndex) else { return }
+        dispatcher.execute(.reorderSceneLayer(layer.id, onto: scene.layers[targetIndex].id, in: scene.id))
+    }
+
+    private func layerAccessibilityValue(_ layer: LayerNode, isSelected: Bool, isLocked: Bool, warning: String?) -> String {
+        var parts = [layer.isVisible ? "Visible" : "Hidden"]
+        if isLocked { parts.append("Locked") }
+        if isSelected { parts.append("Selected") }
+        if !layer.payload.isRenderable { parts.append("Not rendered") }
+        if let warning { parts.append("Warning: \(warning)") }
+        return parts.joined(separator: ", ")
+    }
+
+    private func missingReason(for layer: LayerNode) -> String? {
+        switch layer.payload {
+        case .camera where permissions.status(for: .camera) != .granted:
+            return "Camera permission is not granted."
+        case .screen where permissions.status(for: .screenCapture) == .unavailable:
+            return permissions.repairAction(for: .screenCapture)?.message
+        case .screen where permissions.status(for: .screenCapture) != .granted:
+            return "Screen recording permission is not granted."
+        case .camera, .screen, .syphon:
+            guard let key = captureSourceKey(for: layer) else { return nil }
+            return capturePool.problem(for: key) ?? capturePool.windowSizingNotice(for: key)
+        case .media:
+            guard let sourceID = layer.sourceID else {
+                return "Media layer is not linked to a media source."
+            }
+            let status = capturePool.mediaStatus(for: sourceID)
+            return status.phase == .error ? status.errorMessage : nil
+        case .scene(let reference):
+            return sceneStore.scenes.contains(where: { $0.id == reference.sceneID })
+                ? nil : "Referenced scene is missing."
+        default:
+            return nil
+        }
+    }
+
+    private func captureSourceKey(for layer: LayerNode) -> CaptureSourceKey? {
+        let payload = layer.sourceID
+            .flatMap { sceneStore.source(withID: $0) }?.payload
+            ?? layer.payload
+        switch payload {
+        case .camera(let camera): return .camera(camera)
+        case .screen(let screen): return .screen(screen)
+        case .syphon(let syphon): return .syphon(syphon)
+        default: return nil
+        }
     }
 
     @ViewBuilder private var addMenu: some View {

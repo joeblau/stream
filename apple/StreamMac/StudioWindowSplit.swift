@@ -11,6 +11,7 @@ struct StudioWindowSplit<Sidebar: View, Canvas: View, Inspector: View, Transport
     var canvas: Canvas
     var inspector: Inspector
     var transport: Transport
+    var onVisibilityTransitionFinished: () -> Void = {}
 
     func makeNSViewController(context: Context) -> StudioSplitController {
         let controller = StudioSplitController()
@@ -37,6 +38,7 @@ struct StudioWindowSplit<Sidebar: View, Canvas: View, Inspector: View, Transport
         controller.newFolder = newFolder
         controller.setScenesVisible = { scenesVisible = $0 }
         controller.setInspectorVisible = { inspectorVisible = $0 }
+        controller.onVisibilityTransitionFinished = onVisibilityTransitionFinished
         controller.updateVisibility(scenes: scenesVisible, inspector: inspectorVisible,
                                     reduceMotion: environment.studioReduceMotion)
     }
@@ -52,6 +54,7 @@ final class StudioSplitController: NSSplitViewController, NSToolbarDelegate {
     fileprivate var newFolder: () -> Void = {}
     fileprivate var setScenesVisible: (Bool) -> Void = { _ in }
     fileprivate var setInspectorVisible: (Bool) -> Void = { _ in }
+    fileprivate var onVisibilityTransitionFinished: () -> Void = {}
 
     private lazy var scenesItem = NSSplitViewItem(sidebarWithViewController: paneContainer(for: sidebarHost))
     private lazy var inspectorItem = NSSplitViewItem(inspectorWithViewController: paneContainer(for: inspectorHost))
@@ -144,12 +147,21 @@ final class StudioSplitController: NSSplitViewController, NSToolbarDelegate {
                 if previous?.scenes != scenes { scenesItem.animator().isCollapsed = !scenes }
                 if previous?.inspector != inspector { inspectorItem.animator().isCollapsed = !inspector }
             }, completionHandler: { [weak self] in
-                Task { @MainActor in self?.visibilityChanges -= 1 }
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.visibilityChanges -= 1
+                    if self.visibilityChanges == 0 {
+                        self.onVisibilityTransitionFinished()
+                    }
+                }
             })
         } else {
             scenesItem.isCollapsed = !scenes
             inspectorItem.isCollapsed = !inspector
             visibilityChanges -= 1
+            if previous != nil, visibilityChanges == 0 {
+                onVisibilityTransitionFinished()
+            }
         }
         updateToolbar(scenes: scenes, inspector: inspector)
     }
@@ -175,6 +187,7 @@ final class StudioSplitController: NSSplitViewController, NSToolbarDelegate {
         updateToolbar(scenes: actual.scenes, inspector: actual.inspector)
         if actual.scenes != target.scenes { setScenesVisible(actual.scenes) }
         if actual.inspector != target.inspector { setInspectorVisible(actual.inspector) }
+        onVisibilityTransitionFinished()
     }
 
     private func updateToolbar(scenes: Bool, inspector: Bool) {

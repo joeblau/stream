@@ -10,6 +10,11 @@ private struct StudioIncreaseContrastKey: EnvironmentKey {
 private struct StudioReduceMotionKey: EnvironmentKey {
     static let defaultValue = false
 }
+
+private struct StudioKeyboardFocusVisibleKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
 extension EnvironmentValues {
     var studioTextScale: Double {
         get { self[StudioTextScaleKey.self] }
@@ -23,9 +28,99 @@ extension EnvironmentValues {
         get { self[StudioReduceMotionKey.self] }
         set { self[StudioReduceMotionKey.self] = newValue }
     }
+    var studioKeyboardFocusVisible: Bool {
+        get { self[StudioKeyboardFocusVisibleKey.self] }
+        set { self[StudioKeyboardFocusVisibleKey.self] = newValue }
+    }
+}
+
+/// Tracks whether the operator is currently navigating by keyboard (Tab,
+/// Shift-Tab/Backtab, arrow keys, or Full Keyboard Access traversal) versus
+/// pointer clicks. Focus indicators remain hidden during mouse clicks and
+/// become visible only during keyboard traversal.
+@MainActor
+final class StudioKeyboardFocusMonitor: ObservableObject {
+    static let shared = StudioKeyboardFocusMonitor()
+    static let didChangeNotification = Notification.Name("StudioKeyboardFocusMonitorDidChange")
+
+    @Published private(set) var isKeyboardNavigating = false
+    private var monitor: Any?
+
+    private init() {}
+
+    func ensureInstalled() {
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]
+        ) { [weak self] event in
+            MainActor.assumeIsolated {
+                self?.handleEvent(event)
+            }
+            return event
+        }
+    }
+
+    func setKeyboardNavigating(_ navigating: Bool) {
+        guard isKeyboardNavigating != navigating else { return }
+        isKeyboardNavigating = navigating
+        NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
+    }
+
+    func handleEvent(_ event: NSEvent) {
+        switch event.type {
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+            setKeyboardNavigating(false)
+        case .keyDown:
+            if Self.isKeyboardNavigationKey(event) {
+                setKeyboardNavigating(true)
+            }
+        default:
+            break
+        }
+    }
+
+    static func isKeyboardNavigationKey(_ event: NSEvent) -> Bool {
+        if event.keyCode == 48 || (123...126).contains(event.keyCode) {
+            return true
+        }
+        if event.charactersIgnoringModifiers == "\u{19}" {
+            return true
+        }
+        if NSApp?.isFullKeyboardAccessEnabled == true {
+            let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+            if modifiers.contains(.control), [120, 99, 118, 96, 97, 98, 100].contains(event.keyCode) {
+                return true
+            }
+            if [115, 119, 116, 121].contains(event.keyCode) {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func drawAppKitFocusRing(in view: NSView, cornerRadius: CGFloat = 5) {
+        guard shared.isKeyboardNavigating,
+              let window = view.window,
+              window.isKeyWindow,
+              window.firstResponder === view else { return }
+        let highContrast = window.appearance?.name == .accessibilityHighContrastDarkAqua
+            || NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        let ringColor = highContrast
+            ? NSColor.labelColor
+            : NSColor.controlAccentColor.withAlphaComponent(0.85)
+        ringColor.setStroke()
+        let path = NSBezierPath(
+            roundedRect: view.bounds.insetBy(dx: 1, dy: 1),
+            xRadius: cornerRadius,
+            yRadius: cornerRadius
+        )
+        path.lineWidth = 1.5
+        path.stroke()
+    }
 }
 
 struct StudioInterfaceModifier: ViewModifier {
+    @ObservedObject private var keyboardFocus = StudioKeyboardFocusMonitor.shared
     @AppStorage("studio.interface.textSize") private var textSize = 13.0
     @AppStorage("studio.interface.increaseContrast") private var increaseContrast = false
     @AppStorage("studio.interface.reduceMotion") private var reduceMotion = false
@@ -39,11 +134,40 @@ struct StudioInterfaceModifier: ViewModifier {
             .background(StudioContrastAttachment(increaseContrast: increaseContrast))
             .environment(\.studioIncreaseContrast, increaseContrast || systemContrast == .increased)
             .environment(\.studioReduceMotion, reduceMotion || systemReduceMotion)
+            .environment(\.studioKeyboardFocusVisible, keyboardFocus.isKeyboardNavigating)
             .transaction { if reduceMotion || systemReduceMotion { $0.animation = nil; $0.disablesAnimations = true } }
-            // No blue keyboard-focus ring anywhere in Stream. This is applied
-            // at the root of each window, and reaches its toolbar, search
-            // field, sheets and popovers. Tab still moves focus.
-            .focusEffectDisabled()
+            // Keep focus rings hidden during mouse/pointer clicks, and reveal
+            // focus indicators during keyboard traversal (Tab/arrows/FKA).
+            .focusEffectDisabled(!keyboardFocus.isKeyboardNavigating)
+            .onAppear { keyboardFocus.ensureInstalled() }
+    }
+}
+
+private struct StudioKeyboardFocusRingModifier: ViewModifier {
+    let isFocused: Bool
+    let cornerRadius: CGFloat
+    @Environment(\.studioKeyboardFocusVisible) private var keyboardFocusVisible
+    @Environment(\.studioIncreaseContrast) private var increaseContrast
+    @Environment(\.colorScheme) private var colorScheme
+
+    func body(content: Content) -> some View {
+        let ringColor: Color = increaseContrast
+            ? (colorScheme == .dark ? .white : .black)
+            : Color.accentColor.opacity(0.85)
+        content.overlay {
+            if keyboardFocusVisible && isFocused {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(ringColor, lineWidth: 1.5)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+    }
+}
+
+extension View {
+    func studioKeyboardFocusRing(isFocused: Bool, cornerRadius: CGFloat = 6) -> some View {
+        modifier(StudioKeyboardFocusRingModifier(isFocused: isFocused, cornerRadius: cornerRadius))
     }
 }
 

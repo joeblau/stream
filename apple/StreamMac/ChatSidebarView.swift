@@ -78,6 +78,7 @@ struct ChatSidebarView: View {
     @State private var clockTick: Date = .distantPast
     @State private var composeRequest: ChatComposeRequest?
     @State private var moderationReview: ChatModerationReview?
+    @FocusState private var searchToggleFocused: Bool
 
     private static let routineDirectChatNotices: Set<String> = [
         "YouTube REST polling follows the provider interval; limited recent history and quota apply.",
@@ -261,6 +262,7 @@ struct ChatSidebarView: View {
                 connectButton("Connect")
                     .help("Connect Restream, YouTube, or Twitch chat in Settings")
             }
+            searchFilterToggleButton
             moreMenu
         }
         .padding(.horizontal, 12)
@@ -958,23 +960,43 @@ struct ChatSidebarView: View {
         return parts.joined(separator: " ")
     }
 
+    private func toggleSearchFilters() {
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
+            if showingFilters || isFiltering {
+                showingFilters = false
+                searchText = ""
+                filterScope = .all
+                alertEventFilter = nil
+            } else {
+                showingFilters = true
+            }
+        }
+    }
+
+    private var searchFilterToggleButton: some View {
+        let active = showingFilters || isFiltering
+        return Button(action: toggleSearchFilters) {
+            Image(systemName: "magnifyingglass")
+                .frame(width: 22, height: 22)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focused($searchToggleFocused)
+        .focusEffectDisabled(true)
+        .studioKeyboardFocusRing(isFocused: searchToggleFocused, cornerRadius: 6)
+        .foregroundStyle(active ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.studioSecondary))
+        .accessibilityLabel(active ? "Hide Search and Filters" : "Search and Filter Messages")
+        .accessibilityValue(active ? "Shown" : "Hidden")
+        .help(active ? "Hide search and filters" : "Search and filter messages")
+    }
+
     /// Everything about the conversation that is not a message: search,
     /// posting, where a pinned comment appears, and the chat settings.
     private var moreMenu: some View {
         Menu {
             Button(showingFilters || isFiltering ? "Hide Search and Filters" : "Search and Filter Messages",
-                   systemImage: "magnifyingglass") {
-                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
-                    if showingFilters || isFiltering {
-                        showingFilters = false
-                        searchText = ""
-                        filterScope = .all
-                        alertEventFilter = nil
-                    } else {
-                        showingFilters = true
-                    }
-                }
-            }
+                   systemImage: "magnifyingglass",
+                   action: toggleSearchFilters)
             if canComposeDirect {
                 Button("Post a Message…", systemImage: "square.and.pencil") {
                     composeRequest = ChatComposeRequest(reply: nil)

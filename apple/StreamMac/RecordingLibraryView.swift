@@ -472,18 +472,88 @@ private struct RecordingLibraryRow: View {
 /// time it draws; naming the AppKit class links the framework.
 private struct RecordingPlayerView: NSViewRepresentable {
     let player: AVPlayer
+    @Environment(\.studioKeyboardFocusVisible) private var keyboardFocusVisible
 
-    func makeNSView(context: Context) -> AVPlayerView {
-        let view = AVPlayerView()
+    @MainActor final class KeyboardFocusPlayerView: AVPlayerView {
+        private var focusObservers: [NSObjectProtocol] = []
+        private var firstResponderObservation: NSKeyValueObservation?
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            stopObservingFocus()
+            if let newWindow {
+                StudioKeyboardFocusMonitor.shared.ensureInstalled()
+                focusObservers.append(NotificationCenter.default.addObserver(forName: StudioKeyboardFocusMonitor.didChangeNotification,
+                    object: nil, queue: .main) { [weak self] _ in
+                        MainActor.assumeIsolated { self?.updateKeyboardFocusBorder() }
+                    })
+                focusObservers.append(NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification,
+                    object: newWindow, queue: .main) { [weak self] _ in
+                        MainActor.assumeIsolated { self?.updateKeyboardFocusBorder() }
+                    })
+                focusObservers.append(NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification,
+                    object: newWindow, queue: .main) { [weak self] _ in
+                        MainActor.assumeIsolated { self?.updateKeyboardFocusBorder() }
+                    })
+                firstResponderObservation = newWindow.observe(\.firstResponder, options: [.new]) { [weak self] _, _ in
+                    MainActor.assumeIsolated { self?.updateKeyboardFocusBorder() }
+                }
+            }
+            super.viewWillMove(toWindow: newWindow)
+            updateKeyboardFocusBorder()
+        }
+
+        func stopObservingFocus() {
+            for observer in focusObservers { NotificationCenter.default.removeObserver(observer) }
+            focusObservers.removeAll()
+            firstResponderObservation?.invalidate()
+            firstResponderObservation = nil
+        }
+
+        func updateKeyboardFocusBorder() {
+            wantsLayer = true
+            let focused: Bool
+            if StudioKeyboardFocusMonitor.shared.isKeyboardNavigating,
+               let window, window.isKeyWindow,
+               let responder = window.firstResponder as? NSView,
+               responder === self || responder.isDescendant(of: self) {
+                focused = true
+            } else {
+                focused = false
+            }
+            if focused {
+                let highContrast = window?.appearance?.name == .accessibilityHighContrastDarkAqua
+                    || NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+                let color = highContrast
+                    ? NSColor.labelColor
+                    : NSColor.controlAccentColor.withAlphaComponent(0.85)
+                layer?.cornerRadius = 6
+                layer?.borderWidth = 1.5
+                layer?.borderColor = color.cgColor
+            } else {
+                layer?.borderWidth = 0
+                layer?.borderColor = nil
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> KeyboardFocusPlayerView {
+        let view = KeyboardFocusPlayerView()
         view.controlsStyle = .inline
         view.focusRingType = .none
         view.player = player
         view.setAccessibilityLabel("Recording playback")
+        view.updateKeyboardFocusBorder()
         return view
     }
 
-    func updateNSView(_ view: AVPlayerView, context: Context) {
+    func updateNSView(_ view: KeyboardFocusPlayerView, context: Context) {
         if view.player !== player { view.player = player }
+        _ = keyboardFocusVisible
+        view.updateKeyboardFocusBorder()
+    }
+
+    static func dismantleNSView(_ view: KeyboardFocusPlayerView, coordinator: Void) {
+        view.stopObservingFocus()
     }
 }
 

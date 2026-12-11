@@ -37,22 +37,40 @@ execution.
 Settings > General offers interface text size, increased interface contrast,
 and reduced UI motion. Explicit interface captions scale with the text-size
 setting on macOS, including the scene browser, layer editor, comments, settings
-and command palette. Contrast uses opaque panel surfaces, borders and legible
-secondary text alongside the native control appearance; media pixels retain
-their original colors. System Reduce Motion also suppresses UI animations. These
-preferences are machine-local. The toolbar's Scenes and Comments toggles hide
-or restore the side panels on a laptop; Settings > General restores the default
-layout. Layer rows expose
-named visibility/selection/order actions to VoiceOver. Mixer faders and buttons
-announce their channel, value, and state; rapidly updating meters are excluded
-from the accessibility tree. Chat's Follow New Messages toggle lets a producer
-keep the reading position while messages arrive. Panel focus falls back to the
-canvas when its panel closes. A surviving native control retains focus when an
-unrelated panel changes. Settings, controller and permission sheets preserve
-weak bookmarks to the original native control, including the control that owns
-AppKit’s shared field editor; removed or hidden controls are never restored.
-Command sheets restore the former first responder when it still belongs to the
-studio.
+and command palette. Contrast uses opaque panel surfaces (`studioPanelSurface`
+across Scenes, Program, and Studio inspector), borders and legible secondary
+text alongside the native control appearance; media pixels retain their original
+colors. System Reduce Motion also suppresses UI animations. These preferences
+are machine-local.
+
+Keyboard focus indicators are keyboard-only (`StudioKeyboardFocusMonitor`):
+focus rings stay hidden during mouse/pointer clicks and appear only when
+navigating with the keyboard (`Tab`, `Shift-Tab`/Backtab, arrow keys, or Full
+Keyboard Access traversal), across both SwiftUI rows/tabs/buttons and custom
+AppKit controls (PTZ motion, talkback hold, recording player).
+
+The toolbar's Scenes and Inspector toggles hide or restore the side panels on a
+laptop; Inspector houses Chat, Video, Audio, and Library tabs inside a
+horizontal `StudioControlRow` that stays inside bounds at 250pt width and 20pt
+text. Settings opens in its own window (`studio.settings`) and Settings >
+General restores the default layout. The scene browser supports keyboard arrow
+navigation in both thumbnail-grid (`↑`/`↓`/`←`/`→`) and list (`↑`/`↓`) modes.
+Inline layer rows in scene disclosure (`SceneDisclosureDetails`) and the full
+layer editor expose `AXButton` semantics, status values, and named
+`Select`/`Hide`/`Show`/`Move Forward`/`Move Backward` actions to VoiceOver
+while respecting layer locks. Mixer faders and buttons announce their channel,
+value, and state; rapidly updating meters are excluded from the accessibility
+tree. Chat's Follow New Messages toggle lets a producer keep the reading
+position while messages arrive, and the header Search and Filter Messages toggle
+reveals the filter field. Panel focus restoration waits until the split
+collapse animation finishes (or runs immediately with Reduce Motion), falling
+back to the canvas when its panel closes while preserving a surviving native
+control when an unrelated panel changes. Settings, controller and permission
+presentations preserve weak bookmarks to the original native control, including
+the control that owns AppKit's shared field editor; removed or hidden controls
+are never restored. Command Palette and Shortcut Editor sheets target and
+restore the former first responder in whichever owned Studio window (`MainWindow`
+or `StudioSettingsWindow`) opened them.
 
 ## Validation
 
@@ -163,10 +181,36 @@ the fix; the corrected source passes all six cancellation checks plus positive
 restoration, nested presentation and sheet-notification checks. The
 `--reproduce-stale` mode expects the pre-fix defects and is intended only for
 baseline source. No full app build, semantic AX tree, permission or global input
-is required. See
-[`STUDIO_FOCUS_OWNERSHIP_2026-10-22.json`](STUDIO_FOCUS_OWNERSHIP_2026-10-22.json)
-for exact source/run hashes and both transcripts. Issue #90 remains open for its
-previously recorded semantic and visual qualification gaps.
+is required. See [`STUDIO_FOCUS_OWNERSHIP_2026-10-22.json`](STUDIO_FOCUS_OWNERSHIP_2026-10-22.json)
+for exact source/run hashes and both transcripts.
+
+### 2026-12-11 unlocked-session accessibility qualification (Issue #90)
+
+Verified on an unlocked macOS 27.2.1 (`26B131`) arm64 host with existing AX
+trust (no permission/VoiceOver/global setting changes; no live capture or
+publishing):
+
+- **Full `Studio` build**: `cd apple && xcodegen generate && xcodebuild build -project Stream.xcodeproj -scheme Studio -destination 'platform=macOS' -derivedDataPath build/desktop CODE_SIGNING_ALLOWED=NO -skipPackagePluginValidation` — **BUILD SUCCEEDED** (0 warnings in touched files).
+- **External public AX IPC (`run_studio_workspace_harness.zsh --accessibility`)**: **PASS (exit 0)**.
+  - Verified panel order (`Scenes panel`, `Program panel`, `Studio inspector`), single `PROGRAM` screen, toolbar `Public Go Live`/`Record`, and `Chat`/`Video`/`Audio`/`Library` inspector tabs (`baseline-1440x900`: 62 elements; `inspector-video-tab`: 126 elements).
+  - Verified `StudioKeyboardFocusMonitor` suppresses focus rings on pointer clicks and enables keyboard focus visibility on `Tab` and arrow traversal.
+  - Verified `SceneBrowserView` accessible container labels/identifier (`studio.sceneBrowser.scenes`) and arrow navigation in both grid (`→`/`←`/`↓`/`↑`) and list (`↓`/`↑`) modes.
+  - Verified `SceneDisclosureDetails` inline layer `AXButton` semantics, status values (`Visible`/`Hidden`/`Locked`), `Select`/`Hide`/`Show`/`Move Forward`/`Move Backward` custom actions, and lock enforcement.
+  - Verified separate `StudioSettingsWindow` (`studio.settings`) exposes all 18 groups across 24 `AXRow`s, toggles Increase Contrast, selects Transitions, attaches and restores `⇧⌘P` Command Palette focus inside Settings, and restores main-window `Search scenes` focus on close.
+  - Verified `Tab` traversal, `Search and Filter Messages` -> `Filter messages…`, animated `Inspector` split collapse fallback after completion, `1024×640` compact fit + 20pt text scaling (`Preview off` 16→24pt, `Scenes` 16→24pt, `Inspector tabs` within bounds, `accessibility1`/contrast/reduceMotion), main-window `⇧⌘P` -> `Escape` field-editor restoration, Display P3 -> sRGB contrast pixels (`[0, 3000]` preserving `[255, 0, 0, 255]` red media), live PCM mixer AX increment/mute/focus stability, and 24 incoming chat updates focus stability.
+- **Scoped native controls (`--accessibility-native-controls`)**: **PASS (exit 0)** (native search font 18.46pt at 20pt preference, caption growth 121×14→175×20, contrast `[0, 3000]`, PCM peak `0.7994157`, 24 chat updates).
+- **Direct in-process selectors (`--accessibility-local`)**: **exit 77 (UNQUALIFIED)** as expected on macOS because SwiftUI's virtual tree is exposed over external AX IPC (`--accessibility`), not direct in-process `NSAccessibility` selectors (12 native chrome elements).
+- **Control rows & layout**: `python3 apple/scripts/test_studio_control_rows.py` — **PASS (50/50 cases: 20 Inspector tab 11–20pt overlay/legacy scroller cases at 250pt/420pt + 30 transport control cases)**; `python3 apple/scripts/test_annotation_toolbar_layout.py` — **PASS (192/192 cases)**.
+- **Contrast pixel harness**: `python3 apple/scripts/run_studio_contrast_harness.py` — **PASS (exit 0)** (explicit sRGB red/green gates, archived Display P3 ICC reference, live native contrast `[0, 3000]` preserving `[255, 0, 0, 255]`).
+- **Focus restoration, shortcuts, gain, PTZ, talkback, workspace modes**:
+  - `run_studio_focus_restoration_harness.zsh` — **PASS** (all positive + 6 stale-cancellation checks)
+  - `run_studio_gain_accessibility_harness.zsh` — **PASS**
+  - `run_studio_shortcuts_harness.zsh` — **PASS**
+  - `run_local_shortcut_harness.zsh` — **PASS**
+  - `run_ptz_control_authority_harness.zsh` — **PASS**
+  - `run_native_talkback_button_harness.zsh` — **PASS**
+  - `StudioWorkspaceHarness` `--scene-reordering`, `--layer-geometry`, and default workspace modes — all **PASS (exit 0)**
+- **Standalone `SceneSelectionButton` C AX harness (`run_scene_selection_native_harness.zsh --public-cax-child`)**: external public C AX **PASS** (`clientTrusted=true`, `ownWindow=true`, `nodes=11`, stock SwiftUI baseline & production `SceneSelectionButton` role/label/value/`AXPress` verified); local key-routing tail exits **77** on non-CI hosts because `--owned-keyboard-setup` is intentionally gated to self-hosted GitHub Actions.
 
 ## Show macros
 

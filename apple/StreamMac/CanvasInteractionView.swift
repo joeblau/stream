@@ -315,6 +315,7 @@ struct CanvasInteractionView: View {
     /// Snap distance in VIEW points (resolution-independent for the user).
     @AppStorage("studio.canvasSnapThreshold") private var snapThreshold = 8.0
     @AppStorage("studio.canvasShowSafeMargins") private var showSafeMargins = false
+    @Environment(\.studioKeyboardFocusVisible) private var keyboardFocusVisible
 
     @FocusState private var isFocused: Bool
 
@@ -373,7 +374,8 @@ struct CanvasInteractionView: View {
         )
         .focusable()
         .focused($isFocused)
-        .focusEffectDisabled()
+        .focusEffectDisabled(!keyboardFocusVisible)
+        .studioKeyboardFocusRing(isFocused: isFocused, cornerRadius: 0)
         .onKeyPress(phases: .down, action: keyPressed)
         .contextMenu {
             if canvas == .program { canvasContextMenu }

@@ -9,6 +9,7 @@ private struct StudioAXNode {
     let role: String
     let label: String
     let value: String
+    let identifier: String
     let frame: CGRect
     let focused: Bool
     let enabled: Bool
@@ -36,10 +37,21 @@ private enum StudioAXClient {
         }
         let application = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(application, 1)
+        let requestedIdentifier = ProcessInfo.processInfo.environment["STREAM_ACCESSIBILITY_WINDOW_IDENTIFIER"]
         let requestedTitle = ProcessInfo.processInfo.environment["STREAM_ACCESSIBILITY_WINDOW_TITLE"]
-        guard let windows = attribute(application, kAXWindowsAttribute) as? [AXUIElement],
-              let window = requestedTitle.map({ title in windows.first { attribute($0, kAXTitleAttribute) as? String == title } }) ?? windows.first else {
-            throw NSError(domain: "StudioAccessibility", code: 77, userInfo: [NSLocalizedDescriptionKey: "Owned process does not expose its public AX window; requested=\(requestedTitle ?? "first") trust=\(AXIsProcessTrusted())"])
+        guard let windows = attribute(application, kAXWindowsAttribute) as? [AXUIElement] else {
+            throw NSError(domain: "StudioAccessibility", code: 77, userInfo: [NSLocalizedDescriptionKey: "Owned process does not expose its public AX windows; trust=\(AXIsProcessTrusted())"])
+        }
+        let window: AXUIElement?
+        if let requestedIdentifier, !requestedIdentifier.isEmpty {
+            window = windows.first { attribute($0, kAXIdentifierAttribute) as? String == requestedIdentifier }
+        } else if let requestedTitle, !requestedTitle.isEmpty {
+            window = windows.first { attribute($0, kAXTitleAttribute) as? String == requestedTitle }
+        } else {
+            window = windows.first
+        }
+        guard let window else {
+            throw NSError(domain: "StudioAccessibility", code: 77, userInfo: [NSLocalizedDescriptionKey: "Owned process does not expose its public AX window; requestedID=\(requestedIdentifier ?? "nil") requestedTitle=\(requestedTitle ?? "first") trust=\(AXIsProcessTrusted())"])
         }
         var queue = [window], result: [StudioAXNode] = []
         var seen: [CFHashCode: [AXUIElement]] = [:]
@@ -64,7 +76,9 @@ private enum StudioAXClient {
             result.append(.init(element: element, role: attribute(element, kAXRoleAttribute) as? String ?? "",
                 label: !title.isEmpty ? title : !description.isEmpty ? description : !relatedTitle.isEmpty ? relatedTitle
                     : attribute(element, kAXPlaceholderValueAttribute) as? String ?? "",
-                value: value, frame: rectangle(element),
+                value: value,
+                identifier: attribute(element, kAXIdentifierAttribute) as? String ?? "",
+                frame: rectangle(element),
                 focused: attribute(element, kAXFocusedAttribute) as? Bool ?? false,
                 enabled: attribute(element, kAXEnabledAttribute) as? Bool ?? true,
                 actions: actions(element).map { $0.1 }))
@@ -97,11 +111,48 @@ private enum StudioAXClient {
             throw NSError(domain: "StudioAccessibility", code: 2, userInfo: [NSLocalizedDescriptionKey: "AX press \(label): \(status.rawValue)"])
         }
     }
+    static func select(_ label: String) throws {
+        guard let node = try snapshot().first(where: { $0.label == label || $0.value == label }) else {
+            throw NSError(domain: "StudioAccessibility", code: 1, userInfo: [NSLocalizedDescriptionKey: "Missing public AX row: \(label)"])
+        }
+        var current: AXUIElement? = node.element
+        var row: AXUIElement?
+        for _ in 0..<8 {
+            guard let element = current else { break }
+            if attribute(element, kAXRoleAttribute) as? String == kAXRowRole {
+                row = element
+                break
+            }
+            if let parent = attribute(element, kAXParentAttribute), CFGetTypeID(parent) == AXUIElementGetTypeID() {
+                current = (parent as! AXUIElement)
+            } else {
+                current = nil
+            }
+        }
+        if let row {
+            if AXUIElementSetAttributeValue(row, kAXSelectedAttribute as CFString, kCFBooleanTrue) == .success {
+                return
+            }
+            if let parent = attribute(row, kAXParentAttribute), CFGetTypeID(parent) == AXUIElementGetTypeID(),
+               AXUIElementSetAttributeValue(parent as! AXUIElement, kAXSelectedRowsAttribute as CFString, [row] as CFArray) == .success {
+                return
+            }
+            if AXUIElementPerformAction(row, kAXPressAction as CFString) == .success {
+                return
+            }
+        }
+        if AXUIElementPerformAction(node.element, kAXPressAction as CFString) == .success {
+            return
+        }
+        throw NSError(domain: "StudioAccessibility", code: 2, userInfo: [NSLocalizedDescriptionKey: "AX select failed for \(label)"])
+    }
 }
 
 do {
     if CommandLine.arguments.count > 3 && CommandLine.arguments[2] == "press" {
         try StudioAXClient.action(CommandLine.arguments[3]); print("[]")
+    } else if CommandLine.arguments.count > 3 && CommandLine.arguments[2] == "select" {
+        try StudioAXClient.select(CommandLine.arguments[3]); print("[]")
     } else if CommandLine.arguments.count > 3 && CommandLine.arguments[2] == "increment" {
         try StudioAXClient.action(CommandLine.arguments[3], increment: true); print("[]")
     } else if CommandLine.arguments.count > 3 && CommandLine.arguments[2] == "focus" {
@@ -111,6 +162,7 @@ do {
     } else {
         let rows = try StudioAXClient.snapshot().map { node -> [String: Any] in
             ["role": node.role, "label": node.label, "value": node.value,
+             "identifier": node.identifier,
              "x": node.frame.minX.isFinite ? node.frame.minX : 0,
              "y": node.frame.minY.isFinite ? node.frame.minY : 0,
              "width": node.frame.width.isFinite ? node.frame.width : 0,

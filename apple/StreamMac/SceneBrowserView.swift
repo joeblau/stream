@@ -41,6 +41,9 @@ struct SceneBrowserView: View {
     @State private var draftName = ""
     /// Folder header currently under a drag (drop highlight).
     @State private var targetedFolderID: SceneFolderID?
+    @State private var gridColumnCount = 1
+    @FocusState private var focusedSceneID: SceneID?
+    @FocusState private var focusedModeGrid: Bool?
 
     private enum RenameTarget: Identifiable {
         case scene(Scene)
@@ -76,23 +79,12 @@ struct SceneBrowserView: View {
                 let cardWidth = (width - 10 * CGFloat(columnCount - 1)) / CGFloat(columnCount)
                 sceneContent(itemHeight: gridMode ? cardWidth * 9 / 16 : 42)
                     .animation(reduceMotion ? nil : .snappy(duration: 0.38, extraBounce: 0), value: gridMode)
+                    .onChange(of: columnCount, initial: true) { _, count in
+                        gridColumnCount = count
+                    }
             }
-                .accessibilityLabel(gridMode ? "Scene thumbnails" : "Scene list")
-                .onKeyPress(keys: [.upArrow, .downArrow]) { press in
-                    guard !gridMode, press.modifiers.isEmpty else { return .ignored }
-                    let visible = searchText.isEmpty ? gridSections.flatMap { section -> [Scene] in
-                        switch section {
-                        case .scenes(let scenes): return scenes
-                        case .folder(let folder, let members): return folder.isCollapsed ? [] : members
-                        }
-                    } : filteredScenes
-                    guard let index = visible.firstIndex(where: { $0.id == sceneStore.selectedID }) else { return .ignored }
-                    let next = index + (press.key == .upArrow ? -1 : 1)
-                    guard visible.indices.contains(next) else { return .ignored }
-                    dispatcher.execute(.selectScene(visible[next].id))
-                    return .handled
-                }
         }
+        .onKeyPress(keys: [.upArrow, .downArrow, .leftArrow, .rightArrow], action: handleSceneArrowKey)
         .alert(renameTarget?.title ?? "Rename", isPresented: renameBinding) {
             TextField("Name", text: $draftName)
             Button("Rename") { commitRename() }
@@ -149,8 +141,11 @@ struct SceneBrowserView: View {
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .focused($focusedModeGrid, equals: grid)
+        .focusEffectDisabled(true)
+        .studioKeyboardFocusRing(isFocused: focusedModeGrid == grid, cornerRadius: 12)
         .accessibilityLabel(title)
-        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
         .help(title)
     }
 
@@ -292,6 +287,9 @@ struct SceneBrowserView: View {
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(gridMode ? "Scene thumbnails" : "Scene list")
+        .accessibilityIdentifier("studio.sceneBrowser.scenes")
     }
 
     private func sceneItem(_ scene: Scene, height: CGFloat) -> some View {
@@ -301,9 +299,7 @@ struct SceneBrowserView: View {
             scenePreview(scene, height: height)
                 .overlay(alignment: gridMode ? .bottomTrailing : .trailing) {
                     Button {
-                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.24)) {
-                            if expanded { expandedScenes.remove(scene.id) } else { expandedScenes.insert(scene.id) }
-                        }
+                        toggleExpanded(scene.id)
                     } label: {
                         Image(systemName: "chevron.down")
                             .rotationEffect(.degrees(expanded ? 180 : 0))
@@ -370,7 +366,15 @@ struct SceneBrowserView: View {
                 .overlay { cardShape.strokeBorder(gridMode && isSelected ? Color.accentColor : .clear, lineWidth: 1.5) }
                 .contentShape(Rectangle())
         }
-        .accessibilityActions { sceneReorderingActions(scene) }
+        .focused($focusedSceneID, equals: scene.id)
+        .focusEffectDisabled(true)
+        .studioKeyboardFocusRing(isFocused: focusedSceneID == scene.id, cornerRadius: StudioChromeMetrics.cardRadius)
+        .accessibilityActions {
+            sceneReorderingActions(scene)
+            Button(expandedScenes.contains(scene.id) ? "Collapse layers for \(scene.name)" : "Expand layers for \(scene.name)") {
+                toggleExpanded(scene.id)
+            }
+        }
         .onDrag {
             NSItemProvider(object: scene.id.rawValue.uuidString as NSString)
         }
@@ -490,6 +494,81 @@ struct SceneBrowserView: View {
     }
 
     // MARK: - Helpers
+
+    private func toggleExpanded(_ id: SceneID) {
+        withAnimation(reduceMotion ? nil : .snappy(duration: 0.24)) {
+            if expandedScenes.contains(id) { expandedScenes.remove(id) } else { expandedScenes.insert(id) }
+        }
+    }
+
+    private func visibleSceneRows(columns: Int) -> [[Scene]] {
+        let step = max(1, columns)
+        func chunk(_ scenes: [Scene]) -> [[Scene]] {
+            stride(from: 0, to: scenes.count, by: step).map { start in
+                Array(scenes[start..<min(start + step, scenes.count)])
+            }
+        }
+        if !searchText.isEmpty {
+            return chunk(filteredScenes)
+        }
+        return gridSections.flatMap { section -> [[Scene]] in
+            switch section {
+            case .scenes(let scenes): return chunk(scenes)
+            case .folder(let folder, let members): return folder.isCollapsed ? [] : chunk(members)
+            }
+        }
+    }
+
+    private func handleSceneArrowKey(_ press: KeyPress) -> KeyPress.Result {
+        guard press.modifiers.isEmpty,
+              renameTarget == nil else { return .ignored }
+        if let responder = NSApp.keyWindow?.firstResponder ?? NSApp.mainWindow?.firstResponder,
+           (responder as? NSTextView)?.isEditable == true || responder is NSTextField {
+            return .ignored
+        }
+        let isHorizontal = press.key == .leftArrow || press.key == .rightArrow
+        if isHorizontal && !gridMode { return .ignored }
+
+        let columns = gridMode ? max(1, gridColumnCount) : 1
+        let rows = visibleSceneRows(columns: columns)
+        let flat = rows.flatMap { $0 }
+        guard !flat.isEmpty else { return .ignored }
+
+        let anchorID = focusedSceneID ?? sceneStore.selectedID
+        let target: Scene?
+        switch press.key {
+        case .leftArrow, .rightArrow:
+            guard let index = flat.firstIndex(where: { $0.id == anchorID }) else { return .ignored }
+            let next = index + (press.key == .leftArrow ? -1 : 1)
+            target = flat.indices.contains(next) ? flat[next] : nil
+        case .upArrow, .downArrow:
+            if columns == 1 {
+                guard let index = flat.firstIndex(where: { $0.id == anchorID }) else { return .ignored }
+                let next = index + (press.key == .upArrow ? -1 : 1)
+                target = flat.indices.contains(next) ? flat[next] : nil
+            } else {
+                var currentRow: Int?
+                var currentCol: Int?
+                for (r, row) in rows.enumerated() {
+                    if let c = row.firstIndex(where: { $0.id == anchorID }) {
+                        currentRow = r; currentCol = c; break
+                    }
+                }
+                guard let r = currentRow, let c = currentCol else { return .ignored }
+                let nextRow = r + (press.key == .upArrow ? -1 : 1)
+                guard rows.indices.contains(nextRow), !rows[nextRow].isEmpty else { return .ignored }
+                target = rows[nextRow][min(c, rows[nextRow].count - 1)]
+            }
+        default:
+            target = nil
+        }
+        guard let target else { return .ignored }
+        dispatcher.execute(.selectScene(target.id))
+        if focusedSceneID != nil {
+            focusedSceneID = target.id
+        }
+        return .handled
+    }
 
     @ViewBuilder
     private func sceneReorderingActions(_ scene: Scene) -> some View {

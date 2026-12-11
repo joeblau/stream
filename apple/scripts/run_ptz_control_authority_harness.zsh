@@ -18,6 +18,6 @@ xcrun swiftc -swift-version 6 -j2 -emit-library -emit-module -module-name Stream
 xcrun swiftc -swift-version 6 -j2 -parse-as-library -I "$PTZ_AUTHORITY_DIR" -L "$PTZ_AUTHORITY_DIR" -lStreamCore \
   "$PTZ_AUTHORITY_DIR/StorageSupport.swift" StreamMac/PTZPresetStore.swift \
   "${PTZ_CONTROLLER_SOURCE:-StreamMac/PTZController.swift}" StreamMac/PTZTransport.swift \
-  StreamMac/PTZMotionButton.swift \
+  StreamMac/StudioAccessibility.swift StreamMac/PTZMotionButton.swift \
   scripts/ptz_control_authority_harness.swift -o "$PTZ_AUTHORITY_DIR/PTZControlAuthorityHarness"
 env DYLD_LIBRARY_PATH="${PTZ_AUTHORITY_DIR:A}" "$PTZ_AUTHORITY_DIR/PTZControlAuthorityHarness"

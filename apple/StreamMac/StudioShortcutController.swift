@@ -4,9 +4,14 @@ import Combine
 
 @MainActor
 final class StudioShortcutController: ObservableObject {
+    enum CommandSheetTarget: Equatable {
+        case main
+        case settings
+    }
     @Published private(set) var document: StudioShortcutDocument
     @Published var palettePresented = false
     @Published var editorPresented = false
+    @Published private(set) var commandSheetTarget: CommandSheetTarget = .main
     var openEditorAfterPalette = false
     @Published private(set) var recordingCommandID: String?
     @Published var message: String?
@@ -22,6 +27,7 @@ final class StudioShortcutController: ObservableObject {
     private var pressedHotKeys: Set<UInt32> = []
     private var hotKeyBindings: [UInt32: StudioShortcutBinding] = [:]
     private weak var studioWindow: NSWindow?
+    private weak var windowBeforeCommands: NSWindow?
     private weak var responderBeforeCommands: NSResponder?
 
     init(url: URL? = nil, defaults: UserDefaults = .standard) {
@@ -61,8 +67,33 @@ final class StudioShortcutController: ObservableObject {
         }
         registerGlobals()
     }
-    func rememberCommandFocus() {
-        guard responderBeforeCommands == nil, let window = studioWindow else { return }
+    private var settingsWindow: NSWindow? {
+        NSApp?.windows.first { $0.identifier?.rawValue == "studio.settings" && $0.isVisible }
+    }
+    private func isOwnedStudioWindow(_ window: NSWindow) -> Bool {
+        if let studioWindow, window === studioWindow || window.sheetParent === studioWindow {
+            return true
+        }
+        if window.identifier?.rawValue == "studio.settings"
+            || window.sheetParent?.identifier?.rawValue == "studio.settings" {
+            return true
+        }
+        return false
+    }
+    private func activeOwnedWindow() -> NSWindow? {
+        if let key = NSApp?.keyWindow, isOwnedStudioWindow(key) {
+            return key.sheetParent ?? key
+        }
+        if let settings = settingsWindow {
+            return settings
+        }
+        return studioWindow
+    }
+    func rememberCommandFocus(in explicitWindow: NSWindow? = nil) {
+        guard responderBeforeCommands == nil,
+              let window = explicitWindow ?? activeOwnedWindow() else { return }
+        windowBeforeCommands = window
+        commandSheetTarget = window.identifier?.rawValue == "studio.settings" ? .settings : .main
         // A field editor is shared and loses its window when editing ends.
         // Remember the owning control as the restoration target instead.
         if let editor = window.firstResponder as? NSTextView, editor.isFieldEditor,
@@ -72,11 +103,36 @@ final class StudioShortcutController: ObservableObject {
             responderBeforeCommands = window.firstResponder
         }
     }
-    func restoreCommandFocus() {
-        guard let window = studioWindow, let responder = responderBeforeCommands else { return }
+    func dismissSettingsSheets() {
+        guard commandSheetTarget == .settings else { return }
+        palettePresented = false
+        editorPresented = false
+        openEditorAfterPalette = false
+        windowBeforeCommands = nil
         responderBeforeCommands = nil
-        if let view = responder as? NSView, view.window === window {
-            DispatchQueue.main.async { window.makeFirstResponder(view) }
+        commandSheetTarget = .main
+    }
+    func restoreCommandFocus() {
+        guard let window = windowBeforeCommands ?? studioWindow,
+              let responder = responderBeforeCommands else {
+            windowBeforeCommands = nil
+            responderBeforeCommands = nil
+            return
+        }
+        windowBeforeCommands = nil
+        responderBeforeCommands = nil
+        if let view = responder as? NSView, view.window === window, !view.isHiddenOrHasHiddenAncestor {
+            DispatchQueue.main.async { [weak window, weak view] in
+                guard let window, let view, view.window === window,
+                      !view.isHiddenOrHasHiddenAncestor, window.attachedSheet == nil else { return }
+                window.layoutIfNeeded()
+                if window.firstResponder === view
+                    || ((window.firstResponder as? NSTextView)?.isFieldEditor == true
+                        && ((window.firstResponder as? NSTextView)?.delegate as? NSView) === view) {
+                    return
+                }
+                window.makeFirstResponder(view)
+            }
         }
     }
     func uninstall() {
@@ -132,8 +188,7 @@ final class StudioShortcutController: ObservableObject {
         registerGlobals()
     }
     private func handle(_ event: NSEvent) -> NSEvent? {
-        guard let studioWindow, let window = event.window,
-              window === studioWindow || window.sheetParent === studioWindow else { return event }
+        guard let studioWindow, let window = event.window, isOwnedStudioWindow(window) else { return event }
         let chord = Self.chord(event)
         if let target = recordingCommandID {
             if event.keyCode == 53 { cancelRecording(); return nil }
@@ -144,11 +199,14 @@ final class StudioShortcutController: ObservableObject {
         }
         // Palette stays discoverable while a text field has focus, just like
         // a native menu action. It never triggers a production command.
-        if chord.keyCode == 35 && chord.modifiers == 9 && window === studioWindow
-            && studioWindow.attachedSheet == nil && NSApp.modalWindow == nil {
+        let ownerWindow = (window === studioWindow || window.identifier?.rawValue == "studio.settings") ? window : nil
+        if chord.keyCode == 35 && chord.modifiers == 9, let ownerWindow,
+           ownerWindow.attachedSheet == nil && NSApp.modalWindow == nil {
             guard !event.isARepeat else { return nil }
+            if !palettePresented { rememberCommandFocus(in: ownerWindow) }
             palettePresented.toggle(); return nil
         }
+        guard window === studioWindow || window.sheetParent === studioWindow else { return event }
         let responder = window.firstResponder
         let editing = (responder as? NSTextView)?.isEditable == true || responder is NSTextField
             || (chord.keyCode == 36 && responder is NSControl)
