@@ -131,6 +131,7 @@ struct MainWindowView: View {
             sidebar: SceneBrowserView(openLayerEditor: { showLayerEditor = true },
                                       openProperties: { showLayerProperties = true },
                                       importImage: { url, id in await addImageLayer(from: url, to: id) })
+                .background { StudioPanelGlow() }
                 .studioPanelSurface()
                 .focusable()
                 .focused($focusedPanel, equals: .scenes)
@@ -145,6 +146,7 @@ struct MainWindowView: View {
                 .accessibilityLabel("Program panel")
                 .accessibilitySortPriority(4),
             inspector: inspectorContent
+                .background { StudioPanelGlow() }
                 .studioPanelSurface()
                 .focusable()
                 .focused($focusedPanel, equals: .chat)
@@ -167,14 +169,14 @@ struct MainWindowView: View {
                     .fileImporter(isPresented: $imagePickerPresented, allowedContentTypes: ImageAssetClassifier.allowedContentTypes) { result in
                         if case .success(let url) = result { Task { await addImageLayer(from: url) } }
                     }
-                Button("Done") { showLayerEditor = false }.padding(12)
+                Button("Done") { showLayerEditor = false }.studioGlassAction(prominent: true).padding(12)
             }
             .frame(width: 420, height: 520)
         }
         .studioSheet(isPresented: $showLayerProperties) {
             VStack(alignment: .trailing) {
                 layerInspector
-                Button("Done") { showLayerProperties = false }.padding(12)
+                Button("Done") { showLayerProperties = false }.studioGlassAction(prominent: true).padding(12)
             }
             .frame(width: 420, height: 520)
         }
@@ -764,6 +766,8 @@ struct MainWindowView: View {
             CameraControlsSectionView()
         }
         .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+        .background { StudioPanelGlow() }
     }
 
     private func layoutBinding(for scene: Scene) -> Binding<SceneLayout> {
@@ -857,29 +861,23 @@ struct MainWindowView: View {
                         inspectorTab = tab
                     } label: {
                         Text(tab.rawValue)
+                            .studioTextStyle(.body, weight: .medium)
                             .lineLimit(1)
                             .fixedSize(horizontal: true, vertical: false)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
                             .frame(maxWidth: .infinity)
-                            .background {
-                                if selected {
-                                    Capsule()
-                                        .fill(Color.primary.opacity(0.15))
-                                        .matchedGeometryEffect(id: "selectedTab", in: inspectorTabSelection)
-                                }
-                            }
-                            .contentShape(Capsule())
+                            .studioSegment(selected: selected, in: inspectorTabSelection)
                     }
                     .buttonStyle(.plain)
                     .focused($focusedInspectorTab, equals: tab)
                     .focusEffectDisabled(true)
-                    .studioKeyboardFocusRing(isFocused: focusedInspectorTab == tab, cornerRadius: 12)
+                    .studioKeyboardFocusRing(isFocused: focusedInspectorTab == tab, cornerRadius: 16, onAccent: selected)
                     .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
                 }
             }
             .padding(2)
-            .studioInteractiveGlass(in: Capsule())
+            .background { StudioGlassBackdrop(shape: Capsule()) }
             .animation(reduceMotion ? nil : .snappy(duration: 0.25, extraBounce: 0), value: inspectorTab)
         }
         .padding(10)
@@ -928,17 +926,9 @@ struct MainWindowView: View {
     }
 
     private func badge(_ text: String, color: Color) -> some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(color)
-                .frame(width: 8, height: 8)
-            Text(text)
-                .studioTextStyle(.headline)
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .foregroundStyle(color)
-        }
-        .transition(.opacity)
+        StudioStatusPill(title: text, color: color)
+            .fixedSize()
+            .transition(.opacity)
     }
 
     private func performStudioCommand(_ command: StudioCommand) {

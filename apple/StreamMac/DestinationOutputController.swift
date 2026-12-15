@@ -394,9 +394,11 @@ final class DestinationOutputController: ObservableObject {
             changed()
             return
         }
+        let wasLive = states[id]?.isLive == true
         states[id] = .stopping
         acknowledgedStarts[id] = nil
-        fanout.remove(id: id)
+        let drainRawProgramAudioTail = runtime.encoderGroup == nil && sharedSourceFrameRate != nil && wasLive
+        if !drainRawProgramAudioTail { fanout.remove(id: id) }
         runtime.startTask.cancel()
         runtime.eventTask.cancel()
         runtime.video.stop()
@@ -412,7 +414,16 @@ final class DestinationOutputController: ObservableObject {
             if runtime.encoderGroup != nil {
                 mediaDrained = await self?.finishEncodedStop(runtime, id: id) ?? false
                 runtime.encoded?.stop()
-            } else { mediaDrained = true }
+            } else {
+                if drainRawProgramAudioTail {
+                    // Program audio carries a bounded capture holdback behind
+                    // video; let in-flight tail audio reach the publisher after
+                    // video stops so track endpoints stay aligned.
+                    try? await Task.sleep(for: .milliseconds(80))
+                    self?.fanout.remove(id: id)
+                }
+                mediaDrained = true
+            }
             await runtime.publisher.stop()
             guard let self else { return }
             self.finalizingRawPublishers.remove(runtime.generation)
@@ -565,6 +576,7 @@ final class DestinationOutputController: ObservableObject {
             }
             finishingEncoderGroups[group.id] = nil
         } else {
+            await mailbox.sealVideoAndWaitForAudioTail()
             group.remove(id)
             encoderFinished = true
         }

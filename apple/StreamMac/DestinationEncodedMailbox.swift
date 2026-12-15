@@ -23,7 +23,8 @@ final class DestinationEncodedMailbox: @unchecked Sendable {
     private var startupVideo: [CMSampleBuffer] = []
     private var startupAudio: [SharedEncodedAudio] = []
     private var bytes = 0, drops = 0
-    private var enabled = false, accepting = true, stopped = false, inFlight = false, needsKeyframe = true
+    private var enabled = false, accepting = true, videoSealed = false, stopped = false, inFlight = false, needsKeyframe = true
+    private var lastVideoPTS: CMTime = .invalid, lastAudioPTS: CMTime = .invalid
     private let maximumPackets: Int, maximumBytes: Int
     private let continuation: AsyncStream<Void>.Continuation
     private var consumer: Task<Void, Never>?
@@ -50,6 +51,7 @@ final class DestinationEncodedMailbox: @unchecked Sendable {
     private var depth: Int { packets.count + startupVideo.count + startupAudio.count }
     private func clearLocked() {
         packets.removeAll(); startupVideo.removeAll(); startupAudio.removeAll(); bytes = 0; needsKeyframe = true
+        lastVideoPTS = .invalid; lastAudioPTS = .invalid
     }
     private func next() -> Packet? {
         lock.lock(); defer { lock.unlock() }
@@ -72,6 +74,7 @@ final class DestinationEncodedMailbox: @unchecked Sendable {
     private func enqueue(_ packet: Packet, keyframe: Bool) {
         lock.lock()
         guard accepting, enabled else { lock.unlock(); return }
+        if videoSealed, case .video = packet { lock.unlock(); return }
         if needsKeyframe, case .video = packet, startupVideo.isEmpty, !keyframe {
             drops += 1; lock.unlock(); return
         }
@@ -81,6 +84,14 @@ final class DestinationEncodedMailbox: @unchecked Sendable {
             lock.unlock(); requestKeyframe(); return
         }
         bytes += packet.bytes
+        switch packet {
+        case .video(let sample):
+            if sample.presentationTimeStamp.isNumeric { lastVideoPTS = sample.presentationTimeStamp }
+        case .audio(let sample):
+            if sample.sample.presentationTimeStamp.isNumeric { lastAudioPTS = sample.sample.presentationTimeStamp }
+        case .prepareAudio:
+            break
+        }
         if needsKeyframe {
             switch packet {
             case .video(let sample): startupVideo.append(sample)
@@ -120,6 +131,24 @@ final class DestinationEncodedMailbox: @unchecked Sendable {
     }
     func statistics() -> (depth: Int, drops: Int, bytes: Int, waitingForKeyframe: Bool) {
         lock.lock(); defer { lock.unlock() }; return (depth, drops, bytes, needsKeyframe)
+    }
+    /// When a member leaves a still-live shared encoder, freeze video and allow
+    /// in-flight holdback/converter audio up to the final video PTS to enter
+    /// before removing the sink from the group.
+    func sealVideoAndWaitForAudioTail(timeout: Double = 0.09) async {
+        let shouldWait = lock.withLock { () -> Bool in
+            videoSealed = true
+            return !stopped && enabled && !needsKeyframe && lastVideoPTS.isNumeric
+        }
+        guard shouldWait else { return }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(max(0, min(0.2, timeout))))
+        while ContinuousClock.now < deadline {
+            let covered = lock.withLock {
+                stopped || !enabled || (lastAudioPTS.isNumeric && lastAudioPTS >= lastVideoPTS)
+            }
+            if covered || Task.isCancelled { return }
+            do { try await Task.sleep(for: .milliseconds(5)) } catch { return }
+        }
     }
     /// The encoder has stopped admitting input and delivered its EOS packets.
     /// Drain this destination only; a stalled adapter cannot hold other outputs.

@@ -146,14 +146,19 @@ struct StudioInterfaceModifier: ViewModifier {
 private struct StudioKeyboardFocusRingModifier: ViewModifier {
     let isFocused: Bool
     let cornerRadius: CGFloat
+    let onAccent: Bool
     @Environment(\.studioKeyboardFocusVisible) private var keyboardFocusVisible
     @Environment(\.studioIncreaseContrast) private var increaseContrast
     @Environment(\.colorScheme) private var colorScheme
 
     func body(content: Content) -> some View {
-        let ringColor: Color = increaseContrast
-            ? (colorScheme == .dark ? .white : .black)
-            : Color.accentColor.opacity(0.85)
+        let ringColor: Color = if onAccent {
+            .white
+        } else if increaseContrast {
+            colorScheme == .dark ? .white : .black
+        } else {
+            Color.accentColor.opacity(0.85)
+        }
         content.overlay {
             if keyboardFocusVisible && isFocused {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
@@ -166,8 +171,8 @@ private struct StudioKeyboardFocusRingModifier: ViewModifier {
 }
 
 extension View {
-    func studioKeyboardFocusRing(isFocused: Bool, cornerRadius: CGFloat = 6) -> some View {
-        modifier(StudioKeyboardFocusRingModifier(isFocused: isFocused, cornerRadius: cornerRadius))
+    func studioKeyboardFocusRing(isFocused: Bool, cornerRadius: CGFloat = 6, onAccent: Bool = false) -> some View {
+        modifier(StudioKeyboardFocusRingModifier(isFocused: isFocused, cornerRadius: cornerRadius, onAccent: onAccent))
     }
 }
 
@@ -258,13 +263,14 @@ struct StudioGlassButtonStyle: ViewModifier {
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.studioIncreaseContrast) private var increasedContrast
+    @Environment(\.colorSchemeContrast) private var systemContrast
 
     func body(content: Content) -> some View {
-        if #available(macOS 26, *), !reduceTransparency, !increasedContrast {
+        if #available(macOS 26, *), !reduceTransparency, !increasedContrast, systemContrast != .increased {
             if prominent {
-                content.buttonStyle(.glassProminent)
+                content.buttonStyle(.glassProminent).buttonBorderShape(.capsule)
             } else {
-                content.buttonStyle(.glass)
+                content.buttonStyle(.glass).buttonBorderShape(.capsule)
             }
         } else if prominent {
             content.buttonStyle(.borderedProminent).buttonBorderShape(.capsule)

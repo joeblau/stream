@@ -61,7 +61,7 @@ struct ScreenSourcesSectionView: View {
 
     var body: some View {
         ForEach(screenSources) { source in
-            SettingsSection(source.name) {
+            SettingsSection(source.name, systemImage: targetImage(for: source)) {
                 sourceRows(source)
             }
         }
@@ -78,9 +78,11 @@ struct ScreenSourcesSectionView: View {
     private var addRow: some View {
         LabeledContent {
             Button("Choose…") { pickerMode = .add }
+                .studioGlassAction(prominent: true)
                 .accessibilityLabel("Add Screen Source")
         } label: {
-            SettingsRowLabel(title: "Add Screen Source", subtitle: "A display, a window or an app.")
+            SettingsRowLabel(title: "Add Screen Source", subtitle: "A display, a window or an app.",
+                             systemImage: "plus", tint: .blue)
         }
         .studioSheet(item: $pickerMode) { mode in
             ScreenSourcePickerView { name, payload in
@@ -136,6 +138,7 @@ struct ScreenSourcesSectionView: View {
     private func sourceRows(_ source: SourceDefinition) -> some View {
         LabeledContent {
             Button("Change…") { pickerMode = .retarget(source) }
+                .studioGlassAction()
                 .help("Choose a different display, window or app for this source.")
                 .accessibilityLabel("Change what \(source.name) captures")
         } label: {
@@ -159,18 +162,22 @@ struct ScreenSourcesSectionView: View {
 
         LabeledContent {
             Button("Edit…") { privacyTarget = source }
+                .studioGlassAction()
                 .help("The cursor, app audio, and the apps and windows this source leaves out.")
                 .accessibilityLabel("Edit privacy for \(source.name)")
         } label: {
-            SettingsRowLabel(title: "Privacy", subtitle: privacySummary(for: source))
+            SettingsRowLabel(title: "Privacy", subtitle: privacySummary(for: source),
+                             systemImage: "hand.raised.fill", tint: .indigo)
         }
 
         LabeledContent {
             Button("Edit…") { regionTarget = source }
+                .studioGlassAction()
                 .help("The capture region, zoom that follows the cursor, and following the frontmost app.")
                 .accessibilityLabel("Edit region and zoom for \(source.name)")
         } label: {
-            SettingsRowLabel(title: "Region & Zoom", subtitle: regionSummary(for: source))
+            SettingsRowLabel(title: "Region & Zoom", subtitle: regionSummary(for: source),
+                             systemImage: "crop", tint: .blue)
         }
 
         HStack {
@@ -182,6 +189,7 @@ struct ScreenSourcesSectionView: View {
             }
             .accessibilityLabel("Remove \(source.name)")
         }
+        .studioGlassAction()
     }
 
     // MARK: - Status

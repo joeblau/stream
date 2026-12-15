@@ -71,17 +71,7 @@ struct ScreenSourceRegionView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("Region & Zoom — \(source.name)")
-                    .font(.headline)
-                    .lineLimit(1)
-                Spacer()
-                Button("Cancel") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-            }
-            .padding()
-
-            Divider()
+            StudioSheetHeader(title: "Region & Zoom — \(source.name)", systemImage: "crop")
 
             if supportsRegionDynamics {
                 Form {
@@ -90,6 +80,7 @@ struct ScreenSourceRegionView: View {
                     trackingSection
                 }
                 .formStyle(.grouped)
+                .scrollContentBackground(.hidden)
             } else {
                 ContentUnavailableView {
                     Label("Display Sources Only", systemImage: "crop")
@@ -101,12 +92,10 @@ struct ScreenSourceRegionView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
-            Divider()
-
             HStack {
                 Text("Applying restarts this source's capture with the new crop.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .studioTextStyle(.caption)
+                    .foregroundStyle(.studioSecondary)
                 Spacer()
                 Button("Apply") { apply() }
                     .keyboardShortcut(.defaultAction)
@@ -115,6 +104,7 @@ struct ScreenSourceRegionView: View {
             }
             .padding()
         }
+        .background { StudioPanelGlow() }
         .frame(width: 520)
         .fixedSize(horizontal: false, vertical: true)
         .task { await loadPreview() }
@@ -160,9 +150,10 @@ struct ScreenSourceRegionView: View {
                     hasNumericInput = false
                     numericRegion = editingDisplaySize.flatMap { ScreenRegionDraftGeometry(displaySize: $0) }
                 }
+                .studioGlassAction()
             }
         } header: {
-            Text("Capture Region")
+            StudioSectionHeading(title: "Capture Region", systemImage: "rectangle.dashed")
         } footer: {
             Text(draftRegion == nil
                  ? "The full display is captured. Enter point values or drag across the preview to capture only part of it."
@@ -207,6 +198,7 @@ struct ScreenSourceRegionView: View {
             }
             if draftRegion == nil {
                 Button("Use These Region Values") { commitNumericRegion() }
+                    .studioGlassAction()
                     .disabled(geometry.rect == nil)
             }
         } else {
@@ -348,7 +340,7 @@ struct ScreenSourceRegionView: View {
                 }
             }
         } header: {
-            Text("Screen Zoom")
+            StudioSectionHeading(title: "Screen Zoom", systemImage: "magnifyingglass")
         } footer: {
             Text("Zoom crops the captured area live — no capture restart per cursor move. Panning is smoothed and pauses when the cursor is still; with tracking off it holds a fixed centered zoom.")
         }
@@ -408,7 +400,7 @@ struct ScreenSourceRegionView: View {
                 }
             }
         } header: {
-            Text("App Tracking")
+            StudioSectionHeading(title: "App Tracking", systemImage: "scope")
         } footer: {
             Text("When an allowed app becomes frontmost, the region moves to its main window on this display. Stream itself can never be followed — switching back to the studio leaves the region where it is. An allowed app excluded by privacy fails closed (black + error), never a silent re-point.")
         }

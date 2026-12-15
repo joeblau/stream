@@ -1,5 +1,9 @@
 #!/bin/zsh
 set -euo pipefail
+if [[ "$(uname -m)" != "arm64" ]]; then
+  print -u2 "Stream Studio release packaging requires Apple Silicon (arm64); Intel (x86_64) is not supported (detected $(uname -m))."
+  exit 1
+fi
 cd "${0:A:h:h}"
 : "${STREAM_SIGNING_IDENTITY:?Set STREAM_SIGNING_IDENTITY to a Developer ID Application identity}"
 readonly RELEASE_NOTARIZE="${STREAM_NOTARIZE:-1}"
@@ -16,7 +20,7 @@ if [[ -d "../integrations/stream-deck/node_modules" ]] && command -v npm >/dev/n
   npm --prefix "../integrations/stream-deck" run package
 fi
 xcodegen generate
-readonly RELEASE_ARCH="$(uname -m)"
+readonly RELEASE_ARCH="arm64"
 xcodebuild -resolvePackageDependencies -project Stream.xcodeproj -scheme Studio \
   -derivedDataPath "$RELEASE_DIR/derived"
 python3 scripts/repair_desktop_transport_archives.py "$RELEASE_DIR/derived" --require-relay-policy

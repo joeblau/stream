@@ -38,16 +38,7 @@ struct ScreenSourcePickerView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("Choose what to capture")
-                    .font(.headline)
-                Spacer()
-                Button("Cancel") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-            }
-            .padding()
-
-            Divider()
+            StudioSheetHeader(title: "Choose what to capture", systemImage: "rectangle.on.rectangle")
 
             Group {
                 switch phase {
@@ -55,7 +46,7 @@ struct ScreenSourcePickerView: View {
                     VStack(spacing: 8) {
                         ProgressView()
                         Text("Loading shareable content…")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.studioSecondary)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 case .failed(let message):
@@ -70,19 +61,25 @@ struct ScreenSourcePickerView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            Divider()
+            .background { StudioCardSurface() }
+            .padding(.horizontal, 16)
 
             HStack {
-                Button("Refresh") { phase = .loading; Task { await load() } }
+                Button("Refresh", systemImage: "arrow.clockwise") {
+                    phase = .loading
+                    Task { await load() }
+                }
+                .studioGlassAction()
                 Spacer()
                 Button("Add Source") { confirmSelection() }
+                    .studioGlassAction(prominent: true)
                     .keyboardShortcut(.defaultAction)
                     .disabled(selection == nil)
             }
-            .padding()
+            .padding(16)
         }
-        .frame(width: 440, height: 500)
+        .background { StudioPanelGlow() }
+        .frame(width: 480, height: 540)
         .task { await load() }
     }
 
@@ -91,43 +88,37 @@ struct ScreenSourcePickerView: View {
     @ViewBuilder
     private func contentList(_ snapshot: ShareableContentSnapshot) -> some View {
         List(selection: $selection) {
-            Section("Displays") {
+            SettingsSection("Displays", systemImage: "display") {
                 ForEach(snapshot.displays) { display in
-                    Label {
-                        Text(display.name)
-                    } icon: {
-                        Image(systemName: "display")
-                    }
-                    .tag(RowID.display(display.id))
-                    .onTapGesture(count: 2) { select(display: display) }
+                    SettingsRowLabel(title: display.name, systemImage: "display", tint: .blue)
+                        .padding(.vertical, 3)
+                        .tag(RowID.display(display.id))
+                        .onTapGesture(count: 2) { select(display: display) }
                 }
             }
-            Section("Windows") {
+            SettingsSection("Windows", systemImage: "macwindow") {
                 ForEach(snapshot.windows) { window in
-                    Label {
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(window.title.isEmpty ? "Untitled window" : window.title)
-                                .lineLimit(1)
-                            Text(window.applicationName)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    } icon: {
-                        Image(systemName: "macwindow")
-                    }
-                    .tag(RowID.window(window.id))
-                    .onTapGesture(count: 2) { select(window: window) }
+                    SettingsRowLabel(title: window.title.isEmpty ? "Untitled window" : window.title,
+                                     subtitle: window.applicationName, systemImage: "macwindow", tint: .indigo)
+                        .padding(.vertical, 3)
+                        .lineLimit(1)
+                        .tag(RowID.window(window.id))
+                        .onTapGesture(count: 2) { select(window: window) }
                 }
             }
-            Section("Applications") {
+            SettingsSection("Applications", systemImage: "square.grid.2x2") {
                 ForEach(snapshot.applications) { application in
-                    Label(application.name, systemImage: "app.fill")
+                    SettingsRowLabel(title: application.name, systemImage: "app.fill", tint: .teal)
+                        .padding(.vertical, 3)
                         .tag(RowID.application(application.bundleIdentifier))
                         .onTapGesture(count: 2) { select(application: application) }
                 }
             }
         }
         .listStyle(.inset)
+        .scrollContentBackground(.hidden)
+        .padding(6)
+        .clipShape(RoundedRectangle(cornerRadius: StudioChromeMetrics.sectionRadius, style: .continuous))
         .overlay {
             if snapshot.displays.isEmpty, snapshot.windows.isEmpty, snapshot.applications.isEmpty {
                 ContentUnavailableView("Nothing to Capture",

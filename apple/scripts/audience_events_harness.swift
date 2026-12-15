@@ -37,6 +37,26 @@ private func requireAudience(_ value: @autoclosure () -> Bool, _ reason: String)
         requireAudience(chat.restreamChannels.warning == nil && chat.connections.count == 1
                         && chat.connections["direct:twitch:test"]?.uuid == "direct",
                         "Socket teardown retained stale channels or removed a direct reader")
+        let relay = try event("shared-id", type: 5, body: "previous owner")
+        let direct = try event("direct-id", type: 4, body: "direct reader")
+        guard case .message(let kept) = StudioRestreamDecoder.decode(direct) else { fatalError() }
+        chat.receive(.message(kept))
+        chat.receive(relay)
+        let previous = chat.queue.messages.last!.id
+        chat.enqueue(previous); chat.favorite(previous); chat.retainReadingPosition(previous)
+        chat.restream.onStudioReset?()
+        chat.receive(relay)
+        requireAudience(chat.queue.messages.count == 2 && chat.queue.isQueued(previous),
+                        "Reconnect lost curation or replayed a duplicate")
+        chat.restream.signOut()
+        requireAudience(chat.queue.messages == [kept] && !chat.queue.isQueued(previous)
+                        && chat.queue.favorites.isEmpty && chat.queue.readingID == nil
+                        && chat.connections["direct:twitch:test"]?.uuid == "direct",
+                        "Owner change leaked the old relay or erased the independent reader")
+        chat.receive(try event("shared-id", type: 5, body: "next owner"))
+        requireAudience(chat.queue.message(previous)?.text == "next owner", "Old owner's replay cache suppressed a new comment")
+        chat.restream.signOut()
+        chat.receive(.removed(ids: [kept.id]))
         chat.receive(.closed(uuid: "direct"))
     }
 

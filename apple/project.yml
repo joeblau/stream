@@ -17,6 +17,8 @@ settings:
     # RTCHaishinKit's libdatachannel xcframework ships no x86_64 simulator slice,
     # so the iOS simulator builds arm64-only (devices are arm64; CI is Apple Silicon).
     "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
+    # Stream Studio on macOS targets Apple Silicon (arm64) only; Intel x86_64 support is dropped.
+    "EXCLUDED_ARCHS[sdk=macosx*]": x86_64
   configs:
     Release:
       SWIFT_OPTIMIZATION_LEVEL: -O

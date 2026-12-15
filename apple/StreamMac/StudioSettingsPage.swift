@@ -455,6 +455,7 @@ struct StudioSettingsPage: View {
                 }
             }
         }
+        .listStyle(.sidebar)
         .searchable(text: $query, placement: .sidebar, prompt: "Search")
         // A window the app hosts itself ignores the column width alone and
         // gives the sidebar its 144-point minimum; the frame holds it.
@@ -466,10 +467,11 @@ struct StudioSettingsPage: View {
 
     private func paneRow(_ pane: StudioSettingsPane) -> some View {
         Label {
-            Text(pane.title)
+            Text(pane.title).studioTextStyle(.body, weight: pane == selection ? .semibold : .regular)
         } icon: {
             SettingsIconTile(systemImage: pane.systemImage, tint: pane.tint)
         }
+        .padding(.vertical, 2)
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
         // The list only reports a change of selection. Clicking the group
@@ -583,22 +585,22 @@ struct StudioSettingsPage: View {
             SettingsPaneHeader(.sources)
             // C01 (issue #76): live tiles for every camera source; clicking
             // assigns a camera to the selected camera layer (or adds one).
-            SettingsSection("Connected Cameras",
+            SettingsSection("Connected Cameras", systemImage: "video",
                             footer: "Click a camera to add it to the scene. With a camera layer selected, the click swaps that layer's camera and keeps its framing.") {
                 CameraSwitcherView()
                     .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
             }
-            SettingsSection("Video") {
+            SettingsSection("Video", systemImage: "film") {
                 pageLink(.camera, detail: sourceCount(\.isCamera))
                 pageLink(.screen, detail: sourceCount(\.isScreen))
                 pageLink(.syphon, detail: sourceCount(\.isSyphon))
                 pageLink(.media, detail: sourceCount(\.isMedia))
                 pageLink(.slides, detail: sourceCount(\.isPDF))
             }
-            SettingsSection("Audio") {
+            SettingsSection("Audio", systemImage: "waveform") {
                 pageLink(.audioSources, detail: sourceCount(\.isAppAudio))
             }
-            SettingsSection("Camera Control") {
+            SettingsSection("Camera Control", systemImage: "viewfinder") {
                 pageLink(.ptz)
             }
         }
@@ -741,6 +743,7 @@ private struct SettingsApplyBar: View {
             }
             Spacer(minLength: 12)
             Button("Revert") { dispatcher.execute(.revertSettings) }
+                .studioGlassAction()
                 .help("Discard every edit that has not been applied")
             Button("Apply") { dispatcher.execute(.applySettings) }
                 .disabled(!session.canApply)
@@ -750,10 +753,11 @@ private struct SettingsApplyBar: View {
                       ? "Save and apply the edited settings"
                       : session.blockingErrors.joined(separator: "\n"))
         }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 10)
-        .background(.bar)
-        .overlay(alignment: .top) { Divider() }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background { StudioCardSurface() }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 12)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Changes not applied")
     }

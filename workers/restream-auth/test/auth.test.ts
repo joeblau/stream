@@ -174,3 +174,73 @@ it('deletes the scheduled alarm when forget removes an active session', async ()
   expect(after.rows).toBe(0);
   expect(after.alarm).toBeNull();
 });
+
+it('isolates interleaved accounts on one IP, including disconnect during a held rotation', async () => {
+  async function start(label: string) {
+    const state = label.repeat(43), proof = label.toLowerCase().repeat(43);
+    const response = await request('/v1/attempts', { challenge: await digest(proof), state }, undefined,
+      { 'CF-Connecting-IP': '198.51.100.192' });
+    expect(response.status).toBe(200);
+    const attempt = await response.json<Attempt>();
+    const providerState = new URL(attempt.authorization_url).searchParams.get('state')!;
+    const path = `/v1/sessions/${attempt.attempt}/`;
+    return {
+      path, proof,
+      async authorize() {
+        const url = new URL(origin + '/oauth/callback');
+        url.searchParams.set('code', 'fixture-' + label);
+        url.searchParams.set('state', providerState);
+        const redirect = await exports.default.fetch(new Request(url, { redirect: 'manual' }));
+        expect(redirect.status).toBe(302);
+        const returned = new URL(redirect.headers.get('Location')!);
+        expect(returned.searchParams.get('state') === state && returned.searchParams.get('attempt') === attempt.attempt).toBe(true);
+      },
+      async complete() {
+        const r = await request(path + 'complete', { verifier: proof });
+        expect(r.status).toBe(200);
+        return r.json<Grant>();
+      },
+    };
+  }
+  const [a, b] = await Promise.all([start('A'), start('B')]);
+  await b.authorize(); await a.authorize();
+  expect((await request(a.path + 'complete', { verifier: b.proof })).status).toBe(401);
+  const ga = await a.complete(), gb = await b.complete();
+  expect(ga.session !== gb.session && ga.access_token !== gb.access_token).toBe(true);
+  expect((await request(a.path + 'forget', {}, gb.credential)).status).toBe(401);
+  const rotate = async (g: Grant, access = g.access_token) =>
+    request(`/v1/sessions/${g.session}/refresh`, { known_access: await digest(access) }, g.credential);
+  await control('/hold');
+  const paused = rotate(ga);
+  await entered();
+  const live = await rotate(gb);
+  expect(live.status).toBe(200);
+  const next = await live.json<Grant>();
+  expect((await request(a.path + 'forget', {}, ga.credential)).status).toBe(200);
+  await control('/release');
+  expect((await paused).status).toBe(401);
+  expect((await rotate(ga)).status).toBe(401);
+  expect((await rotate(gb, next.access_token)).status).toBe(200);
+});
+
+it.each([['/rate-limit', 429], ['/server-error', 503]] as const)(
+  'honors provider retry delay for only the affected session (%s)', async (route, status) => {
+    const a = await authorized(), b = await authorized();
+    const rotate = async (g: Grant) => request(`/v1/sessions/${g.session}/refresh`,
+      { known_access: await digest(g.access_token) }, g.credential);
+    await control('/delay'); await control(route);
+    const failed = await rotate(a);
+    expect(failed.status).toBe(status);
+    expect(failed.headers.get('Retry-After')).toBe('17');
+    await control('/ok');
+    const early = await rotate(a);
+    expect(early.status).toBe(status);
+    expect(Number(early.headers.get('Retry-After'))).toBeGreaterThan(0);
+    expect((await control()).calls.length).toBe(3);
+    expect((await rotate(b)).status).toBe(200);
+    await runInDurableObject(env.SESSIONS.getByName(a.session), (_instance, state) => {
+      state.storage.sql.exec("UPDATE authorization SET value=json_set(value, '$.cooldown.until', 0)");
+    });
+    expect((await rotate(a)).status).toBe(200);
+    expect((await control()).calls.at(-1)!.body.includes('refresh_token=refresh-1')).toBe(true);
+  });

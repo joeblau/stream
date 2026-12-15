@@ -108,6 +108,7 @@ enum StudioGuestPublicChatUpdate {
             }
         }
         restream.onStudioEnvelope = { [weak self] data in self?.receive(data) }
+        restream.onStudioOwnerChange = { [weak self] in self?.forgetRestreamHistory() }
         // A new socket gets a fresh snapshot of enabled channels. Keep direct
         // readers, their emote loads and the curated message queue intact.
         restream.onStudioReset = { [weak self] in
@@ -143,17 +144,37 @@ enum StudioGuestPublicChatUpdate {
         }
         directChat = manager; accounts.directChat = manager
     }
+    private func forgetRestreamHistory() {
+        let ids = queue.relayedIDs
+        guard !ids.isEmpty else { return }
+        if let featured = queue.featuredID, ids.contains(featured) { hide() }
+        for layer in availableSlots + availableAlertSlots {
+            guard case .text(let payload) = layer.payload, let id = payload.recordingChatMessageID,
+                  ids.contains(id) else { continue }
+            avatarTasks.removeValue(forKey: layer.id)?.cancel()
+            cancelStaticEmoteLoad(in: layer.id)
+            if layer.isVisible {
+                if isOverlaySlot(layer.id) { _ = run(.setOverlayVisibility(layer.id, visible: false)) }
+                else if let scene = previewProgram?.stagedScene { _ = run(.setLayerVisibility(layer.id, visible: false, in: scene.id)) }
+            }
+        }
+        recentRecordingBindings.removeAll { ids.contains($0.message.id) }
+        objectWillChange.send()
+        queue.forgetRestream()
+        guestPublicUpdates.send(.removed)
+    }
+
     func receive(_ data: Data) {
         guard let action = StudioRestreamDecoder.decode(data) else { return }
-        receive(action)
+        receive(action, viaRestream: true)
     }
-    func receive(_ action: StudioChatAction) {
+    func receive(_ action: StudioChatAction, viaRestream: Bool = false) {
         guard !closed else { return }
         switch action {
         case .message(let message):
             if queue.wouldAccept(message.id) {
                 objectWillChange.send()
-                _ = queue.receive(message)
+                _ = queue.receive(message, viaRestream: viaRestream)
                 if !staticEmotePreviewKeys.isEmpty {
                     staticEmotePreviewKeys = staticEmotePreviewKeys.filter { queue.containsMessage($0.key) }
                 }

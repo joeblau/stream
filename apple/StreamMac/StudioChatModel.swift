@@ -219,8 +219,9 @@ enum StudioRestreamDecoder {
         // conflating repeated messages by hashing their content.
         let providerID = bounded(event["liveChatMessageId"], limit: 512)
             ?? bounded(event["twitchMessageId"], limit: 512)
+            ?? bounded(event["id"], limit: 512)
         let identity: String
-        if let providerID {
+        if let providerID, !providerID.isEmpty {
             identity = StudioChatMessageIdentity.make(provider: name.0, messageID: providerID)
         } else { identity = UUID().uuidString }
         var roles: [String] = []
@@ -279,6 +280,21 @@ struct StudioChatQueue: Sendable {
     private var seen: Set<String> = []
     private var seenOrder: [String] = []
     private var seenHead = 0
+    // Keep the origin independently of the provider ID: a direct reader
+    // may emit exactly the same public message as the relay.
+    private var relayed: Set<String> = []
+
+    var relayedIDs: Set<String> { relayed }
+
+    mutating func forgetRestream() {
+        let ids = relayed
+        guard !ids.isEmpty else { return }
+        discard(Array(ids.intersection(indexByID.keys)))
+        seen.subtract(ids)
+        seenOrder = seenOrder.dropFirst(seenHead).filter { !ids.contains($0) }
+        seenHead = 0
+        relayed.removeAll()
+    }
 
     mutating func retainReadingPosition(_ id: String?) {
         let resolved = id.flatMap { indexByID[$0] != nil ? $0 : nil }
@@ -309,7 +325,9 @@ struct StudioChatQueue: Sendable {
     }
     private mutating func trimSeenIfNeeded() {
         while seenOrder.count - seenHead > 4_000 {
-            seen.remove(seenOrder[seenHead])
+            let id = seenOrder[seenHead]
+            seen.remove(id)
+            if indexByID[id] == nil { relayed.remove(id) }
             seenHead += 1
         }
         if seenHead >= 512 {
@@ -317,8 +335,9 @@ struct StudioChatQueue: Sendable {
             seenHead = 0
         }
     }
-    @discardableResult mutating func receive(_ message: StudioChatMessage) -> Bool {
+    @discardableResult mutating func receive(_ message: StudioChatMessage, viaRestream: Bool = false) -> Bool {
         guard indexByID[message.id] == nil, seen.insert(message.id).inserted else { return false }
+        if viaRestream { relayed.insert(message.id) }
         seenOrder.append(message.id)
         trimSeenIfNeeded()
         indexByID[message.id] = messages.count
@@ -326,7 +345,8 @@ struct StudioChatQueue: Sendable {
         var evicted = false
         while messages.count > 1_000 {
             if let index = messages.firstIndex(where: { !favorites.contains($0.id) && !queueSet.contains($0.id) && $0.id != featuredID && $0.id != readingID }) {
-                messages.remove(at: index)
+                let id = messages.remove(at: index).id
+                if !seen.contains(id) { relayed.remove(id) }
                 evicted = true
             } else { break }
         }
@@ -371,6 +391,8 @@ struct StudioChatQueue: Sendable {
         if let id = selectedID, removed.contains(id) { selectedID = queue.first }
         if let id = featuredID, removed.contains(id) { featuredID = nil }
         if let id = readingID, removed.contains(id) { readingID = nil }
+        // A direct moderation tombstone is independent of the Restream login.
+        relayed.subtract(removed)
         for id in removed where seen.insert(id).inserted { seenOrder.append(id) }
         trimSeenIfNeeded()
     }

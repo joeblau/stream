@@ -202,7 +202,6 @@ struct ChatSidebarView: View {
             if let error = coordinator.error {
                 errorBanner(error)
             }
-            Divider()
             messageStream(waitingDetail: primary?.severity == .waiting ? primary?.detail : nil)
         }
         .frame(maxWidth: .infinity)
@@ -251,27 +250,31 @@ struct ChatSidebarView: View {
 
     private func headerBar(statuses: [ChatProviderStatus]) -> some View {
         HStack(spacing: 8) {
-            Text("Chat")
-                .studioTextStyle(.headline)
-                .accessibilityAddTraits(.isHeader)
+            StudioSectionHeading(title: "Chat", systemImage: "bubble.left.and.bubble.right")
+                .fixedSize()
             connectionBadge(statuses: statuses)
             Spacer(minLength: 4)
-            if !coordinator.isAnyChatConnected && !coordinator.isAnyChatConnecting {
+            if !coordinator.isAnyChatConnected && !coordinator.isAnyChatConnecting &&
+                (!coordinator.queue.messages.isEmpty || isFiltering) {
                 connectButton("Connect")
                     .help("Connect Restream, YouTube, or Twitch chat in Settings")
             }
-            searchFilterToggleButton
-            moreMenu
+            HStack(spacing: 2) {
+                searchFilterToggleButton
+                moreMenu
+            }
+            .padding(.horizontal, 5)
+            .padding(.vertical, 3)
+            .background { StudioGlassBackdrop(shape: Capsule()) }
         }
-        .padding(.horizontal, 12)
-        .frame(height: StudioChromeMetrics.columnHeaderHeight)
+        .padding(.horizontal, StudioChromeMetrics.sectionInset)
+        .frame(minHeight: StudioChromeMetrics.columnHeaderHeight)
     }
 
-    private func connectButton(_ title: LocalizedStringKey) -> some View {
+    private func connectButton(_ title: LocalizedStringKey, prominent: Bool = false) -> some View {
         Button(title) { coordinator.openCommentSettings() }
             .controlSize(.regular)
-            .buttonBorderShape(.capsule)
-            .modifier(StudioGlassButtonStyle(prominent: false))
+            .studioGlassAction(prominent: prominent)
     }
 
     @ViewBuilder
@@ -304,20 +307,17 @@ struct ChatSidebarView: View {
                         Text("Waiting")
                             .studioTextStyle(.caption2, weight: .semibold)
                     case .connected:
-                        Image(systemName: "checkmark.circle.fill")
-                            .studioTextStyle(.caption2)
-                            .foregroundStyle(.green)
+                        Circle().fill(.green).frame(width: 7, height: 7)
                             .accessibilityHidden(true)
                         Text(connectedCount == 1 ? "Live" : "\(connectedCount) Live")
-                            .studioTextStyle(.caption2, weight: .semibold)
-                            .foregroundStyle(.studioSecondary)
+                            .studioTextStyle(.caption, weight: .semibold)
                     case .offline:
                         EmptyView()
                     }
                 }
                 .lineLimit(1)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
                 .background(badgeBackground(for: primary.severity), in: Capsule())
             }
             .buttonStyle(.plain)
@@ -333,6 +333,7 @@ struct ChatSidebarView: View {
         switch severity {
         case .error: Color.red.opacity(0.16)
         case .warning: Color.orange.opacity(0.16)
+        case .connected: Color.green.opacity(0.12)
         default: Color.primary.opacity(0.07)
         }
     }
@@ -361,14 +362,14 @@ struct ChatSidebarView: View {
     private func connectionsPopover(_ statuses: [ChatProviderStatus]) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Chat Connections")
-                    .studioTextStyle(.headline)
+                StudioSectionHeading(title: "Chat Connections", systemImage: "antenna.radiowaves.left.and.right")
                 Spacer()
                 Button("Settings…") {
                     showingConnectionsPopover = false
                     coordinator.openCommentSettings()
                 }
                 .controlSize(.small)
+                .studioGlassAction()
             }
             Divider()
             ForEach(statuses) { item in
@@ -467,7 +468,7 @@ struct ChatSidebarView: View {
                         } else if item.severity >= .warning {
                             Button("Settings…") { coordinator.openCommentSettings() }
                                 .controlSize(.mini)
-                                .buttonStyle(.bordered)
+                                .studioGlassAction()
                                 .accessibilityLabel("Open chat settings for \(item.provider.name)")
                         }
                         if item.isDismissible {
@@ -492,8 +493,7 @@ struct ChatSidebarView: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
-                .studioInteractiveGlass(in: RoundedRectangle(cornerRadius: StudioChromeMetrics.cardRadius, style: .continuous),
-                                        tint: tint)
+                .background { StudioCardSurface(tint: tint ?? .clear) }
                 .accessibilityElement(children: .contain)
             }
         }
@@ -979,14 +979,14 @@ struct ChatSidebarView: View {
         let active = showingFilters || isFiltering
         return Button(action: toggleSearchFilters) {
             Image(systemName: "magnifyingglass")
-                .frame(width: 22, height: 22)
+                .frame(width: 26, height: 24)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .focused($searchToggleFocused)
         .focusEffectDisabled(true)
         .studioKeyboardFocusRing(isFocused: searchToggleFocused, cornerRadius: 6)
-        .foregroundStyle(active ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.studioSecondary))
+        .foregroundStyle(active ? Color.accentColor : Color.primary)
         .accessibilityLabel(active ? "Hide Search and Filters" : "Search and Filter Messages")
         .accessibilityValue(active ? "Shown" : "Hidden")
         .help(active ? "Hide search and filters" : "Search and filter messages")
@@ -1012,13 +1012,14 @@ struct ChatSidebarView: View {
                 coordinator.openCommentSettings()
             }
         } label: {
-            Label("Chat Options", systemImage: isFiltering ? "line.3.horizontal.decrease.circle.fill" : "ellipsis.circle")
+            Label("Chat Options", systemImage: isFiltering ? "line.3.horizontal.decrease.circle.fill" : "ellipsis")
+                .frame(width: 26, height: 24)
         }
         .labelStyle(.iconOnly)
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .foregroundStyle(isFiltering ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.studioSecondary))
+        .foregroundStyle(isFiltering ? Color.accentColor : Color.primary)
         .help("Search, post, and pinned comment options")
         .studioPopover(isPresented: $showingOverlayPopover, arrowEdge: .bottom) {
             commentOverlayPopover
@@ -1102,9 +1103,7 @@ struct ChatSidebarView: View {
                     .accessibilityLabel("Clear search")
                 }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(.quaternary.opacity(0.65), in: RoundedRectangle(cornerRadius: StudioChromeMetrics.controlRadius, style: .continuous))
+            .studioGlassField()
 
             ScrollView(.horizontal) {
                 HStack(spacing: 5) {
@@ -1235,7 +1234,7 @@ struct ChatSidebarView: View {
                 if hasQueue {
                     Button("Next") { coordinator.showNextQueued() }
                         .controlSize(.small)
-                        .buttonStyle(.bordered)
+                        .studioGlassAction()
                         .help("Show the next queued comment")
                 }
                 Button("Unpin") { coordinator.hide() }
@@ -1256,8 +1255,7 @@ struct ChatSidebarView: View {
             }
         }
         .padding(10)
-        .studioInteractiveGlass(in: RoundedRectangle(cornerRadius: StudioChromeMetrics.cardRadius, style: .continuous),
-                                tint: Color.red.opacity(0.08))
+        .background { StudioCardSurface(tint: .red.opacity(0.08)) }
         .padding(.horizontal, 10)
         .padding(.bottom, 8)
     }
@@ -1283,7 +1281,7 @@ struct ChatSidebarView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
-        .studioInteractiveGlass(in: RoundedRectangle(cornerRadius: StudioChromeMetrics.cardRadius, style: .continuous))
+        .background { StudioCardSurface() }
         .padding(.horizontal, 10)
         .padding(.bottom, 8)
     }
@@ -1298,8 +1296,7 @@ struct ChatSidebarView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
-        .studioInteractiveGlass(in: RoundedRectangle(cornerRadius: StudioChromeMetrics.cardRadius, style: .continuous),
-                                tint: receiptCardTint(receipts))
+        .background { StudioCardSurface(tint: receiptCardTint(receipts) ?? .clear) }
         .padding(.horizontal, 10)
         .padding(.bottom, 6)
     }
@@ -1319,7 +1316,7 @@ struct ChatSidebarView: View {
                         manager.cancelWrite(receiptID: receipt.id)
                     }
                     .controlSize(.mini)
-                    .buttonStyle(.bordered)
+                    .studioGlassAction()
                     .help("Stops waiting locally; cannot undo an action the provider already received.")
                     .accessibilityLabel("Stop waiting for \(receipt.provider.name) \(receipt.kind.label)")
                 } else {
@@ -1423,8 +1420,7 @@ struct ChatSidebarView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .studioInteractiveGlass(in: RoundedRectangle(cornerRadius: StudioChromeMetrics.cardRadius, style: .continuous),
-                                tint: Color.orange.opacity(0.08))
+        .background { StudioCardSurface(tint: .orange.opacity(0.08)) }
         .padding(.horizontal, 10)
         .padding(.bottom, 6)
     }
@@ -1511,44 +1507,27 @@ struct ChatSidebarView: View {
 
     @ViewBuilder
     private func emptyState(waitingDetail: String?) -> some View {
-        VStack(spacing: 8) {
-            if isFiltering {
-                Image(systemName: "line.3.horizontal.decrease.circle")
-                    .studioTextStyle(.title3)
-                    .foregroundStyle(.studioSecondary)
-                    .accessibilityHidden(true)
-                Text("No matching messages")
-                    .studioTextStyle(.callout, weight: .medium)
+        if isFiltering {
+            StudioEmptyState(title: "No matching messages", systemImage: "line.3.horizontal.decrease.circle",
+                             detail: "Try a different search or clear your filters.") {
                 Button("Clear Filters") {
                     searchText = ""
                     filterScope = .all
                     alertEventFilter = nil
                 }
-                .controlSize(.small)
-            } else if let waitingDetail {
-                Text("Waiting for live chat")
-                    .studioTextStyle(.caption)
-                    .foregroundStyle(.studioSecondary)
-                Text(waitingDetail)
-                    .studioTextStyle(.caption2)
-                    .foregroundStyle(.studioSecondary)
-                    .multilineTextAlignment(.center)
-            } else if coordinator.isAnyChatConnected {
-                Text("Waiting for messages…")
-                    .studioTextStyle(.caption)
-                    .foregroundStyle(.studioSecondary)
-                Text("Pin a message to show it over Program.")
-                    .studioTextStyle(.caption2)
-                    .foregroundStyle(.studioSecondary)
-                    .multilineTextAlignment(.center)
-            } else {
-                Text("No messages yet")
-                    .studioTextStyle(.caption)
-                    .foregroundStyle(.studioSecondary)
-                connectButton("Connect Chat…")
+                .studioGlassAction()
+            }
+        } else if let waitingDetail {
+            StudioEmptyState(title: "Waiting for live chat", systemImage: "clock", detail: waitingDetail) {}
+        } else if coordinator.isAnyChatConnected || coordinator.isAnyChatConnecting {
+            StudioEmptyState(title: coordinator.isAnyChatConnected ? "Waiting for messages…" : "Connecting…",
+                             systemImage: "text.bubble", detail: "Pin a message to show it over Program.") {}
+        } else {
+            StudioEmptyState(title: "No messages yet", systemImage: "bubble.left.and.bubble.right",
+                             detail: "Connect Restream, YouTube, or Twitch to see your chat here.") {
+                connectButton("Connect Chat…", prominent: true)
             }
         }
-        .padding(16)
     }
 
     @ViewBuilder
@@ -1958,7 +1937,7 @@ struct ChatPresentationSettings: View {
     private var queueSection: some View {
         let queue = coordinator.queue
         let pinned = coordinator.isFeaturedVisibleOnAir ? queue.featured : nil
-        SettingsSection("Queue",
+        SettingsSection("Queue", systemImage: "list.bullet",
                         footer: "Showing, replacing and hiding a comment change Program right away.") {
             LabeledContent {
                 HStack(spacing: 10) {
@@ -2012,7 +1991,7 @@ struct ChatPresentationSettings: View {
 
     /// Every queued comment: choose the one Show pins, or take one out.
     private var queuedCommentsSection: some View {
-        SettingsSection("Queued Comments", footer: "Add comments to the queue from the chat.") {
+        SettingsSection("Queued Comments", systemImage: "bubble.left.and.bubble.right", footer: "Add comments to the queue from the chat.") {
             if coordinator.queue.queue.isEmpty {
                 SettingsEmptyRow("No comments are queued.")
             }
@@ -2044,7 +2023,7 @@ struct ChatPresentationSettings: View {
 
     /// Which slot a pinned comment appears in, and making a new one.
     private var placementSection: some View {
-        SettingsSection("Placement",
+        SettingsSection("Placement", systemImage: "rectangle.inset.bottomleft.filled",
                         footer: "Automatic uses a slot you already have, or makes one when you show a comment and there is none. You can have up to 16 comment and alert slots in all.") {
             Picker("Comment Slot", selection: $coordinator.selectedSlot) {
                 Text("Automatic").tag(Optional<LayerID>.none)
@@ -2079,7 +2058,7 @@ struct ChatPresentationSettings: View {
 
     /// What a pinned comment carries besides its text.
     private var contentSection: some View {
-        SettingsSection("Show on the Comment",
+        SettingsSection("Show on the Comment", systemImage: "text.bubble",
                         footer: "An avatar is the author's public picture, loaded from supported chat services when the comment is shown. Changes apply to the next comment you show.") {
             Toggle("Author", isOn: $coordinator.includeAuthor)
             Toggle("Platform", isOn: $coordinator.includePlatform)
@@ -2092,7 +2071,7 @@ struct ChatPresentationSettings: View {
 
     /// Twitch emote artwork, shown only when asked for.
     private var emoteSection: some View {
-        SettingsSection("Emotes",
+        SettingsSection("Emotes", systemImage: "face.smiling",
                         footer: "Emote artwork appears only when you ask for it. Show Emote displays a message's first supported static emote in the chat, beside its full text. The separate + Static Emote commands put the emote where a comment's picture goes and change Program right away. Stream keeps up to 32 different emotes in memory until you quit, and never drops one that is already on Program.") {
             Toggle(isOn: $coordinator.staticEmotesEnabled) {
                 SettingsRowLabel(title: "Static Twitch Emote Tiles",
@@ -2112,7 +2091,7 @@ struct ChatPresentationSettings: View {
     @ViewBuilder
     private var alertSection: some View {
         let blocked = coordinator.audienceStagingError != nil
-        SettingsSection("Audience Events",
+        SettingsSection("Audience Events", systemImage: "bell",
                         footer: "An event never becomes an alert by itself. Stage Alert on a supported event in the chat puts it on Program right away, and so does Hide. A text-only alert shows the event's public text as written, without working out amounts. Emote artwork needs its own Stage Alert + Static Emote command.") {
             Toggle(isOn: $coordinator.alertPromotionEnabled) {
                 SettingsRowLabel(title: "Manual Alert Promotion",
@@ -2166,7 +2145,7 @@ struct ChatPresentationSettings: View {
 
     /// The colors of the card each kind of audience event is shown on.
     private var cardSection: some View {
-        SettingsSection("Audience Event Cards",
+        SettingsSection("Audience Event Cards", systemImage: "rectangle.stack",
                         footer: "A palette applies the next time you stage an alert of that type.") {
             ForEach(StudioAudienceEventKind.allCases.filter(\.supportsAlert), id: \.self) { kind in
                 Picker(kind.rawValue, selection: Binding(get: { coordinator.audienceStyle(for: kind) },

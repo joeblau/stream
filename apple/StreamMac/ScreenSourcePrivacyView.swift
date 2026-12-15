@@ -74,17 +74,7 @@ struct ScreenSourcePrivacyView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Text("Privacy — \(source.name)")
-                    .font(.headline)
-                    .lineLimit(1)
-                Spacer()
-                Button("Cancel") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-            }
-            .padding()
-
-            Divider()
+            StudioSheetHeader(title: "Privacy — \(source.name)", systemImage: "hand.raised")
 
             Form {
                 cursorAudioSection
@@ -94,6 +84,7 @@ struct ScreenSourcePrivacyView: View {
                 }
             }
             .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
 
             if let warning = overExclusionWarning {
                 Label(warning, systemImage: "exclamationmark.triangle.fill")
@@ -103,12 +94,10 @@ struct ScreenSourcePrivacyView: View {
                     .padding(.bottom, 4)
             }
 
-            Divider()
-
             HStack {
                 Text("Applying restarts this source's capture with the new filter.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .studioTextStyle(.caption)
+                    .foregroundStyle(.studioSecondary)
                 Spacer()
                 Button("Apply") { apply() }
                     .keyboardShortcut(.defaultAction)
@@ -117,6 +106,7 @@ struct ScreenSourcePrivacyView: View {
             }
             .padding()
         }
+        .background { StudioPanelGlow() }
         .frame(width: 460)
         .fixedSize(horizontal: false, vertical: true)
         .task { await loadWindows() }
@@ -147,7 +137,7 @@ struct ScreenSourcePrivacyView: View {
                 Text("Exclude").tag(TriState.off)
             }
         } header: {
-            Text("Capture Options")
+            StudioSectionHeading(title: "Capture Options", systemImage: "cursorarrow")
         } footer: {
             Text("“Default” follows the Capture Privacy settings; the other choices override them for this source only.")
         }
@@ -211,7 +201,7 @@ struct ScreenSourcePrivacyView: View {
                 }
             }
         } header: {
-            Text("Excluded Apps")
+            StudioSectionHeading(title: "Excluded Apps", systemImage: "app.dashed")
         } footer: {
             if payload.target == .display {
                 Text("Excluded apps' windows never appear in this capture. StreamMac's own windows are always excluded, including sheets and windows opened later — the studio can't capture itself.")
@@ -283,7 +273,7 @@ struct ScreenSourcePrivacyView: View {
                 }
             }
         } header: {
-            Text("Excluded Windows")
+            StudioSectionHeading(title: "Excluded Windows", systemImage: "macwindow")
         } footer: {
             Text("Specific windows this capture hides. With window exclusions active, app exclusions resolve to the apps' current windows (a ScreenCaptureKit limitation): an excluded app can show windows it opens after capture starts.")
         }

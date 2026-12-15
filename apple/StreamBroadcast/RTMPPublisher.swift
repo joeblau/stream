@@ -36,6 +36,8 @@ actor RTMPPublisher: Publisher {
     )
     private var isRunning = false
     private var programSourceFrameRate: Int?
+    private var programVideoOriginPTS: CMTime?
+    private var programAudioOriginAligned = false
     func configureProgramVideo(sourceFrameRate: Int) {
         programSourceFrameRate = (1...120).contains(sourceFrameRate) ? sourceFrameRate : nil
     }
@@ -53,6 +55,7 @@ actor RTMPPublisher: Publisher {
     /// The encode dimensions are locked once, from the first screen frame, so the
     /// stream matches the device orientation/aspect. Until set, video is dropped.
     private var outputSizeConfigured = false
+    private var outputSize: CGSize?
     private var isPaused = false
     private var streamAttached = false
     private var recoveryInProgress = false
@@ -278,28 +281,58 @@ actor RTMPPublisher: Publisher {
         recoveryInProgress = false
         guard isRunning, !userInitiatedStop else { return }
 
-        // Each property owns a single continuation, so capture each exactly once.
-        // Capture after the initial retry loop succeeds so failures from earlier
-        // attempts cannot be replayed as stale recovery events.
-        let connectionStatuses = await connection.status
-        let streamStatuses = await stream.status
-        // stop() can interleave during the two status awaits above (actor reentrancy)
-        // after passing its own `guard isRunning`; re-check so the supervisors and the
-        // watchdog timer aren't spawned — and then leaked, uncancellable — post-teardown.
-        guard isRunning, !userInitiatedStop else { return }
-
-        connectionSupervisorTask = Task { [weak self] in
-            await self?.superviseConnection(connectionStatuses)
-        }
-        streamSupervisorTask = Task { [weak self] in
-            await self?.superviseStream(streamStatuses)
-        }
         watchdogTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
                 await self?.checkNetworkHealth()
             }
         }
+    }
+
+    private func attachSupervisors() async {
+        connectionSupervisorTask?.cancel()
+        connectionSupervisorTask = nil
+        streamSupervisorTask?.cancel()
+        streamSupervisorTask = nil
+        let conn = connection
+        let strm = stream
+        let connectionStatuses = await conn.status
+        let streamStatuses = await strm.status
+        guard isRunning, !userInitiatedStop, conn === connection, strm === stream else { return }
+        connectionSupervisorTask = Task { [weak self] in
+            await self?.superviseConnection(connectionStatuses, connection: conn)
+        }
+        streamSupervisorTask = Task { [weak self] in
+            await self?.superviseStream(streamStatuses, stream: strm)
+        }
+    }
+
+    /// Rebuilds RTMPConnection + RTMPStream for a clean reconnect so
+    /// RTMPStream's private videoTimestamp/audioTimestamp accumulators and
+    /// chunk-stream headers start cleanly at 0 (avoiding stale pre-disconnect
+    /// A/V offset leaking into the replacement ingest session).
+    private func rebuildTransport() async {
+        connectionSupervisorTask?.cancel()
+        connectionSupervisorTask = nil
+        streamSupervisorTask?.cancel()
+        streamSupervisorTask = nil
+        let freshConnection = makeConnection()
+        let freshStream = RTMPStream(connection: freshConnection)
+        let a = AudioCodecSettings(bitRate: settings.audioBitrate,
+                                   sampleRate: 48_000,
+                                   format: .aac)
+        try? await freshStream.setAudioSettings(a)
+        await freshStream.setVideoInputBufferCounts(1)
+        await freshStream.setBitRateStrategy(networkController)
+        if !encodedInput, let outputSize {
+            let v = await makeVideoSettings(await freshStream.videoSettings, size: outputSize)
+            try? await freshStream.setVideoSettings(v)
+        }
+        connection = freshConnection
+        stream = freshStream
+        // Allow RTMPStream.init's setup task to register with freshConnection
+        // before connect() runs createStream().
+        try? await Task.sleep(for: .milliseconds(5))
     }
 
     /// Establishes (or re-establishes) the live connection: opens the RTMP
@@ -351,6 +384,8 @@ actor RTMPPublisher: Publisher {
         } else {
             hasPublished = true
         }
+        programVideoOriginPTS = nil
+        programAudioOriginAligned = false
         if !streamAttached {
             if !encodedInput { await mixer.addOutput(stream) }
             streamAttached = true
@@ -418,18 +453,19 @@ actor RTMPPublisher: Publisher {
         }
     }
 
-    private func superviseConnection(_ statuses: AsyncStream<RTMPStatus>) async {
+    private func superviseConnection(_ statuses: AsyncStream<RTMPStatus>, connection observed: RTMPConnection) async {
         for await status in statuses {
-            if userInitiatedStop { return }
-            if await connection.connected { continue }
+            if Task.isCancelled || userInitiatedStop || observed !== connection { return }
+            if await observed.connected { continue }
             streamLog.error("RTMP connection dropped (\(status.code, privacy: .public)); reconnecting")
-            await requestRecovery(reason: status.code)
+            launchRecovery(reason: status.code)
+            return
         }
     }
 
     /// A server may retire only the publishing NetStream while leaving the TCP
     /// connection alive. Those events never appear on RTMPConnection.status.
-    private func superviseStream(_ statuses: AsyncStream<RTMPStatus>) async {
+    private func superviseStream(_ statuses: AsyncStream<RTMPStatus>, stream observed: RTMPStream) async {
         // NOTE: publishIdle ("NetStream.Publish.Idle") is deliberately NOT here.
         // It's a benign, resumable "no media for a moment" notice (HaishinKit marks
         // it level "status") — it fires exactly when outbound media goes briefly
@@ -444,10 +480,11 @@ actor RTMPPublisher: Publisher {
             RTMPStream.Code.connectRejected.rawValue
         ]
         for await status in statuses {
-            if userInitiatedStop { return }
+            if Task.isCancelled || userInitiatedStop || observed !== stream { return }
             guard fatalCodes.contains(status.code) || status.level == "error" else { continue }
             streamLog.error("RTMP publisher rejected/stopped (\(status.code, privacy: .public)); recovering")
-            await requestRecovery(reason: status.code)
+            launchRecovery(reason: status.code)
+            return
         }
     }
 
@@ -473,6 +510,9 @@ actor RTMPPublisher: Publisher {
         }
         _ = try? await stream.close()
         _ = try? await connection.close()
+        guard isRunning, !userInitiatedStop else { return }
+        await rebuildTransport()
+        guard isRunning, !userInitiatedStop else { return }
         await reconnect(immediately: immediately)
     }
 
@@ -506,6 +546,8 @@ actor RTMPPublisher: Publisher {
             eventCont.yield(.connecting)
             do {
                 try await connectAndPublish()
+                await attachSupervisors()
+                guard isRunning, !userInitiatedStop else { return }
                 // A reconnect that SUCCEEDS costs ~1s next time; backoff grows only
                 // across consecutive FAILED attempts (catch branch). Escalating on
                 // success turned a burst of (individually recoverable) false recycles
@@ -814,8 +856,19 @@ actor RTMPPublisher: Publisher {
     /// Idempotent — only the first call takes effect.
     func setOutputSize(_ size: CGSize, nativeShortEdge _: Int) async {
         guard !outputSizeConfigured else { return }
+        outputSize = size
+        let v = await makeVideoSettings(await stream.videoSettings, size: size)
+        do {
+            try await stream.setVideoSettings(v)
+            outputSizeConfigured = true
+        } catch {
+            streamLog.error("Video encoder configuration failed: \(String(describing: error), privacy: .public)")
+        }
+    }
+
+    private func makeVideoSettings(_ current: VideoCodecSettings, size: CGSize) async -> VideoCodecSettings {
         let frameRate = encodeFrameRate
-        var v = await stream.videoSettings
+        var v = current
         v.videoSize = size
         v.scalingMode = .letterbox
         // Seed the encoder at the ABR's current (possibly path-clamped) target
@@ -839,12 +892,7 @@ actor RTMPPublisher: Publisher {
         // (makeEncoderSpecification enables EnableLowLatencyRateControl).
         v.isLowLatencyRateControlEnabled = true
         v.allowFrameReordering = false
-        do {
-            try await stream.setVideoSettings(v)
-            outputSizeConfigured = true
-        } catch {
-            streamLog.error("Video encoder configuration failed: \(String(describing: error), privacy: .public)")
-        }
+        return v
     }
 
     func setThermalCeiling(bitRateScale: Double, frameRateCap: Int) async {
@@ -930,6 +978,9 @@ actor RTMPPublisher: Publisher {
         let normalized = timeline.normalize(sb, kind: .video, fallbackDuration: duration)
         telemetry.recordEncoded()
         let admitted = enforceMonotonicVideo(normalized, minStep: duration)
+        if programSourceFrameRate != nil, programVideoOriginPTS == nil {
+            programVideoOriginPTS = admitted.presentationTimeStamp
+        }
         encoderInputClock.record(.video, presentationSeconds: admitted.presentationTimeStamp.seconds)
         await mixer.append(admitted)
     }
@@ -993,8 +1044,30 @@ actor RTMPPublisher: Publisher {
             frameRepeatTask?.cancel()
             frameRepeatTask = nil
             lastVideoBuffer = nil
-            lastVideoBuffer = nil
             await applyAudioMixerSettings()
+        }
+        if programSourceFrameRate != nil, !programAudioOriginAligned {
+            guard let videoOrigin = programVideoOriginPTS else { return }
+            let candidate = timeline.normalize(sb, kind: .program,
+                                               fallbackDuration: CMTime(value: 512, timescale: 48_000))
+            // Both RTMP and SRT muxers independently zero their first video and
+            // audio timestamps. Starting Program audio ahead of the first video
+            // frame's PTS (e.g. from capture holdback) shifts every audible cue
+            // late by that offset. Wait for audio to reach video's origin (±5 ms).
+            guard (candidate.presentationTimeStamp - videoOrigin).seconds >= -0.005 else { return }
+            programAudioOriginAligned = true
+            let now = DispatchTime.now().uptimeNanoseconds
+            lastMediaAt = now
+            lastMicAppendAt = now
+            encoderInputClock.record(.audio, presentationSeconds: candidate.presentationTimeStamp.seconds)
+            #if os(macOS)
+            if let planar = PublisherProgramAudio.planar(candidate) {
+                await mixer.append(planar.buffer, when: planar.when, track: 0)
+                return
+            }
+            #endif
+            await mixer.append(candidate, track: 0)
+            return
         }
         let now = DispatchTime.now().uptimeNanoseconds
         lastMediaAt = now

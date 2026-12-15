@@ -285,11 +285,21 @@ struct WorkspaceAccessibilityProbe: View {
             try require(baseline.contains { $0.role == "AXButton" && $0.label == tab }, "Missing inspector tab \(tab)")
         }
         try primaryControlsFit(baseline)
-        // Verify Video tab exposes On-Screen Preview toggle and returns cleanly to Chat.
+        // Exercise the inspector pages, including the controls below the tab strip.
         _ = try await client(["press", "Video"])
         try await Task.sleep(for: .milliseconds(200))
         let videoTab = try await snapshot("inspector-video-tab")
         try require(videoTab.contains { $0.label == "On-Screen Preview" }, "Video inspector tab did not expose On-Screen Preview toggle")
+        _ = try await client(["press", "Audio"])
+        try await Task.sleep(for: .milliseconds(200))
+        let audioTab = try await snapshot("inspector-audio-tab")
+        try require(audioTab.contains { $0.label == "Isolated Audio" || $0.value == "Isolated Audio" },
+                    "Audio inspector did not expose its track settings")
+        _ = try await client(["press", "Library"])
+        try await Task.sleep(for: .milliseconds(200))
+        let libraryTab = try await snapshot("inspector-library-tab")
+        try require(libraryTab.contains { $0.role == "AXButton" && $0.label == "Refresh" },
+                    "Library inspector did not expose its refresh button")
         _ = try await client(["press", "Chat"])
         try await Task.sleep(for: .milliseconds(200))
         print("PASS: actual native accessibility exposes Scenes panel, Program panel, Studio inspector in order, single PROGRAM screen, toolbar Go Live/Record, and Chat/Video/Audio/Library inspector tabs")

@@ -104,6 +104,7 @@ struct LayerPanelView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .background { StudioPanelGlow() }
         .alert("Rename", isPresented: renamePresented) {
             TextField("Name", text: $draftName)
             Button("Rename") { commitRename() }
@@ -514,7 +515,7 @@ struct LayerPanelView: View {
                 }
                 .help("Point \"\(definition.name)\" at a different camera — every layer using it follows.")
             case .screen:
-                Menu("Relink Screen") {
+                Menu("Relink Screen", systemImage: "display") {
                     ForEach(NSScreen.screens, id: \.streamDisplayID) { screen in
                         Button(screen.localizedName) {
                             if let displayID = screen.streamDisplayID {
@@ -657,7 +658,7 @@ struct LayerPanelView: View {
                 } label: {
                     Label("Group", systemImage: "folder.badge.plus")
                 }
-                .buttonStyle(.borderless)
+                .studioGlassAction()
                 .disabled(!dispatcher.canExecute(.groupLayers(Array(sceneStore.selectedLayerIDs), named: nil, in: nil)))
                 .help("Group the selected layers")
             }
@@ -673,7 +674,7 @@ struct LayerPanelView: View {
             // C01 (issue #76): a camera layer binds an existing registry
             // source (each captures independently through the pool), or
             // the plain system-default camera — the pre-C01 behavior.
-            Menu("Camera") {
+            Menu("Camera", systemImage: "video") {
                 ForEach(sceneStore.sources.filter { $0.payload.isCamera }) { source in
                     Button(source.name) {
                         addSourceLayer(source)
@@ -686,12 +687,12 @@ struct LayerPanelView: View {
                     dispatcher.execute(.addLayer(.camera(CameraSourcePayload()), in: nil))
                 }
             }
-            Button("Application…") { applicationPickerPresented = true }
+            Button("Application…", systemImage: "macwindow") { applicationPickerPresented = true }
             // C02 (issue #77): a screen layer binds an existing registry
             // source (each captures independently), or creates a new one
             // from the display/window/application picker. The plain
             // system-picker entry keeps the pre-C02 default behavior.
-            Menu("Screen") {
+            Menu("Screen", systemImage: "display") {
                 ForEach(sceneStore.sources.filter { $0.payload.isScreen }) { source in
                     Button(source.name) {
                         addSourceLayer(source)
@@ -700,10 +701,10 @@ struct LayerPanelView: View {
                 if sceneStore.sources.contains(where: { $0.payload.isScreen }) {
                     Divider()
                 }
-                Button("New Screen Source…") {
+                Button("New Screen Source…", systemImage: "plus.circle") {
                     screenSourcePickerPresented = true
                 }
-                Button("Screen (System Picker)") {
+                Button("Screen (System Picker)", systemImage: "rectangle.on.rectangle") {
                     dispatcher.execute(.addLayer(.screen(ScreenSourcePayload()), in: nil))
                 }
             }
@@ -712,7 +713,7 @@ struct LayerPanelView: View {
             // source; servers are discovered and registered from the
             // Sources tab (they can't be picked from a static menu —
             // the directory is live).
-            Menu("Syphon") {
+            Menu("Syphon", systemImage: "rectangle.connected.to.line.below") {
                 ForEach(sceneStore.sources.filter { $0.payload.isSyphon }) { source in
                     Button(source.name) {
                         addSourceLayer(source)
@@ -724,11 +725,11 @@ struct LayerPanelView: View {
                 }
             }
             Divider()
-            Button("Image…", action: pickImage)
+            Button("Image…", systemImage: "photo", action: pickImage)
             // A02 (issue #97): a media layer binds a registered media
             // source (each plays independently through the pool), or
             // creates one from a user-picked video file.
-            Menu("Media") {
+            Menu("Media", systemImage: "play.rectangle") {
                 ForEach(sceneStore.sources.filter { $0.payload.isMedia }) { source in
                     Button(source.name) {
                         addSourceLayer(source)
@@ -746,7 +747,7 @@ struct LayerPanelView: View {
             // G06 (issue #113): a PDF layer binds a registered
             // presentation source; decks are imported from the Sources
             // tab (like Syphon servers, the directory is live).
-            Menu("PDF / Slides") {
+            Menu("PDF / Slides", systemImage: "doc.richtext") {
                 ForEach(sceneStore.sources.filter { $0.payload.isPDF }) { source in
                     Button(source.name) {
                         addSourceLayer(source)
@@ -759,29 +760,29 @@ struct LayerPanelView: View {
             }
             // G08 (issue #115): a browser-overlay widget layer — paste a
             // URL or pick a local HTML asset in the inspector.
-            Button("Browser Overlay") {
+            Button("Browser Overlay", systemImage: "globe") {
                 dispatcher.execute(.addLayer(.web(WebSourcePayload()), in: nil))
             }
             Divider()
             // S07: text and shape render now (generated by the compositor).
-            Button("Text") {
+            Button("Text", systemImage: "textformat") {
                 dispatcher.execute(.addLayer(.text(TextSourcePayload(text: "Text")), in: nil))
             }
-            Button("Timer") {
+            Button("Timer", systemImage: "timer") {
                 dispatcher.execute(.addLayer(.text(TextSourcePayload(timer: TimerOverlayConfiguration())), in: nil))
             }
-            Button("Ticker") {
+            Button("Ticker", systemImage: "text.line.first.and.arrowtriangle.forward") {
                 dispatcher.execute(.addLayer(.text(TextSourcePayload(text: "Announcements",
                     ticker: TickerOverlayConfiguration())), in: nil))
             }
-            Button("Shape") {
+            Button("Shape", systemImage: "square.on.circle") {
                 dispatcher.execute(.addLayer(.shape(ShapeSourcePayload()), in: nil))
             }
             Divider()
             // S06: nest another scene as a reusable layer. Cycle/depth
             // validation is the dispatcher's — a rejection surfaces its
             // plain-language reason in the diagnostics strip.
-            Menu("Scene") {
+            Menu("Scene", systemImage: "rectangle.stack") {
                 ForEach(sceneStore.scenes) { scene in
                     Button(scene.name) {
                         dispatcher.execute(.addLayer(.scene(SceneReferencePayload(sceneID: scene.id)), in: nil))
@@ -798,7 +799,8 @@ struct LayerPanelView: View {
         } label: {
             Label("Add Layer", systemImage: "plus")
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .studioGlassAction()
         .fixedSize()
         .help("Add a layer at the front of the scene")
     }

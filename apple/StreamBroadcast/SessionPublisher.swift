@@ -40,6 +40,8 @@ actor SessionPublisher: Publisher {
     private var stream: (any StreamConvertible)?
     private var isRunning = false
     private var programSourceFrameRate: Int?
+    private var programVideoOriginPTS: CMTime?
+    private var programAudioOriginAligned = false
     func configureProgramVideo(sourceFrameRate: Int) {
         programSourceFrameRate = (1...120).contains(sourceFrameRate) ? sourceFrameRate : nil
     }
@@ -278,6 +280,7 @@ actor SessionPublisher: Publisher {
         if !encodedInput { await mixer.addOutput(stream) }
         if encodedInput, let srt = stream as? SRTStream { await srt.setExpectedMedias([.video, .audio]) }
         encodedNeedsKeyframe = true; encodedAudioReady = false
+        programVideoOriginPTS = nil; programAudioOriginAligned = false
         self.session = session
         self.stream = stream
 
@@ -748,6 +751,9 @@ actor SessionPublisher: Publisher {
         let normalized = timeline.normalize(sb, kind: .video, fallbackDuration: duration)
         telemetry.recordEncoded()
         let admitted = enforceMonotonicVideo(normalized, minStep: duration)
+        if programSourceFrameRate != nil, programVideoOriginPTS == nil {
+            programVideoOriginPTS = admitted.presentationTimeStamp
+        }
         encoderInputClock.record(.video, presentationSeconds: admitted.presentationTimeStamp.seconds)
         await mixer.append(admitted)
     }
@@ -806,8 +812,29 @@ actor SessionPublisher: Publisher {
             frameRepeatTask?.cancel()
             frameRepeatTask = nil
             lastVideoBuffer = nil
-            lastVideoBuffer = nil
             await applyAudioMixerSettings()
+        }
+        if programSourceFrameRate != nil, !programAudioOriginAligned {
+            guard let videoOrigin = programVideoOriginPTS else { return }
+            let candidate = timeline.normalize(sb, kind: .program,
+                                               fallbackDuration: CMTime(value: 512, timescale: 48_000))
+            // TSWriter independently zeroes its first video and audio timestamps.
+            // Starting Program audio ahead of the first video frame's PTS (e.g.
+            // from capture holdback) shifts every audible cue late by that offset.
+            guard (candidate.presentationTimeStamp - videoOrigin).seconds >= -0.005 else { return }
+            programAudioOriginAligned = true
+            let now = DispatchTime.now().uptimeNanoseconds
+            lastMediaAt = now
+            lastMicAppendAt = now
+            encoderInputClock.record(.audio, presentationSeconds: candidate.presentationTimeStamp.seconds)
+            #if os(macOS)
+            if let planar = PublisherProgramAudio.planar(candidate) {
+                await mixer.append(planar.buffer, when: planar.when, track: 0)
+                return
+            }
+            #endif
+            await mixer.append(candidate, track: 0)
+            return
         }
         let now = DispatchTime.now().uptimeNanoseconds
         lastMediaAt = now
@@ -912,6 +939,13 @@ actor SessionPublisher: Publisher {
         }
         isRunning = false
         if let stream { await mixer.removeOutput(stream) }
+        if transport == .srt, session != nil {
+            // SRTStream writes TS packets asynchronously through writer.output
+            // and SRTSocket.outputs before srt_sendmsg(). Give final EOS/AAC
+            // packets a short bounded window to reach the wire before close()
+            // clears TSWriter and closes the SRT socket.
+            try? await Task.sleep(for: .milliseconds(120))
+        }
         try? await session?.close()
         session = nil
         stream = nil

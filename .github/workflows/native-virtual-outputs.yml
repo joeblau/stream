@@ -16,12 +16,12 @@ permissions:
 
 jobs:
   native-contracts:
-    runs-on: [self-hosted, macOS, "${{ matrix.os }}"]
+    runs-on: [self-hosted, macOS, ARM64, "${{ matrix.os }}"]
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-26-intel, macos-26]
+        os: [macos-26]
     steps:
       - uses: actions/checkout@v4
       - name: Test actual CMIO classes without installation

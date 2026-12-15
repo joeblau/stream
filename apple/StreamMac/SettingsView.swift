@@ -227,7 +227,7 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var videoSection: some View {
-        SettingsSection("Canvas",
+        SettingsSection("Canvas", systemImage: "rectangle.dashed",
                         footer: footer("Every source is fit into this canvas. A camera or screen that changes size never resizes your program.",
                                        effectNote(.immediateOrStaged))) {
             Picker("Size", selection: Binding(
@@ -298,7 +298,7 @@ struct SettingsView: View {
             }
         }
 
-        SettingsSection("Encoding",
+        SettingsSection("Encoding", systemImage: "film",
                         footer: footer("The bitrate is a ceiling. Stream lowers it by itself when your connection is congested.",
                                        session.draft.effectiveVideoCodec == .hevc
                                            ? "HEVC needs about 40% less bitrate, but only SRT and enhanced RTMP ingests accept it. Restream requires H.264."
@@ -330,12 +330,12 @@ struct SettingsView: View {
     /// and add exclusions; it can never REMOVE a default exclusion.
     @ViewBuilder
     private var capturePrivacySection: some View {
-        SettingsSection("New Screen Captures",
+        SettingsSection("New Screen Captures", systemImage: "display",
                         footer: "The starting point for every screen source. A source can change these for itself in Sources › Screen Sharing.") {
             Toggle("Show Cursor", isOn: $session.draft.captureShowsCursor)
             Toggle("Include App Audio", isOn: $session.draft.captureIncludesAudio)
         }
-        SettingsSection("Always Hidden",
+        SettingsSection("Always Hidden", systemImage: "eye.slash",
                         footer: "These apps are left out of every display capture. Stream's own windows are always left out, so the studio never captures itself. A source chosen through the macOS content picker is managed by macOS and can't hide apps; pin it in Sources › Screen Sharing for full control.") {
             if session.draft.captureExcludedBundleIDs.isEmpty {
                 SettingsEmptyRow("No apps are hidden.")
@@ -345,6 +345,7 @@ struct SettingsView: View {
                     Button("Remove") {
                         session.draft.captureExcludedBundleIDs.removeAll { $0 == bundleID }
                     }
+                    .studioGlassAction()
                     .help("Stop hiding this app")
                     .accessibilityLabel("Stop hiding \(RunningAppList.name(for: bundleID))")
                 } label: {
@@ -367,6 +368,8 @@ struct SettingsView: View {
                         }
                     }
                 }
+                .menuStyle(.button)
+                .studioGlassAction()
                 .fixedSize()
             }
         }
@@ -376,7 +379,7 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var audioSection: some View {
-        SettingsSection("Microphone",
+        SettingsSection("Microphone", systemImage: "mic",
                         footer: footer("Volume and Voice Polish change as you move them, even while live.",
                                        session.isOutputActive
                                            ? "An output is running, so a different microphone starts with the next session."
@@ -457,7 +460,7 @@ struct SettingsView: View {
     /// device that is also an enabled input is flagged as a feedback risk.
     @ViewBuilder
     private var monitoringBlock: some View {
-        SettingsSection("Headphone Monitoring",
+        SettingsSection("Headphone Monitoring", systemImage: "headphones",
                         footer: "You hear the monitor mix while the preview, a stream or a recording is running. Its level is the mixer's Monitor fader; soloing a channel plays it on this output only.") {
             Toggle("Monitor in Headphones", isOn: Binding(
                 get: { session.activeSettings.monitoringEnabled },
@@ -525,7 +528,7 @@ struct SettingsView: View {
         }
         let issues = controller.feedbackDiagnostics.routeIssues
         if !issues.isEmpty {
-            SettingsSection("Feedback Risks") {
+            SettingsSection("Feedback Risks", systemImage: "exclamationmark.triangle") {
                 ForEach(issues) { issue in
                     LabeledContent {
                         Button(repairTitle(for: issue.repair)) {
@@ -595,7 +598,7 @@ struct SettingsView: View {
                 && !connected.contains(where: { $0.uniqueID == selection.deviceUID })
         }
         if !listed.isEmpty || !missing.isEmpty {
-            SettingsSection("Additional Inputs",
+            SettingsSection("Additional Inputs", systemImage: "plus.circle",
                             footer: "Each input you turn on gets its own mixer channel, right away.") {
                 ForEach(listed, id: \.uniqueID) { device in
                     additionalInputRow(
@@ -702,7 +705,7 @@ struct SettingsView: View {
     /// pinned comment looks.
     @ViewBuilder
     private var commentsSection: some View {
-        SettingsSection("Accounts",
+        SettingsSection("Accounts", systemImage: "person.2",
                         footer: "Connect the accounts whose chat you want in the studio. Restream brings in every channel it relays.") {
             if let reader = workspace.runtime.chat.directChat {
                 CommentAccountConnections(manager: reader)
@@ -712,7 +715,7 @@ struct SettingsView: View {
                 SettingsBrandIcon(service: "Restream")
             }
         }
-        SettingsSection("On Program") {
+        SettingsSection("On Program", systemImage: "pin") {
             SettingsLink("Pinned Comment", subtitle: "The look of a comment pinned over Program.",
                          systemImage: "pin.fill", tint: .red, value: CommentPage.presentation)
         }
@@ -740,21 +743,18 @@ struct SettingsView: View {
             HStack(spacing: 10) {
                 switch status {
                 case .granted:
-                    Label {
-                        Text("Allowed").foregroundStyle(.studioSecondary)
-                    } icon: {
-                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-                    }
+                    StudioStatusPill(title: "Allowed", color: .green)
                 case .needsRequest:
                     Button("Allow…") { Task { await permissions.request(kind) } }
                 case .denied:
-                    Text("Not Allowed").foregroundStyle(.studioSecondary)
+                    StudioStatusPill(title: "Not Allowed", color: .orange)
                     Button("Open System Settings…") { permissions.openSystemSettings(for: kind) }
                 case .unavailable:
-                    Text("Unavailable").foregroundStyle(.studioSecondary)
+                    StudioStatusPill(title: "Unavailable", color: .secondary)
                     Button("Check Again") { Task { await permissions.probeScreenAccess() } }
                 }
             }
+            .studioGlassAction()
         } label: {
             SettingsRowLabel(title: kind.title, systemImage: kind.symbolName, tint: permissionTint(kind))
         }
@@ -772,19 +772,20 @@ struct SettingsView: View {
 
     @ViewBuilder
     private var applicationSection: some View {
-        SettingsSection("Permissions",
+        SettingsSection("Permissions", systemImage: "hand.raised",
                         footer: "macOS asks before Stream can use your camera, microphone or screen. Change your answers in System Settings › Privacy & Security.") {
             permissionRow(.camera)
             permissionRow(.microphone)
             permissionRow(.screenCapture)
         }
-        SettingsSection("Appearance",
+        SettingsSection("Appearance", systemImage: "circle.lefthalf.filled",
                         footer: "Stream also follows Increase Contrast and Reduce Motion in System Settings › Accessibility.") {
             StudioInterfacePreferences()
         }
-        SettingsSection("Studio Window") {
+        SettingsSection("Studio Window", systemImage: "macwindow") {
             LabeledContent {
                 Button("Restore Defaults", action: onResetLayout)
+                    .studioGlassAction()
             } label: {
                 SettingsRowLabel(title: "Panel Layout",
                                  subtitle: "Show the scenes, chat and stream stats again.")
@@ -823,7 +824,7 @@ struct SettingsView: View {
     /// ramped duck automation, never a capture restart or clock re-anchor.
     @ViewBuilder
     private var avSyncBlock: some View {
-        SettingsSection("Audio",
+        SettingsSection("Audio", systemImage: "waveform",
                         footer: "Delay a source that arrives early so it lines up with the rest. A camera's picture usually arrives after its sound, so delaying the microphone is the common fix. Up to \(Int(AVSyncDelay.maxAudioDelayMs)) ms, applied as you move the slider.") {
             audioDelayRow(title: "Microphone", channel: .microphone(deviceUID: nil))
             ForEach(session.activeSettings.audioInputs.filter(\.isEnabled), id: \.deviceUID) { selection in
@@ -837,7 +838,7 @@ struct SettingsView: View {
             return false
         }
         if !videoSources.isEmpty {
-            SettingsSection("Video") {
+            SettingsSection("Video", systemImage: "film") {
                 ForEach(videoSources, id: \.id) { source in
                     videoDelayRow(source: source)
                 }
@@ -884,7 +885,7 @@ struct SettingsView: View {
                 .task { await pollDuckState() }
         }
         if ducking.isEnabled {
-            SettingsSection("Response") {
+            SettingsSection("Response", systemImage: "slider.horizontal.3") {
                 duckingSlider(title: "Threshold", keyPath: \.thresholdDb,
                               range: DuckingSettings.thresholdDbRange, step: 1,
                               format: { "\(Int($0.rounded())) dB" })
@@ -901,7 +902,7 @@ struct SettingsView: View {
                               range: 10...3_000, step: 50,
                               format: { "\(Int($0.rounded())) ms" })
             }
-            SettingsSection("Listen For Speech On",
+            SettingsSection("Listen For Speech On", systemImage: "mic",
                             footer: "Music lowers while any of these is louder than the threshold.") {
                 sidechainToggle(title: "Microphone", channel: .microphone(deviceUID: nil))
                 ForEach(session.activeSettings.audioInputs.filter(\.isEnabled), id: \.deviceUID) { selection in
@@ -909,7 +910,7 @@ struct SettingsView: View {
                                     channel: .microphone(deviceUID: selection.deviceUID))
                 }
             }
-            SettingsSection("Lower the Volume Of") {
+            SettingsSection("Lower the Volume Of", systemImage: "speaker.wave.1") {
                 let targets = duckTargetCandidates
                 if targets.isEmpty {
                     SettingsEmptyRow("Add a music playlist, a media source or an app's audio to lower it here.")

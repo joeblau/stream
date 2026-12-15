@@ -77,7 +77,7 @@ struct SceneBrowserView: View {
                 let width = max(0, geometry.size.width - 24)
                 let columnCount = gridMode ? max(1, Int((width + 10) / 142)) : 1
                 let cardWidth = (width - 10 * CGFloat(columnCount - 1)) / CGFloat(columnCount)
-                sceneContent(itemHeight: gridMode ? cardWidth * 9 / 16 : 42)
+                sceneContent(itemHeight: gridMode ? cardWidth * 9 / 16 : 48)
                     .animation(reduceMotion ? nil : .snappy(duration: 0.38, extraBounce: 0), value: gridMode)
                     .onChange(of: columnCount, initial: true) { _, count in
                         gridColumnCount = count
@@ -104,21 +104,19 @@ struct SceneBrowserView: View {
 
     private var header: some View {
         HStack {
-            Text("Scenes")
-                .studioTextStyle(.headline)
-                .accessibilityAddTraits(.isHeader)
+            StudioSectionHeading(title: "Scenes", systemImage: "rectangle.stack")
             Spacer()
             HStack(spacing: 0) {
                 modeButton(grid: false)
                 modeButton(grid: true)
             }
             .padding(2)
-            .studioInteractiveGlass(in: Capsule())
+            .background { StudioGlassBackdrop(shape: Capsule()) }
             .accessibilityElement(children: .contain)
             .accessibilityLabel("Browser mode")
         }
-        .padding(.horizontal, 12)
-        .frame(height: StudioChromeMetrics.columnHeaderHeight)
+        .padding(.horizontal, StudioChromeMetrics.sectionInset)
+        .frame(minHeight: StudioChromeMetrics.columnHeaderHeight)
     }
 
     private func modeButton(grid: Bool) -> some View {
@@ -130,20 +128,13 @@ struct SceneBrowserView: View {
             }
         } label: {
             Image(systemName: grid ? "square.grid.2x2" : "list.bullet")
-                .frame(width: 32, height: 24)
-                .background {
-                    if selected {
-                        Capsule()
-                            .fill(Color.primary.opacity(0.15))
-                            .matchedGeometryEffect(id: "selectedMode", in: browserModeSelection)
-                    }
-                }
-                .contentShape(Capsule())
+                .frame(width: 36, height: 26)
+                .studioSegment(selected: selected, in: browserModeSelection)
         }
         .buttonStyle(.plain)
         .focused($focusedModeGrid, equals: grid)
         .focusEffectDisabled(true)
-        .studioKeyboardFocusRing(isFocused: focusedModeGrid == grid, cornerRadius: 12)
+        .studioKeyboardFocusRing(isFocused: focusedModeGrid == grid, cornerRadius: 13, onAccent: selected)
         .accessibilityLabel(title)
         .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
         .help(title)
@@ -167,11 +158,9 @@ struct SceneBrowserView: View {
             }
         }
         .studioTextStyle(.callout)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(.quaternary, in: Capsule())
+        .studioGlassField()
         .padding(.horizontal, 12)
-        .padding(.bottom, 8)
+        .padding(.top, 4)
     }
 
     private func folderHeader(_ folder: SceneFolder, memberCount: Int) -> some View {
@@ -190,13 +179,16 @@ struct SceneBrowserView: View {
             .accessibilityLabel("\(folder.isCollapsed ? "Expand" : "Collapse") scene folder \(folder.name)")
             .accessibilityValue(folder.isCollapsed ? "Collapsed" : "Expanded")
             Image(systemName: "folder.fill")
-                .foregroundStyle(.studioSecondary)
+                .foregroundStyle(Color.accentColor)
             Text(folder.name)
                 .studioTextStyle(.callout, weight: .semibold)
                 .lineLimit(1)
             Text("\(memberCount)")
                 .studioTextStyle(.caption)
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(.studioSecondary)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Color.primary.opacity(0.07), in: Capsule())
             Spacer()
         }
         .padding(.vertical, 4)
@@ -264,14 +256,14 @@ struct SceneBrowserView: View {
                     ForEach(gridSections) { section in
                         switch section {
                         case .scenes(let scenes):
-                            LazyVGrid(columns: columns, spacing: gridMode ? 10 : 2) {
+                            LazyVGrid(columns: columns, spacing: gridMode ? 12 : 6) {
                                 ForEach(scenes) { sceneItem($0, height: itemHeight) }
                             }
                         case .folder(let folder, let members):
                             VStack(alignment: .leading, spacing: 6) {
                                 folderHeader(folder, memberCount: members.count)
                                 if !folder.isCollapsed {
-                                    LazyVGrid(columns: columns, spacing: gridMode ? 10 : 2) {
+                                    LazyVGrid(columns: columns, spacing: gridMode ? 12 : 6) {
                                         ForEach(members) { sceneItem($0, height: itemHeight) }
                                     }
                                 }
@@ -279,13 +271,21 @@ struct SceneBrowserView: View {
                         }
                     }
                 } else {
-                    LazyVGrid(columns: columns, spacing: gridMode ? 10 : 2) {
+                    LazyVGrid(columns: columns, spacing: gridMode ? 12 : 6) {
                         ForEach(filteredScenes) { sceneItem($0, height: itemHeight) }
                     }
                 }
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .overlay {
+            if !searchText.isEmpty, filteredScenes.isEmpty {
+                StudioEmptyState(title: "No matching scenes", systemImage: "magnifyingglass",
+                                 detail: "Try a different scene name.") {
+                    Button("Clear Search") { searchText = "" }.studioGlassAction()
+                }
+            }
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(gridMode ? "Scene thumbnails" : "Scene list")
@@ -295,28 +295,29 @@ struct SceneBrowserView: View {
     private func sceneItem(_ scene: Scene, height: CGFloat) -> some View {
         let expanded = expandedScenes.contains(scene.id)
         let currentScene = previewProgram.stagedScene?.id == scene.id ? previewProgram.stagedScene ?? scene : scene
-        return VStack(alignment: .leading, spacing: 4) {
+        return VStack(alignment: .leading, spacing: 6) {
             scenePreview(scene, height: height)
                 .overlay(alignment: gridMode ? .bottomTrailing : .trailing) {
                     Button {
                         toggleExpanded(scene.id)
                     } label: {
                         Image(systemName: "chevron.down")
+                            .studioTextStyle(.caption, weight: .bold)
                             .rotationEffect(.degrees(expanded ? 180 : 0))
-                            .frame(width: 24, height: 24)
+                            .frame(width: 26, height: 26)
                             .studioInteractiveGlass(in: Circle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("\(expanded ? "Collapse" : "Expand") \(scene.name)")
-                    .padding(5)
+                    .padding(7)
                 }
             if expanded {
                 SceneDisclosureDetails(scene: currentScene, importImage: importImage) {
                     sceneContextMenu(scene)
                     Divider()
-                    Button("Layer Editor…", action: openLayerEditor)
+                    Button("Layer Editor…", systemImage: "square.3.layers.3d", action: openLayerEditor)
                         .disabled(previewProgram.stagedScene?.id != scene.id)
-                    Button("Properties…", action: openProperties)
+                    Button("Properties…", systemImage: "slider.horizontal.3", action: openProperties)
                         .disabled(previewProgram.stagedScene?.id != scene.id)
                 }
             }
@@ -326,7 +327,8 @@ struct SceneBrowserView: View {
     private func scenePreview(_ scene: Scene, height: CGFloat) -> some View {
         let folderID = sceneStore.sceneMembership[scene.id]
         let isSelected = sceneStore.selectedID == scene.id
-        let cardShape = RoundedRectangle(cornerRadius: StudioChromeMetrics.cardRadius, style: .continuous)
+        let radius = gridMode ? StudioChromeMetrics.sectionRadius : StudioChromeMetrics.cardRadius
+        let cardShape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         return SceneSelectionButton(name: scene.name, isSelected: isSelected,
                                     status: sceneAccessibilityStatus(scene), action: {
             dispatcher.execute(.selectScene(scene.id))
@@ -337,38 +339,49 @@ struct SceneBrowserView: View {
                 .overlay {
                     GeometryReader { geometry in
                         let size = geometry.size
-                        let thumbnailSize = gridMode ? size : CGSize(width: 56, height: 32)
+                        let thumbnailSize = gridMode ? size : CGSize(width: 60, height: 34)
                         let thumbnailShape = RoundedRectangle(
-                            cornerRadius: gridMode ? StudioChromeMetrics.cardRadius : 4, style: .continuous)
+                            cornerRadius: gridMode ? radius : 7, style: .continuous)
                         Color.black
                             .overlay { thumbnailContent(for: scene, mode: .fill) }
+                            .overlay(alignment: .bottom) {
+                                if gridMode {
+                                    LinearGradient(colors: [.clear, .black.opacity(0.85)],
+                                                   startPoint: .top, endPoint: .bottom)
+                                        .frame(height: min(58, size.height))
+                                }
+                            }
                             .frame(width: thumbnailSize.width, height: thumbnailSize.height)
                             .clipShape(thumbnailShape)
                             .offset(x: gridMode ? 0 : 6, y: (size.height - thumbnailSize.height) / 2)
                     }
                 }
-                .overlay(alignment: gridMode ? .top : .leading) {
+                .overlay(alignment: gridMode ? .bottomLeading : .leading) {
                     HStack(spacing: 4) {
                         if sceneStore.isLocked(scene.id) { Image(systemName: "lock.fill") }
                         Text(scene.name).lineLimit(1)
                     }
-                    .studioTextStyle(.callout, weight: isSelected ? .semibold : .regular)
-                    .padding(.horizontal, gridMode ? 10 : 0)
-                    .padding(.vertical, gridMode ? 3 : 0)
-                    .background {
-                        if gridMode { StudioGlassBackdrop(shape: Capsule()) }
-                    }
-                    .padding(.leading, gridMode ? 0 : 70)
-                    .padding(.trailing, gridMode ? 0 : 36)
-                    .padding(.top, gridMode ? 6 : 0)
+                    .studioTextStyle(.callout, weight: isSelected || gridMode ? .semibold : .regular)
+                    .foregroundStyle(gridMode ? Color.white : Color.primary)
+                    .frame(minHeight: gridMode ? 40 : 0)
+                    .padding(.leading, gridMode ? 12 : 76)
+                    .padding(.trailing, 40)
                 }
-                .background(cardShape.fill(!gridMode && isSelected ? Color.primary.opacity(0.15) : .clear))
-                .overlay { cardShape.strokeBorder(gridMode && isSelected ? Color.accentColor : .clear, lineWidth: 1.5) }
-                .contentShape(Rectangle())
+                .background {
+                    if !gridMode {
+                        StudioCardSurface(tint: isSelected ? Color.accentColor.opacity(0.14) : .clear, radius: radius)
+                    }
+                }
+                .overlay {
+                    if isSelected {
+                        cardShape.strokeBorder(Color.accentColor, lineWidth: gridMode ? 2.5 : 1.5)
+                    }
+                }
+                .contentShape(cardShape)
         }
         .focused($focusedSceneID, equals: scene.id)
         .focusEffectDisabled(true)
-        .studioKeyboardFocusRing(isFocused: focusedSceneID == scene.id, cornerRadius: StudioChromeMetrics.cardRadius)
+        .studioKeyboardFocusRing(isFocused: focusedSceneID == scene.id, cornerRadius: radius, onAccent: isSelected)
         .accessibilityActions {
             sceneReorderingActions(scene)
             Button(expandedScenes.contains(scene.id) ? "Collapse layers for \(scene.name)" : "Expand layers for \(scene.name)") {
@@ -383,7 +396,7 @@ struct SceneBrowserView: View {
                     targetSceneID: scene.id,
                     folderID: folderID,
                     siblings: siblings(inFolder: folderID),
-                    rowHeight: gridMode ? 86 : 42,
+                    rowHeight: height,
                     dispatcher: dispatcher))
         .contextMenu { sceneContextMenu(scene) }
     }
@@ -431,23 +444,23 @@ struct SceneBrowserView: View {
     @ViewBuilder
     private func sceneContextMenu(_ scene: Scene) -> some View {
         let locked = sceneStore.isLocked(scene.id)
-        Button("Rename…") {
+        Button("Rename…", systemImage: "pencil") {
             beginRename(.scene(scene))
         }
         .disabled(locked)
-        Button("Duplicate") {
+        Button("Duplicate", systemImage: "plus.square.on.square") {
             dispatcher.execute(.duplicateScene(scene.id))
         }
-        Button(locked ? "Unlock" : "Lock") {
+        Button(locked ? "Unlock" : "Lock", systemImage: locked ? "lock.open" : "lock") {
             dispatcher.execute(.setSceneLocked(scene.id, locked: !locked))
         }
         Divider()
-        Button("Move Earlier") { moveScene(scene.id, direction: .earlier) }
+        Button("Move Earlier", systemImage: "arrow.up") { moveScene(scene.id, direction: .earlier) }
             .disabled(!canMoveScene(scene.id, direction: .earlier))
-        Button("Move Later") { moveScene(scene.id, direction: .later) }
+        Button("Move Later", systemImage: "arrow.down") { moveScene(scene.id, direction: .later) }
             .disabled(!canMoveScene(scene.id, direction: .later))
         Divider()
-        Menu("Move to Folder") {
+        Menu("Move to Folder", systemImage: "folder") {
             ForEach(sceneStore.folders) { folder in
                 Button(folder.name) {
                     dispatcher.execute(.moveScene(scene.id, toFolder: folder.id, before: nil))
@@ -457,7 +470,7 @@ struct SceneBrowserView: View {
             if !sceneStore.folders.isEmpty {
                 Divider()
             }
-            Button("New Folder") {
+            Button("New Folder", systemImage: "folder.badge.plus") {
                 dispatcher.execute(.addSceneFolder(named: nil))
                 if let folder = sceneStore.folders.last {
                     dispatcher.execute(.moveScene(scene.id, toFolder: folder.id, before: nil))
@@ -466,13 +479,13 @@ struct SceneBrowserView: View {
         }
         .disabled(locked)
         if sceneStore.sceneMembership[scene.id] != nil {
-            Button("Remove from Folder") {
+            Button("Remove from Folder", systemImage: "folder.badge.minus") {
                 dispatcher.execute(.moveScene(scene.id, toFolder: nil, before: nil))
             }
             .disabled(locked)
         }
         Divider()
-        Button("Delete", role: .destructive) {
+        Button("Delete", systemImage: "trash", role: .destructive) {
             dispatcher.execute(.deleteScene(scene.id))
         }
         .disabled(sceneStore.scenes.count <= 1 || locked)
@@ -480,15 +493,15 @@ struct SceneBrowserView: View {
 
     @ViewBuilder
     private func folderContextMenu(_ folder: SceneFolder) -> some View {
-        Button("Rename Folder…") {
+        Button("Rename Folder…", systemImage: "pencil") {
             beginRename(.folder(folder))
         }
-        Button(folder.isCollapsed ? "Expand" : "Collapse") {
+        Button(folder.isCollapsed ? "Expand" : "Collapse", systemImage: folder.isCollapsed ? "chevron.down" : "chevron.up") {
             dispatcher.execute(.setSceneFolderCollapsed(folder.id,
                                                         collapsed: !folder.isCollapsed))
         }
         Divider()
-        Button("Delete Folder (Scenes Are Kept)", role: .destructive) {
+        Button("Delete Folder (Scenes Are Kept)", systemImage: "trash", role: .destructive) {
             dispatcher.execute(.deleteSceneFolder(folder.id))
         }
     }

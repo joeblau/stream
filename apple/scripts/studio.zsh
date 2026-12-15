@@ -2,6 +2,11 @@
 
 set -euo pipefail
 
+if [[ "$(uname -m)" != "arm64" ]]; then
+    print -u2 "Stream Studio requires Apple Silicon (arm64); Intel (x86_64) is not supported (detected $(uname -m))."
+    exit 1
+fi
+
 # Resolve app paths relative to this script, including when called from the repo root.
 cd "${0:A:h:h}"
 
@@ -39,11 +44,11 @@ xcodebuild \
     -project Stream.xcodeproj \
     -scheme Studio \
     -configuration "${STREAM_CONFIGURATION}" \
-    -destination "platform=macOS,arch=$(uname -m)" \
+    -destination "platform=macOS,arch=arm64" \
     -derivedDataPath "${STREAM_DERIVED_DATA_PATH}" \
     -skipPackagePluginValidation \
     -allowProvisioningUpdates \
-    ARCHS="$(uname -m)" \
+    ARCHS="arm64" \
     ONLY_ACTIVE_ARCH=YES \
     "${restream_build_settings[@]}" \
     CODE_SIGN_IDENTITY="Apple Development" \

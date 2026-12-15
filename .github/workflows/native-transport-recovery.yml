@@ -30,8 +30,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-26, macos-26-intel]
-    runs-on: [self-hosted, macOS, "${{ matrix.runner }}"]
+        runner: [macos-26]
+    runs-on: [self-hosted, macOS, ARM64, "${{ matrix.runner }}"]
     timeout-minutes: 30
     defaults:
       run:

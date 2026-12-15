@@ -13,7 +13,8 @@ import SwiftUI
 //   SettingsValueRow     a label with a read-only value
 //   SettingsSliderRow    a label with a slider and its value
 //   SettingsStepperRow   a label with a stepper and its value
-//   InspectorForm        the same grouped rows in a narrow column
+//   InspectorForm        scrolling cards for the narrow inspector
+//   InspectorSection     one group of inspector controls
 //   SettingsNotice       an inline status line (info, success, warning, error)
 //   SettingsEmptyRow     the placeholder row of an empty list
 
@@ -25,7 +26,7 @@ enum StudioSettingsMetrics {
     /// The glyph tile beside a row or a sidebar entry.
     static let rowTile: CGFloat = 22
     /// The glyph tile that opens a group.
-    static let headerTile: CGFloat = 52
+    static let headerTile: CGFloat = 44
 }
 
 /// The rounded color tile behind a settings glyph, as in System Settings.
@@ -35,11 +36,13 @@ struct SettingsIconTile: View {
     var size: CGFloat = StudioSettingsMetrics.rowTile
 
     var body: some View {
+        let tile = RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
         Image(systemName: systemImage)
             .font(.system(size: size * 0.52, weight: .semibold))
             .foregroundStyle(.white)
             .frame(width: size, height: size)
-            .background(tint.gradient, in: RoundedRectangle(cornerRadius: size * 0.24, style: .continuous))
+            .background(tint.gradient, in: tile)
+            .overlay { tile.strokeBorder(.white.opacity(0.22), lineWidth: 0.75) }
             .accessibilityHidden(true)
     }
 }
@@ -68,6 +71,9 @@ struct SettingsForm<Content: View>: View {
     var body: some View {
         Form(content: content)
             .formStyle(.grouped)
+            .buttonBorderShape(.capsule)
+            .scrollContentBackground(.hidden)
+            .background { StudioPanelGlow() }
             .contentMargins(.horizontal, max(0, (width - StudioSettingsMetrics.readableWidth) / 2),
                             for: .scrollContent)
             .background {
@@ -135,22 +141,56 @@ struct SettingsPaneHeader: View {
 
     var body: some View {
         Section {
-            VStack(spacing: 6) {
-                SettingsIconTile(systemImage: systemImage, tint: tint, size: StudioSettingsMetrics.headerTile)
-                    .padding(.bottom, 2)
-                Text(title)
-                    .studioTextStyle(.title2, weight: .bold)
-                Text(summary)
-                    .studioTextStyle(.body)
-                    .foregroundStyle(.studioSecondary)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 14) {
+                StudioSymbolTile(systemImage: systemImage, tint: tint)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title).studioTextStyle(.title2, weight: .bold)
+                    Text(summary)
+                        .studioTextStyle(.callout)
+                        .foregroundStyle(.studioSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 6)
             .accessibilityElement(children: .combine)
             .accessibilityAddTraits(.isHeader)
         }
+    }
+}
+
+struct StudioSymbolTile: View {
+    let systemImage: String
+    var tint: Color = .accentColor
+
+    var body: some View {
+        Image(systemName: systemImage)
+            .font(.system(size: 21, weight: .medium))
+            .foregroundStyle(tint)
+            .frame(width: StudioSettingsMetrics.headerTile, height: StudioSettingsMetrics.headerTile)
+            .background { StudioGlassBackdrop(shape: RoundedRectangle(cornerRadius: 15, style: .continuous)) }
+            .accessibilityHidden(true)
+    }
+}
+
+struct StudioSheetHeader: View {
+    let title: String
+    let systemImage: String
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        HStack(spacing: 12) {
+            StudioSymbolTile(systemImage: systemImage)
+            Text(title)
+                .studioTextStyle(.title3, weight: .bold)
+                .lineLimit(2)
+                .accessibilityAddTraits(.isHeader)
+            Spacer()
+            Button("Cancel") { dismiss() }
+                .keyboardShortcut(.cancelAction)
+                .studioGlassAction()
+        }
+        .padding(16)
     }
 }
 
@@ -159,11 +199,13 @@ struct SettingsPaneHeader: View {
 /// header and footer typography; this restores it at the chosen text size.
 struct SettingsSection<Content: View>: View {
     private let title: String?
+    private let systemImage: String?
     private let footer: String?
     private let content: Content
 
-    init(_ title: String? = nil, footer: String? = nil, @ViewBuilder content: () -> Content) {
+    init(_ title: String? = nil, systemImage: String? = nil, footer: String? = nil, @ViewBuilder content: () -> Content) {
         self.title = title
+        self.systemImage = systemImage
         self.footer = footer
         self.content = content()
     }
@@ -172,7 +214,11 @@ struct SettingsSection<Content: View>: View {
         Section {
             content
         } header: {
-            if let title { Text(title).settingsSectionHeader() }
+            if let title, let systemImage {
+                StudioSectionHeading(title: title, systemImage: systemImage)
+            } else if let title {
+                Text(title).settingsSectionHeader()
+            }
         } footer: {
             if let footer { Text(footer).settingsSectionFooter() }
         }
@@ -190,8 +236,8 @@ struct SettingsRowLabel: View {
     var body: some View {
         HStack(spacing: 10) {
             if let systemImage { SettingsIconTile(systemImage: systemImage, tint: tint) }
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title).studioTextStyle(.body, weight: subtitle == nil ? .regular : .medium)
                 if let subtitle {
                     Text(subtitle)
                         .studioTextStyle(.callout)
@@ -265,7 +311,7 @@ struct SettingsDrillInRow: View {
             HStack(spacing: 10) {
                 Text(title)
                 Spacer(minLength: 8)
-                if isConnected { Text("Connected").foregroundStyle(.studioSecondary) }
+                if isConnected { StudioStatusPill(title: "Connected", color: .green) }
                 Image(systemName: "chevron.right")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.tertiary)
@@ -448,17 +494,128 @@ struct SettingsStepperRow: View {
     }
 }
 
-/// The grouped form of a narrow column, such as the studio window's
-/// inspector. It is the same sections and rows as a settings page, drawn on
-/// the column's own material instead of a page background.
+/// Keep the scrollbar at the edge of the pane and let long sections grow
+/// vertically, even with the largest interface text setting.
 struct InspectorForm<Content: View>: View {
     @ViewBuilder var content: () -> Content
 
     var body: some View {
-        Form(content: content)
-            .formStyle(.grouped)
-            .scrollContentBackground(.hidden)
-            .contentMargins(.top, 0, for: .scrollContent)
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: StudioChromeMetrics.sectionSpacing, content: content)
+                .padding(.horizontal, StudioChromeMetrics.sectionInset)
+                .padding(.top, 4)
+                .padding(.bottom, 16)
+        }
+        .toggleStyle(.switch)
+        .labeledContentStyle(InspectorRowStyle())
+        .buttonBorderShape(.capsule)
+        .studioTextStyle(.callout)
+    }
+}
+
+/// Keep picker values, switches and steppers on the same trailing edge.
+private struct InspectorRowStyle: LabeledContentStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 6) {
+            configuration.label
+            Spacer(minLength: 0)
+            configuration.content
+        }
+    }
+}
+
+struct InspectorSection<Content: View>: View {
+    private let heading: StudioSectionHeading?
+    private let status: StudioStatusPill?
+    private let collapsible: Bool
+    private let footer: String?
+    private let content: Content
+    @State private var isExpanded = true
+    @Environment(\.studioReduceMotion) private var reduceMotion
+
+    init(_ title: String, systemImage: String, status: StudioStatusPill? = nil, collapsible: Bool = false,
+         footer: String? = nil, @ViewBuilder content: () -> Content) {
+        heading = StudioSectionHeading(title: title, systemImage: systemImage)
+        self.status = status
+        self.collapsible = collapsible
+        self.footer = footer
+        self.content = content()
+    }
+
+    init(footer: String? = nil, @ViewBuilder content: () -> Content) {
+        heading = nil
+        status = nil
+        collapsible = false
+        self.footer = footer
+        self.content = content()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: StudioChromeMetrics.sectionSpacing) {
+            if let heading {
+                if collapsible {
+                    Button {
+                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.2, extraBounce: 0)) {
+                            isExpanded.toggle()
+                        }
+                    } label: {
+                        HStack {
+                            heading
+                            Spacer(minLength: 4)
+                            Image(systemName: "chevron.right")
+                                .studioTextStyle(.caption, weight: .bold)
+                                .foregroundStyle(.studioSecondary)
+                                .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                                .accessibilityHidden(true)
+                        }
+                        .frame(minHeight: 22)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
+                } else if let status {
+                    ViewThatFits(in: .horizontal) {
+                        HStack { heading; Spacer(minLength: 4); status }
+                        VStack(alignment: .leading, spacing: 8) { heading; status }
+                    }
+                } else {
+                    heading
+                }
+            }
+            if isExpanded {
+                content
+                if let footer {
+                    Text(footer)
+                        .studioTextStyle(.caption)
+                        .foregroundStyle(.studioSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(StudioChromeMetrics.sectionInset)
+        .background { StudioCardSurface() }
+    }
+}
+
+struct StudioEmptyState<Actions: View>: View {
+    let title: String
+    let systemImage: String
+    let detail: String
+    @ViewBuilder var actions: () -> Actions
+
+    var body: some View {
+        VStack(spacing: 10) {
+            StudioSymbolTile(systemImage: systemImage)
+            Text(title).studioTextStyle(.title3, weight: .bold)
+            Text(detail)
+                .studioTextStyle(.callout)
+                .foregroundStyle(.studioSecondary)
+            actions()
+        }
+        .multilineTextAlignment(.center)
+        .frame(maxWidth: 260)
+        .padding(16)
     }
 }
 
@@ -470,7 +627,7 @@ extension View {
     }
 
     func settingsSectionFooter() -> some View {
-        studioTextStyle(.callout)
+        studioTextStyle(.callout).foregroundStyle(.studioSecondary)
     }
 }
 

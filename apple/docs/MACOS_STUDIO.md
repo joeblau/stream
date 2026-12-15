@@ -1,23 +1,20 @@
 # Stream Studio for macOS
 
 Generate the project with `cd apple && xcodegen generate`, open `Stream.xcodeproj`,
-and run the StreamMac scheme. The deployment floor is macOS 14.
-The pinned transport archives omit SRT/WebRTC implementation symbols in their
-Intel slices. CI resolves packages into its own derived-data directory, then
+and run the Studio scheme. Stream Studio supports **Apple Silicon (`arm64`) Macs
+running macOS 14 or later**; Intel (`x86_64`) support has been dropped.
+CI resolves packages into its own derived-data directory, then
 `python3 scripts/repair_desktop_transport_archives.py build/desktop --require-relay-policy` rebuilds
-missing implementations from pinned sources with static OpenSSL at the same
+transport libraries from pinned sources with static OpenSSL at the same
 macOS 14 floor. Install CMake for this step. Source revisions and license notices
-remain in `build/desktop/TransportSourceBuild/<architecture>`. Use the same
-resolve/repair step before local builds on either architecture: shipping guest
+remain in `build/desktop/TransportSourceBuild/arm64`. Use the same
+resolve/repair step before local builds: shipping guest
 media requires the verified compiled relay policy, even when transport symbols
 already exist. The receipt binds the exact pinned sources, patch and archive
 slice; selected relay pairs and actual decoded media still need qualification.
-The script changes only that
-build's downloaded artifacts and retains the other architecture's slice.
-CI builds the
-desktop app and runs the shared logic suite on Apple Silicon and Intel hosted
+CI builds the desktop app and runs the shared logic suite on Apple Silicon (`arm64`)
 macOS 26 runners; the existing iOS simulator job is retained. Unsigned local
-validation uses `xcodebuild -scheme Studio -destination 'platform=macOS'
+validation uses `xcodebuild -scheme Studio -destination 'platform=macOS,arch=arm64'
 CODE_SIGNING_ALLOWED=NO build`.
 
 ## Studio workspace
@@ -159,9 +156,9 @@ Distribution is a Developer ID-signed, hardened-runtime, notarized ZIP outside
 the Mac App Store. With a Developer ID identity and saved notarytool keychain
 profile, run `STREAM_SIGNING_IDENTITY='Developer ID Application: …'
 STREAM_NOTARY_PROFILE=stream-notary zsh scripts/package_desktop_release.zsh`.
-The script resolves and repairs transport artifacts, then archives the host's
-native architecture, exports, verifies, notarizes, staples, and assesses the app.
-Build Intel and Apple Silicon release artifacts on their respective hosts.
+The script verifies Apple Silicon (`arm64`), resolves and repairs transport artifacts,
+then archives `arm64`, exports, verifies, notarizes, staples, and assesses the app.
+Intel (`x86_64`) builds are not supported.
 Signing credentials are never committed. Updates replace the app bundle while
 retaining Application Support projects and Keychain data; there is no automatic
 updater. Uninstall by removing the app. Keeping/removing project data is an
@@ -286,8 +283,8 @@ An earlier 4K30 run failed with a writer-wide encoding error while other builds
 were active; two subsequent runs completed. Completed writers now release their
 encoder objects promptly. These observations do not establish a guaranteed
 4K session budget. Physical camera/screen/media capture, simultaneous real
-network publishers, long thermal runs, unplug/suspend, Intel workload baselines,
-and signed/sandboxed deployment remain independent qualification work. The
+network publishers, long thermal runs, unplug/suspend,
+and signed/sandboxed deployment remain independent qualification work (Intel `x86_64` support has been dropped). The
 hardware policy is a conservative ceiling, not a benchmark certificate.
 
 [Stream Deck installation, pairing and development package](../../integrations/stream-deck/README.md)
@@ -330,7 +327,7 @@ A failed preliminary check or lost/sent/cancelled reply leaves remote state unkn
 | Area | Reproducible software evidence | Qualification boundary |
 | --- | --- | --- |
 | Native media | Mac15,8, Apple M3 Max, 16 CPUs, macOS 27.0.1; decoded H.264/AAC MP4, MOV/HEVC and WAV/M4A, static-source cadence, bounded failures and paired small canvas files | Specific local observations only. Other Macs, oldest deployment OS, physical capture/unplug, sustained thermal/network workloads remain unqualified. |
-| Platform builds | Unsigned StreamMac/shared suites on Apple Silicon and Intel CI; retained iOS simulator/shared checks | Build coverage does not qualify physical devices, signed sandbox installation or macOS 14 runtime behavior. |
+| Platform builds | Unsigned Studio/shared suites on Apple Silicon (`arm64`) CI; retained iOS simulator/shared checks (Intel `x86_64` support dropped) | Build coverage does not qualify physical devices, signed sandbox installation or macOS 14 runtime behavior. |
 | Providers | Protocol validation and independent injected publishers; granted-scope YouTube/Twitch account/public-chat HTTP/WebSocket fixtures; Restream public-event fixtures | No live-provider account, ingest, public feed, remote completion or audience acceptance is qualified. Missing approvals/scopes stay gated. |
 | Native interviews | One deliberately admitted camera/screen/audio peer, saved slots/layouts, stereo public-show mix-minus, native Program/ISO files, private messages and addressed microphone holds; explicitly enabled Program/Secondary/Clean video and a separate opt-in public chat return. See [native control](NATIVE_INTERVIEW_CONTROL.md), [recordings](NATIVE_INTERVIEW_PROGRAM_ISO.md), [return audio](NATIVE_GUEST_RETURN_AUDIO.md) and [private holds](NATIVE_GUEST_PANEL_CONTROLS.md). | Conservative feedback-driven bitrate adaptation passes controlled local tests. Natural higher-resolution upshift, deployed TURN/Internet/mobile, long calls, multiple simultaneous guests and signed installation remain open. Controlled routing/decoding and partial-frame recovery pass; the latest raw-track A/V diagnostic exceeded100ms and true render-path qualification remains under review; see [selectable video return](NATIVE_GUEST_RETURN_VIDEO.md) and [public chat return](NATIVE_GUEST_PUBLIC_CHAT.md). Controlled local evidence does not qualify these workloads. |
 | Optional adapters/outputs | Explicit prerequisites, native lifecycle and bounded-frame fixtures; native virtual-camera/microphone source builds | Installed/signed device consumers, NDI/DeckLink/Zoom and physical display/AirPlay behavior remain separate gates. |

@@ -231,8 +231,10 @@ final class StudioSplitController: NSSplitViewController, NSToolbarDelegate {
             item.showsIndicator = false
             item.isBordered = true
             let menu = NSMenu()
-            for (name, action) in [("New Scene", #selector(addScene)), ("New Folder", #selector(addFolder))] {
+            for (name, symbol, action) in [("New Scene", "rectangle.stack.badge.plus", #selector(addScene)),
+                                           ("New Folder", "folder.badge.plus", #selector(addFolder))] {
                 let command = menu.addItem(withTitle: name, action: action, keyEquivalent: "")
+                command.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
                 command.target = self
             }
             item.menu = menu

@@ -67,14 +67,16 @@ struct RecordingLibraryView: View {
     private var markerBar: some View {
         HStack(spacing: 8) {
             TextField("Marker Title", text: $markerTitle)
-                .textFieldStyle(.roundedBorder)
+                .textFieldStyle(.plain)
+                .studioGlassField()
                 .onSubmit { createMarker() }
                 .accessibilityLabel("Chapter marker title")
             Button("Add Marker", systemImage: "bookmark") { createMarker() }
                 .labelStyle(.iconOnly)
+                .studioGlassAction(prominent: true)
                 .help("Add a chapter marker to the recording in progress")
         }
-        .padding(.horizontal, 20)
+        .padding(.horizontal, StudioChromeMetrics.sectionInset)
         .padding(.bottom, 10)
     }
 
@@ -88,10 +90,10 @@ struct RecordingLibraryView: View {
                 } else {
                     InspectorForm {
                         if let problem {
-                            Section { SettingsNotice(problem) }
+                            InspectorSection { SettingsNotice(problem) }
                         }
                         ForEach(groups) { group in
-                            SettingsSection(group.title) {
+                            InspectorSection(group.title, systemImage: "film.stack") {
                                 ForEach(group.entries) { entry in
                                     Button { show(entry.url) } label: { RecordingLibraryRow(entry: entry) }
                                         .buttonStyle(.plain)
@@ -102,7 +104,6 @@ struct RecordingLibraryView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            Divider()
             folderBar
         }
     }
@@ -113,34 +114,33 @@ struct RecordingLibraryView: View {
                 .controlSize(.small)
                 .accessibilityLabel("Loading recordings")
         } else if let problem {
-            ContentUnavailableView {
-                Label("Recordings Unavailable", systemImage: "folder.badge.questionmark")
-            } description: {
-                Text(problem)
-            } actions: {
+            StudioEmptyState(title: "Recordings Unavailable", systemImage: "folder.badge.questionmark",
+                             detail: problem) {
                 Button("Choose Folder…") {
                     recorder.chooseFolder()
                     Task { await reload() }
                 }
+                .studioGlassAction(prominent: true)
                 if !recorder.usesDefaultFolder {
                     Button("Use Default Folder") {
                         recorder.useDefaultFolder()
                         Task { await reload() }
                     }
+                    .studioGlassAction()
                 }
             }
             .disabled(recorder.state.isActive)
         } else {
-            ContentUnavailableView("No Recordings", systemImage: "film.stack",
-                                   description: Text("Finished recordings appear here."))
+            StudioEmptyState(title: "No Recordings", systemImage: "film.stack",
+                             detail: "Finished recordings appear here.") {}
         }
     }
 
     /// Where the library is looking, and a way to look again.
     private var folderBar: some View {
         HStack(spacing: 6) {
-            Image(systemName: "folder")
-                .foregroundStyle(.studioSecondary)
+            Image(systemName: "folder.fill")
+                .foregroundStyle(Color.accentColor)
                 .accessibilityHidden(true)
             Text(recorder.folderDisplayName)
                 .lineLimit(1)
@@ -156,8 +156,10 @@ struct RecordingLibraryView: View {
                 .help("Refresh the list")
         }
         .studioTextStyle(.callout)
-        .padding(.horizontal, 20)
-        .padding(.vertical, 9)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background { StudioGlassBackdrop(shape: Capsule()) }
+        .padding(StudioChromeMetrics.sectionInset)
     }
 
     // MARK: Recording page
@@ -168,24 +170,24 @@ struct RecordingLibraryView: View {
                 Button { show(nil) } label: {
                     Label("Recordings", systemImage: "chevron.backward")
                 }
-                .buttonStyle(.borderless)
+                .studioGlassAction()
                 .accessibilityLabel("Back to All Recordings")
                 Spacer()
             }
-            .padding(.horizontal, 20)
+            .padding(.horizontal, StudioChromeMetrics.sectionInset)
             .padding(.bottom, 8)
             InspectorForm {
-                Section {
+                InspectorSection {
                     VStack(alignment: .leading, spacing: 10) {
                         if let player {
                             if entry.hasVideo {
                                 RecordingPlayerView(player: player)
                                     .aspectRatio(16 / 9, contentMode: .fit)
-                                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                             } else {
                                 RecordingPlayerView(player: player)
                                     .frame(height: 44)
-                                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                             }
                         }
                         VStack(alignment: .leading, spacing: 2) {
@@ -223,7 +225,8 @@ struct RecordingLibraryView: View {
                     }
                 }
 
-                SettingsSection("Details", footer: entry.manifestSummary.isEmpty ? nil : entry.manifestSummary) {
+                InspectorSection("Details", systemImage: "info.circle",
+                                 footer: entry.manifestSummary.isEmpty ? nil : entry.manifestSummary) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("File")
                         Text(entry.url.lastPathComponent)
@@ -238,19 +241,25 @@ struct RecordingLibraryView: View {
                         ? "None Readable" : entry.tracks.joined(separator: "\n"))
                 }
 
-                SettingsSection("Clip", footer: "Exports the part between Start and End, in seconds, as a new file.") {
-                    TextField("Start", value: $clipStart, format: .number)
-                    TextField("End", value: $clipEnd, format: .number)
+                InspectorSection("Clip", systemImage: "scissors",
+                                 footer: "Exports the part between Start and End, in seconds, as a new file.") {
+                    LabeledContent("Start") {
+                        TextField("Start", value: $clipStart, format: .number).labelsHidden()
+                    }
+                    LabeledContent("End") {
+                        TextField("End", value: $clipEnd, format: .number).labelsHidden()
+                    }
                     HStack {
                         Spacer()
                         Button(model.exporting ? "Exporting…" : "Export Clip…") { saveClip(entry) }
+                            .studioGlassAction(prominent: true)
                             .disabled(model.exporting)
                     }
                 }
                 .disabled(!entry.canExport)
 
                 if !entry.markers.isEmpty {
-                    SettingsSection("Markers") {
+                    InspectorSection("Markers", systemImage: "bookmark") {
                         ForEach(entry.markers) { marker in
                             Button {
                                 player?.seek(to: CMTime(seconds: marker.seconds, preferredTimescale: 600))
@@ -275,13 +284,15 @@ struct RecordingLibraryView: View {
                                     Button(format.title) { saveMarkers(entry, format: format) }
                                 }
                             }
+                            .menuStyle(.button)
+                            .studioGlassAction()
                             .fixedSize()
                         }
                     }
                 }
 
                 if let archive = entry.chatURL {
-                    SettingsSection("Chat Archive") {
+                    InspectorSection("Chat Archive", systemImage: "bubble.left.and.bubble.right") {
                         if let summary = entry.chatSummary {
                             SettingsValueRow("Events", value: "\(summary.records)", monospacedDigits: true)
                             SettingsValueRow("Status", value: summary.status.capitalized)
@@ -298,14 +309,17 @@ struct RecordingLibraryView: View {
                                     Button(format.title) { saveChat(entry, format: format) }
                                 }
                             }
+                            .menuStyle(.button)
                             .fixedSize()
                             .disabled(entry.status == "recording" || model.exporting)
                             .accessibilityLabel("Export Chat")
                         }
                         .controlSize(.small)
+                        .studioGlassAction()
                         HStack {
                             Spacer()
                             Button("Move to Trash", role: .destructive) { model.removeChat(entry) }
+                                .studioGlassAction()
                                 .controlSize(.small)
                                 .disabled(entry.status == "recording")
                                 .accessibilityLabel("Move Chat Archive to Trash")
@@ -414,10 +428,11 @@ private struct RecordingLibraryRow: View {
         HStack(spacing: 10) {
             thumbnail
                 .frame(width: 56, height: 32)
-                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(entry.displayTitle)
+                    .studioTextStyle(.body, weight: .medium)
                     .lineLimit(1)
                     .truncationMode(.middle)
                 HStack(spacing: 4) {
@@ -438,6 +453,7 @@ private struct RecordingLibraryRow: View {
                 .accessibilityHidden(true)
         }
         .frame(maxWidth: .infinity)
+        .padding(.vertical, 2)
         .contentShape(Rectangle())
         .help(entry.url.lastPathComponent)
         .accessibilityElement(children: .combine)
@@ -574,8 +590,8 @@ private struct RecordingActionTile: View {
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 7)
-        .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .studioInteractiveGlass(in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .opacity(isEnabled ? 1 : 0.45)
     }
 }

@@ -41,14 +41,30 @@ public struct RestreamAuthBroker: Sendable {
         let (data, response) = try await send(request)
         try Task.checkCancellation()
         guard data.count <= 65_536 else { throw ProviderFailure(.invalidResponse) }
-        if response.statusCode == 429 {
-            let retry = response.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init).flatMap { $0.isFinite && $0 > 0 ? min(86_400, $0) : nil } ?? 60
-            throw ProviderFailure(.rateLimited, retryAfter: retry)
-        }
-        guard response.statusCode == 200 else { throw ProviderFailure(response.statusCode == 401 ? .authorization : .unavailable) }
+        try Self.checkStatus(response)
         guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               object["refresh_token"] == nil, object["client_secret"] == nil else { throw ProviderFailure(.invalidResponse) }
         return object
+    }
+    /// OAuth failures must survive the trip through the native client. Only
+    /// explicit rate limits and server failures are safe to retry automatically.
+    public static func checkStatus(_ response: HTTPURLResponse) throws {
+        let status = response.statusCode
+        if status == 200 { return }
+        if status == 429 || (500...599).contains(status) {
+            var delay: TimeInterval?
+            if let raw = response.value(forHTTPHeaderField: "Retry-After") {
+                let formatter = DateFormatter()
+                formatter.locale = Locale(identifier: "en_US_POSIX")
+                formatter.timeZone = TimeZone(secondsFromGMT: 0)
+                formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+                if let seconds = Double(raw) ?? formatter.date(from: raw)?.timeIntervalSinceNow,
+                   seconds.isFinite, seconds > 0 { delay = min(86_400, ceil(seconds)) }
+            }
+            throw ProviderFailure(status == 429 ? .rateLimited : .unavailable,
+                                  retryAfter: delay ?? (status == 429 ? 60 : 0))
+        }
+        throw ProviderFailure(status == 401 ? .authorization : .invalidResponse)
     }
     public func begin() async throws -> RestreamBrokerAttempt {
         let verifier = try ProviderOAuth.randomURLSafe(), state = try ProviderOAuth.randomURLSafe()
@@ -272,25 +288,42 @@ public enum RestreamBrokerHTTP {
     }
 }
 
+/// Local app principal and device. Neither an IP, a project, nor a provider
+/// client ID identifies the person who authorized a chat.
+public struct RestreamOwner: Codable, Hashable, Sendable {
+    public let user: UUID
+    public let device: UUID
+    public init(user: UUID, device: UUID) { self.user = user; self.device = device }
+    public var storageKey: String { "restream.v2." + user.uuidString + "." + device.uuidString }
+}
+
 /// Separate nonsecret retirement intent is written before touching Keychain.
 /// A failed deletion therefore cannot silently reactivate a stored grant on a
 /// fresh process. All closures are injected for owned storage-failure fixtures.
 @MainActor public final class RestreamBrokerGrantStore {
+    private struct Record: Codable {
+        let owner: RestreamOwner
+        let grant: RestreamBrokerGrant
+    }
+    private let owner: RestreamOwner
     private let readGrant: () -> String?
     private let writeGrant: (String?) -> Bool
     private let isRetired: () -> Bool
     private let setRetired: (Bool) -> Bool
-    public init(readGrant: @escaping () -> String?, writeGrant: @escaping (String?) -> Bool,
+    public init(owner: RestreamOwner, readGrant: @escaping () -> String?, writeGrant: @escaping (String?) -> Bool,
                 isRetired: @escaping () -> Bool, setRetired: @escaping (Bool) -> Bool) {
+        self.owner = owner
         self.readGrant = readGrant; self.writeGrant = writeGrant; self.isRetired = isRetired; self.setRetired = setRetired
     }
     public func load() -> RestreamBrokerGrant? {
         guard !isRetired(), let raw = readGrant(), raw.utf8.count <= 65_536 else { return nil }
-        return try? JSONDecoder().decode(RestreamBrokerGrant.self, from: Data(raw.utf8))
+        guard let record = try? JSONDecoder().decode(Record.self, from: Data(raw.utf8)),
+              record.owner == owner else { return nil }
+        return record.grant
     }
     public func save(_ value: RestreamBrokerGrant?) -> Bool {
         if let value {
-            guard let data = try? JSONEncoder().encode(value), data.count <= 65_536,
+            guard let data = try? JSONEncoder().encode(Record(owner: owner, grant: value)), data.count <= 65_536,
                   let raw = String(data: data, encoding: .utf8), setRetired(true), writeGrant(raw) else { return false }
             return setRetired(false)
         }
@@ -299,10 +332,9 @@ public enum RestreamBrokerHTTP {
     }
 }
 
-/// Process-local ownership of the one machine Restream account, shared across
-/// workspace runtimes. No credential or lease enters project metadata.
+/// Shared only by workspaces of a single local user on a single device.
+/// Independent clients must never implicitly retire one another.
 @MainActor public final class RestreamBrokerAuthority {
-    public static let shared = RestreamBrokerAuthority()
     private var revision = UUID(), initialized = false
     private var identity: String?
     public init() {}
@@ -338,7 +370,7 @@ public enum RestreamBrokerHTTP {
     private var pending: String?
     private var refreshJob: (id: UUID, task: Task<RestreamBrokerGrant, Error>)?
     public init(client: RestreamAuthBroker, grant: RestreamBrokerGrant? = nil,
-                authority: RestreamBrokerAuthority = .shared, persist: @escaping @MainActor (RestreamBrokerGrant?) -> Bool) {
+                authority: RestreamBrokerAuthority = RestreamBrokerAuthority(), persist: @escaping @MainActor (RestreamBrokerGrant?) -> Bool) {
         self.client = client; self.persist = persist; self.authority = authority
         if let grant, grant.origin == client.origin, grant.session.utf8.count == 43, grant.credential.utf8.count == 43,
            !grant.access.isEmpty, grant.access.utf8.count <= 16384,
@@ -358,11 +390,15 @@ public enum RestreamBrokerHTTP {
         let previous = grant, client = client
         cancel(); grant = nil
         var saved = true
-        if authority.current(credentialRevision) { credentialRevision = authority.begin(); saved = persist(nil) }
-        if let previous { forgetJob = Task { try? await client.forget(previous) } }
+        if authority.current(credentialRevision) {
+            credentialRevision = authority.begin()
+            saved = persist(nil)
+            if let previous { forgetJob = Task { try? await client.forget(previous) } }
+        }
         return saved
     }
     public func begin() async throws -> RestreamBrokerAttempt {
+        try Task.checkCancellation()
         cancel(); credentialRevision = authority.begin(); let expected = generation, credential = credentialRevision
         let attempt = try await client.begin()
         guard generation == expected, authority.current(credential), !Task.isCancelled else { throw CancellationError() }
@@ -385,7 +421,14 @@ public enum RestreamBrokerHTTP {
         let expected = generation, credential = credentialRevision, id = UUID(), client = client
         let task = Task { [weak self] in
             guard let self, self.generation == expected, self.authority.current(credential), !Task.isCancelled else { throw CancellationError() }
-            let value = try await client.refresh(previous)
+            let value: RestreamBrokerGrant
+            do {
+                value = try await client.refresh(previous)
+            } catch {
+                guard self.generation == expected, self.authority.current(credential), !Task.isCancelled else { throw CancellationError() }
+                if (error as? ProviderFailure)?.kind == .authorization { self.forget() }
+                throw error
+            }
             guard self.generation == expected, self.authority.current(credential), !Task.isCancelled else { throw CancellationError() }
             guard self.persist(value) else { throw ProviderFailure(.unavailable) }
             self.grant = value; return value

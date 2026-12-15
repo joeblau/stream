@@ -33,7 +33,14 @@ def main():
     seconds = float(os.environ.get("STUDIO_PERFORMANCE_SECONDS", "180"))
     if "--sustained" in arguments and (not math.isfinite(seconds) or not 120 <= seconds <= 600):
         raise SystemExit("Sustained workload duration must be 120–600 seconds per case.")
-    workload_seconds = seconds * 2 if "--sustained" in arguments else (10 if "--4k-only" in arguments else 40)
+    full_qualification = "--full-qualification" in arguments or os.environ.get("PERFORMANCE_FULL_QUALIFICATION") == "1"
+    extras_only = "--qualification-extras-only" in arguments
+    if extras_only:
+        workload_seconds = 420
+    else:
+        workload_seconds = seconds * 2 if "--sustained" in arguments else (10 if "--4k-only" in arguments else 40)
+        if full_qualification:
+            workload_seconds += 480
     previous = {kind: signal.signal(kind, interrupted) for kind in (signal.SIGINT, signal.SIGTERM)}
     process = None
     try:

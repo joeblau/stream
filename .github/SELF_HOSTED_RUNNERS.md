@@ -12,15 +12,14 @@ registering a runner. Add the custom macOS label that describes its environment:
 
 | Environment | Required labels | Used for |
 | --- | --- | --- |
-| macOS 26, Apple Silicon | `self-hosted`, `macOS`, `ARM64`, `macos-26` | Native ARM builds, iOS Simulator, native fixtures |
-| macOS 26, Intel | `self-hosted`, `macOS`, `X64`, `macos-26-intel` | Native Intel builds and fixtures |
+| macOS 26, Apple Silicon | `self-hosted`, `macOS`, `ARM64`, `macos-26` | Native Apple Silicon (`arm64`) builds, iOS Simulator, native fixtures |
 | macOS 15, Apple Silicon | `self-hosted`, `macOS`, `ARM64`, `macos-15` | Older-macOS fixtures and Stream Deck packaging |
 | Linux, x86-64 | `self-hosted`, `Linux`, `X64` | Web, interview, and authorization-broker jobs |
 
-The macOS matrix values are now custom self-hosted labels. Assign them only to
-machines with the indicated OS and native architecture; do not assign both
-`macos-26` and `macos-26-intel` to a machine. Matrix job and artifact names stay
-the same to preserve architecture-specific results.
+The macOS matrix values are custom self-hosted labels for Apple Silicon (`arm64`)
+machines (Intel `x86_64` macOS support has been dropped). Assign each label only
+to machines with the indicated OS and Apple Silicon architecture. Matrix job and
+artifact names stay consistent for `macos-26` and `macos-15`.
 
 ## Provisioning
 
@@ -58,9 +57,9 @@ gh api repos/joeblau/stream/actions/runners \
 actionlint
 ```
 
-After registration, run the relevant workflows and verify both native
-architectures, the older macOS fixtures, the simulator, and Linux jobs. Local
-workflow linting cannot validate machine provisioning or native capabilities.
+After registration, run the relevant workflows and verify Apple Silicon (`arm64`),
+the older macOS fixtures, the simulator, and Linux jobs. Local workflow linting
+cannot validate machine provisioning or native capabilities.
 
 See GitHub's [self-hosted runner routing documentation](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/use-in-a-workflow)
 for label matching and runner registration guidance. Workflows inside the

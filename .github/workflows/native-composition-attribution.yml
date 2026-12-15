@@ -21,10 +21,7 @@ jobs:
         include:
           - runner: macos-26
             architecture: arm64
-          - runner: macos-26-intel
-            architecture: x86_64
-    runs-on: [self-hosted, macOS, "${{ matrix.runner }}"]
-    # Fresh native Intel transport + app builds can exceed 35 minutes.
+    runs-on: [self-hosted, macOS, ARM64, "${{ matrix.runner }}"]
     # This bounds build/diagnostics/upload, not a longer sampling window.
     timeout-minutes: 90
     defaults:

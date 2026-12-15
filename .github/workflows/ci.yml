@@ -16,8 +16,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-26, macos-26-intel]
-    runs-on: [self-hosted, macOS, "${{ matrix.runner }}"]
+        runner: [macos-26]
+    runs-on: [self-hosted, macOS, ARM64, "${{ matrix.runner }}"]
     defaults:
       run:
         working-directory: apple
@@ -36,8 +36,7 @@ jobs:
       - name: Install and validate native RTMP and SRT receiver
         run: |
           # The later shared-publishing fixture requires SRT; ordinary ffmpeg
-          # does not guarantee that optional protocol. No architecture prefix.
-          # Intel may build this keg-only formula from source; probe the result.
+          # does not guarantee that optional protocol. Probe the installed formula.
           brew install ffmpeg-full
           STREAM_FFMPEG_BIN="$(brew --prefix ffmpeg-full)/bin/ffmpeg"
           export STREAM_FFMPEG_BIN

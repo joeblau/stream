@@ -59,6 +59,15 @@ private actor PollGate {
     }
     func cancel(_ id: UUID) { waiters.removeValue(forKey: id)?.resume(throwing: CancellationError()); order.removeAll { $0 == id } }
     func resume() { if let id = order.first { order.removeFirst(); waiters.removeValue(forKey: id)?.resume() } }
+    // The reader publishes "Reconnecting" before its retry task has entered
+    // sleep. Don't spend its wakeup on a cancelled YouTube poll.
+    func waitForCount(_ count: Int) async throws {
+        for _ in 0..<400 {
+            if waiters.count == count { return }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        preconditionFailure("Polling fixture did not reach the expected wait state")
+    }
     var intervals: [Double] { sleeps }
     var waiting: Int { waiters.count }
 }
@@ -317,7 +326,9 @@ private func twitchEvent(_ id: String, type: String = "channel.chat.message", au
         precondition(stream.queue.message(twitchID) == nil) // tombstone survives replay
         manager.stop(.youtube)
         precondition(manager.snapshot(.twitch).isConnected && !second.isClosed)
+        try await gate.waitForCount(0)
         second.cancel(); await until { manager.snapshot(.twitch).state == "Reconnecting" }
+        try await gate.waitForCount(1)
         await gate.resume(); await until { sockets.opened.count == 3 }
         third.push(twitchControl("session_welcome", session: "session-three"))
         await until { manager.snapshot(.twitch).isConnected }

@@ -125,12 +125,14 @@ public enum CanvasPreset: String, Codable, CaseIterable, Sendable {
 ///
 /// HaishinKit/VideoToolbox expose no honest "max resolution" probe (a session
 /// either configures or fails at encode start), so the hardware tier uses
-/// conservative documented limits: Apple Silicon Macs (≥8 cores, ≥8 GB) sustain
-/// 4Kp60 in the VideoToolbox hardware H.264/HEVC encoders; the lower tiers
-/// reuse `StreamCapability`'s existing memory thresholds. Destination ceilings
-/// are the documented ingest limits — traditional RTMP ingests (Restream,
-/// Twitch, YouTube) accept at most 1080p60, and the WHIP/RTC real-time path is
-/// capped conservatively at 1080p30.
+/// conservative documented limits. Stream Studio on macOS targets Apple Silicon
+/// (`arm64`) only (Intel `x86_64` support has been dropped): Apple Silicon Macs
+/// (≥8 cores, ≥8 GB) sustain 4Kp60 in the VideoToolbox hardware H.264/HEVC
+/// encoders; the lower tiers reuse `StreamCapability`'s existing memory
+/// thresholds (primarily relevant to iOS/iPadOS and constrained hardware).
+/// Destination ceilings are the documented ingest limits — traditional RTMP
+/// ingests (Restream, Twitch, YouTube) accept at most 1080p60, and the WHIP/RTC
+/// real-time path is capped conservatively at 1080p30.
 public struct OutputCapabilities: Equatable, Sendable {
 
     /// Resolution ceiling as a reference box: a canvas fits a tier when both
@@ -190,9 +192,10 @@ public struct OutputCapabilities: Equatable, Sendable {
     public static let supportedFrameRates: [Int] = [24, 25, 30, 50, 60]
 
     /// Derives the hardware ceiling from device signals (pure and injectable
-    /// for tests, like `StreamCapability.device`). 4K needs Apple Silicon
-    /// class: ≥8 logical cores and ≥8 GB RAM (reported memory sits under the
-    /// nominal spec, so 7 GB divides 8 GB devices from 16 GB ones). Lower
+    /// for tests, like `StreamCapability.device`). Stream Studio on macOS
+    /// supports Apple Silicon (`arm64`) only (Intel `x86_64` is dropped);
+    /// 4K requires ≥8 logical cores and ≥8 GB RAM (reported memory sits under
+    /// the nominal spec, so 7 GB divides 8 GB devices from 16 GB ones). Lower
     /// tiers reuse StreamCapability's memory floors.
     public static func hardware(
         processorCount: Int = ProcessInfo.processInfo.processorCount,

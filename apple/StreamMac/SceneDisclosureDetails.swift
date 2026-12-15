@@ -29,12 +29,12 @@ struct SceneDisclosureDetails<Actions: View>: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Button(role: .destructive) {
                     dispatcher.execute(.deleteScene(scene.id))
                 } label: {
-                    actionIcon("xmark")
+                    actionIcon("trash")
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Delete scene \(scene.name)")
@@ -69,7 +69,7 @@ struct SceneDisclosureDetails<Actions: View>: View {
             }
         }
         .padding(10)
-        .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background { StudioCardSurface() }
         .fileImporter(isPresented: $picking, allowedContentTypes: fileKind.types) { result in
             if case .success(let url) = result {
                 let kind = fileKind
@@ -97,6 +97,7 @@ struct SceneDisclosureDetails<Actions: View>: View {
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: layer.payload.systemImage)
+                    .foregroundStyle(layer.isVisible ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.studioSecondary))
                     .frame(width: 16)
                     .accessibilityHidden(true)
                 Text(layer.name).lineLimit(1)
@@ -120,10 +121,10 @@ struct SceneDisclosureDetails<Actions: View>: View {
             .studioTextStyle(.callout)
             .foregroundStyle(layer.isVisible ? AnyShapeStyle(Color.primary) : AnyShapeStyle(.studioSecondary))
             .padding(.horizontal, 4)
-            .padding(.vertical, 2)
+            .padding(.vertical, 4)
             .background {
                 if dropTarget == layer.id || isSelected {
-                    RoundedRectangle(cornerRadius: 4).fill(Color.accentColor.opacity(0.16))
+                    RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.accentColor.opacity(0.16))
                 }
             }
             .contentShape(Rectangle())
@@ -132,7 +133,7 @@ struct SceneDisclosureDetails<Actions: View>: View {
         .buttonStyle(.plain)
         .focused($focusedLayerID, equals: layer.id)
         .focusEffectDisabled(true)
-        .studioKeyboardFocusRing(isFocused: focusedLayerID == layer.id, cornerRadius: 4)
+        .studioKeyboardFocusRing(isFocused: focusedLayerID == layer.id, cornerRadius: 8)
         .onKeyPress(.return) {
             selectLayer(layer)
             return .handled
@@ -244,27 +245,29 @@ struct SceneDisclosureDetails<Actions: View>: View {
 
     @ViewBuilder private var addMenu: some View {
         Section("Overlay") {
-            Button("Text") { add(.text(TextSourcePayload(text: "Text"))) }
-            Button("Shape") { add(.shape(ShapeSourcePayload())) }
-            Button("Animated Image…") { pick(.animatedImage) }
-            Button("Alpha Video…") { pick(.alphaVideo) }
+            Button("Text", systemImage: "textformat") { add(.text(TextSourcePayload(text: "Text"))) }
+            Button("Shape", systemImage: "square.on.circle") { add(.shape(ShapeSourcePayload())) }
+            Button("Animated Image…", systemImage: "photo.stack") { pick(.animatedImage) }
+            Button("Alpha Video…", systemImage: "film.stack") { pick(.alphaVideo) }
         }
         Section("Layer") {
-            Button("Camera") { add(.camera(CameraSourcePayload())) }
-            Button("Screen") { add(.screen(ScreenSourcePayload())) }
-            Button("Image…") { pick(.image) }
-            Button("Media…") { pick(.movie) }
-            Button("Browser") { add(.web(WebSourcePayload())) }
-            Button("Timer") { add(.text(TextSourcePayload(timer: TimerOverlayConfiguration()))) }
-            Button("Ticker") { add(.text(TextSourcePayload(text: "Announcements", ticker: TickerOverlayConfiguration()))) }
-            Menu("Existing Source") {
+            Button("Camera", systemImage: "video") { add(.camera(CameraSourcePayload())) }
+            Button("Screen", systemImage: "display") { add(.screen(ScreenSourcePayload())) }
+            Button("Image…", systemImage: "photo") { pick(.image) }
+            Button("Media…", systemImage: "play.rectangle") { pick(.movie) }
+            Button("Browser", systemImage: "globe") { add(.web(WebSourcePayload())) }
+            Button("Timer", systemImage: "timer") { add(.text(TextSourcePayload(timer: TimerOverlayConfiguration()))) }
+            Button("Ticker", systemImage: "text.line.first.and.arrowtriangle.forward") {
+                add(.text(TextSourcePayload(text: "Announcements", ticker: TickerOverlayConfiguration())))
+            }
+            Menu("Existing Source", systemImage: "square.stack") {
                 ForEach(sceneStore.sources) { source in
                     Button(source.name) { add(source.payload, sourceID: source.id) }
                         .disabled(!source.payload.isRenderable)
                 }
             }
             .disabled(sceneStore.sources.isEmpty)
-            Menu("Scene") {
+            Menu("Scene", systemImage: "rectangle.stack") {
                 ForEach(sceneStore.scenes.filter { $0.id != scene.id }) { other in
                     let payload = LayerPayload.scene(SceneReferencePayload(sceneID: other.id))
                     Button(other.name) { add(payload) }

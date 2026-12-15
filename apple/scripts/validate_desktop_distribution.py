@@ -179,6 +179,13 @@ if args.require_signed:
         except ProfilePolicyError as error:
             raise SystemExit(f"Provisioning profile metadata audit failed in {bundle}: {error}") from error
 architectures = subprocess.check_output(["lipo", "-archs", str(executable)], text=True).strip()
+assert architectures.split() == ["arm64"], f"Expected Apple Silicon arm64-only executable, got: {architectures}"
+for nested_label, nested_binary in [
+    ("camera extension", camera / "Contents/MacOS" / camera_info["CFBundleExecutable"]),
+    ("browser helper", helper / "Contents/MacOS" / helper_info["CFBundleExecutable"]),
+]:
+    nested_archs = subprocess.check_output(["lipo", "-archs", str(nested_binary)], text=True).strip()
+    assert nested_archs.split() == ["arm64"], f"Expected Apple Silicon arm64-only {nested_label}, got: {nested_archs}"
 print("Desktop bundle and sandbox declarations validated:", architectures)
 print("Guest transport validation hooks are absent from the executable payload.")
 print("All six studio App Intents and both stable-target entities are present in extracted bundle metadata.")

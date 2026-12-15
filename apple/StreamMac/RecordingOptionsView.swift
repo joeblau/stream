@@ -60,7 +60,7 @@ struct RecordingOptionsView: View {
                     }
                     HStack {
                         Spacer()
-                        Button("Done") { presented = false }
+                        Button("Done") { presented = false }.studioGlassAction(prominent: true)
                     }
                     .padding(.horizontal, 20)
                     .padding(.vertical, 12)
@@ -123,7 +123,8 @@ private struct RecordingSessionSection: View {
 
     private var status: (text: String, color: Color) {
         switch recorder.state {
-        case .idle, .failed: ("Not Recording", Color.secondary.opacity(0.6))
+        case .idle: ("Not Recording", .secondary)
+        case .failed: ("Failed", .red)
         case .preparing:
             (recorder.countdownRemaining > 0 ? "Recording in \(recorder.countdownRemaining)…" : "Preparing…", .orange)
         case .recording: ("Recording", .red)
@@ -133,30 +134,22 @@ private struct RecordingSessionSection: View {
     }
 
     var body: some View {
-        SettingsSection("Recording", footer: "Pausing or starting a new file keeps a live stream running.") {
-            LabeledContent {
-                HStack(spacing: 6) {
-                    Button(recorder.state == .paused ? "Resume" : "Pause") {
-                        dispatcher.execute(recorder.state == .paused ? .resumeRecording : .pauseRecording)
-                    }
-                    .disabled(recorder.state != .recording && recorder.state != .paused)
-                    .accessibilityLabel(recorder.state == .paused ? "Resume Recording" : "Pause Recording")
-                    Button("New File") { dispatcher.execute(.startNewRecordingFile) }
-                        .disabled(!dispatcher.canExecute(.startNewRecordingFile))
-                        .help("Continue recording in a new file")
-                        .accessibilityLabel("Continue in a New File")
+        InspectorSection("Recording", systemImage: "record.circle",
+                         status: StudioStatusPill(title: status.text, color: status.color),
+                         footer: "Pausing or starting a new file keeps a live stream running.") {
+            HStack(spacing: 8) {
+                Button(recorder.state == .paused ? "Resume" : "Pause") {
+                    dispatcher.execute(recorder.state == .paused ? .resumeRecording : .pauseRecording)
                 }
-                .controlSize(.small)
-            } label: {
-                HStack(spacing: 7) {
-                    Circle()
-                        .fill(status.color)
-                        .frame(width: 8, height: 8)
-                        .accessibilityHidden(true)
-                    Text(status.text)
-                }
-                .accessibilityElement(children: .combine)
+                .disabled(recorder.state != .recording && recorder.state != .paused)
+                .accessibilityLabel(recorder.state == .paused ? "Resume Recording" : "Pause Recording")
+                Spacer(minLength: 0)
+                Button("New File") { dispatcher.execute(.startNewRecordingFile) }
+                    .disabled(!dispatcher.canExecute(.startNewRecordingFile))
+                    .help("Continue recording in a new file")
+                    .accessibilityLabel("Continue in a New File")
             }
+            .studioGlassAction()
             if let url = recorder.lastRecordingURL {
                 fileRow("Last Recording", url: url, help: "Show the finished recording in Finder")
             }
@@ -198,11 +191,13 @@ private struct RecordingPreviewSection: View {
     @EnvironmentObject private var dispatcher: StudioCommandDispatcher
 
     var body: some View {
-        SettingsSection(footer: "A stream or recording keeps running with Preview off.") {
-            Toggle("Preview", isOn: Binding(
+        InspectorSection(footer: "A stream or recording keeps running with Preview off.") {
+            Toggle(isOn: Binding(
                 get: { dispatcher.state.preview == .active },
                 set: { dispatcher.execute($0 ? .startPreview : .stopPreview) }
-            ))
+            )) {
+                StudioSectionHeading(title: "Preview", systemImage: "display")
+            }
             .accessibilityLabel("On-Screen Preview")
         }
     }
@@ -218,7 +213,7 @@ struct RecordingVideoSections: View {
     private var tracks: [IsolatedVideoSelection] { recorder.preferences.isolatedVideoTracks }
 
     var body: some View {
-        SettingsSection("Format", footer: locked
+        InspectorSection("Format", systemImage: "film", footer: locked
                         ? "These settings are locked until the recording stops."
                         : "Recorded at Program's size and frame rate. High quality uses more disk space; HEVC can add encoder load.") {
             Picker("Container", selection: $recorder.preferences.container) {
@@ -233,8 +228,12 @@ struct RecordingVideoSections: View {
         }
         .disabled(locked)
 
-        SettingsSection("File") {
-            TextField("Name Prefix", text: $recorder.preferences.filenamePrefix)
+        InspectorSection("File", systemImage: "folder") {
+            LabeledContent("Name Prefix") {
+                TextField("Name Prefix", text: $recorder.preferences.filenamePrefix)
+                    .labelsHidden()
+                    .textFieldStyle(.roundedBorder)
+            }
             LabeledContent("Save To") {
                 Menu {
                     Button("Choose Folder…") { recorder.chooseFolder() }
@@ -245,8 +244,8 @@ struct RecordingVideoSections: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
+                .menuStyle(.button)
+                .studioGlassAction()
                 .help(recorder.folderLabel)
                 .accessibilityLabel("Recordings Folder")
                 .accessibilityValue(recorder.folderLabel)
@@ -254,7 +253,8 @@ struct RecordingVideoSections: View {
         }
         .disabled(locked)
 
-        SettingsSection("Start", footer: "The countdown applies when you record without going live.") {
+        InspectorSection("Start", systemImage: "timer", collapsible: true,
+                         footer: "The countdown applies when you record without going live.") {
             Toggle("Record on Go Live", isOn: $recorder.preferences.autoRecordOnGoLive)
                 .accessibilityLabel("Record on Go Live")
             SettingsStepperRow(title: "Countdown", value: $recorder.preferences.countdownSeconds, range: 0...60,
@@ -263,18 +263,21 @@ struct RecordingVideoSections: View {
                 .disabled(locked)
         }
 
-        SettingsSection("Split Into Files", footer: "A new file starts when either limit is reached.") {
+        InspectorSection("Split Into Files", systemImage: "scissors", collapsible: true,
+                         footer: "A new file starts when either limit is reached.") {
             SettingsStepperRow(title: "By Duration", value: $recorder.preferences.splitAfterMinutes, range: 0...240,
                                valueText: recorder.preferences.splitAfterMinutes == 0
                                    ? "Off" : "\(recorder.preferences.splitAfterMinutes) min")
+                .disabled(locked)
             SettingsStepperRow(title: "By Size", value: $recorder.preferences.splitAfterMegabytes, range: 0...20_000,
                                step: 100, valueText: Self.sizeText(recorder.preferences.splitAfterMegabytes))
+                .disabled(locked)
         }
-        .disabled(locked)
 
         isolatedVideo
 
-        SettingsSection("Chat Archive", footer: recorder.preferences.chatArchive.enabled
+        InspectorSection("Chat Archive", systemImage: "bubble.left.and.bubble.right", collapsible: true,
+                         footer: recorder.preferences.chatArchive.enabled
                         ? "Saves public message text and when each comment was on Program. Private messages and connection credentials are excluded. Retention runs when the next archive starts, and keeps recordings and interrupted archives."
                         : nil) {
             RecordingChatPreferencesView(recorder: recorder)
@@ -291,7 +294,7 @@ struct RecordingVideoSections: View {
 
     @ViewBuilder private var isolatedVideo: some View {
         let missing = tracks.filter { selected in !sources.video.contains { $0.id == selected.targetID } }
-        SettingsSection("Isolated Video", footer: "Record up to two sources to their own files. Measured on a 16-core Apple M3 Max (Mac15,8): two 1080p30 sources, four encoders in total. Other Macs await qualification. The folder is write-tested first.") {
+        InspectorSection("Isolated Video", systemImage: "video", footer: "Record up to two sources to their own files. Measured on a 16-core Apple M3 Max (Mac15,8): two 1080p30 sources, four encoders in total. Other Macs await qualification. The folder is write-tested first.") {
             if sources.video.isEmpty && missing.isEmpty {
                 SettingsEmptyRow("No video sources in this scene.")
             }
@@ -334,8 +337,10 @@ struct RecordingVideoSections: View {
                         recorder.preferences.isolatedVideoTracks.removeAll { $0.targetID == source.id }
                     }
                 })) {
-                SettingsRowLabel(title: source.name, subtitle: source.isAvailable ? nil : "No frame received")
+                SettingsRowLabel(title: source.name, subtitle: source.isAvailable ? nil : "No frame received",
+                                 systemImage: "video.fill", tint: .blue)
             }
+            .controlSize(.small)
             .disabled(selection == nil && unavailable)
             .accessibilityLabel(source.name)
             .accessibilityHint(source.isAvailable ? "" : "No frame received")
@@ -407,7 +412,7 @@ struct RecordingAudioSections: View {
 
     var body: some View {
         let missing = tracks.filter { selected in !sources.audio.contains { $0.id == selected.targetID } }
-        SettingsSection("Isolated Audio", footer: footer) {
+        InspectorSection("Isolated Audio", systemImage: "waveform", footer: footer) {
             if sources.audio.isEmpty && missing.isEmpty {
                 SettingsEmptyRow("No audio sources yet.")
             }
@@ -422,7 +427,7 @@ struct RecordingAudioSections: View {
             }
         }
         if !recorder.isolatedProgress.isEmpty {
-            SettingsSection("Track Status") {
+            InspectorSection("Track Status", systemImage: "waveform.path.ecg") {
                 ForEach(recorder.isolatedProgress) { track in
                     RecordingTrackStatusRow(
                         name: track.name,
@@ -446,8 +451,10 @@ struct RecordingAudioSections: View {
                         recorder.preferences.isolatedTracks.removeAll { $0.targetID == source.id }
                     }
                 })) {
-                SettingsRowLabel(title: source.name, subtitle: source.isAvailable ? nil : "No audio received")
+                SettingsRowLabel(title: source.name, subtitle: source.isAvailable ? nil : "No audio received",
+                                 systemImage: source.isBus ? "slider.horizontal.3" : "waveform", tint: .orange)
             }
+            .controlSize(.small)
             .disabled(selection == nil && tracks.count >= 8)
             .accessibilityLabel(source.name)
             .accessibilityHint(source.isAvailable ? "" : "No audio received")
@@ -491,6 +498,7 @@ private struct RecordingMissingSourceRow: View {
     var body: some View {
         LabeledContent {
             Button("Remove", action: remove)
+                .studioGlassAction()
                 .controlSize(.small)
                 .accessibilityLabel("Remove \(name)")
         } label: {

@@ -102,6 +102,7 @@ private struct WorkloadResult: Codable {
     var maximumRecordingFrontierSkewSeconds: Double?
     var validationSeconds: Double
     var replaySource: PerformanceReplayInventory?
+    var periodicAVSync: PeriodicAVSyncResult?
     var checks: [PerformanceWorkloadCheck]
     var validationComplete: Bool
 }
@@ -124,6 +125,7 @@ private struct PerformanceReport: Codable {
     var physicalMemory = ProcessInfo.processInfo.physicalMemory
     var architecture = DesktopResourceSampler.architecture
     var processTranslated = DesktopResourceSampler.isTranslated
+    var configuration = PerformanceQualification.buildConfiguration
     var limitations: String
     var metal: DesktopMetalCapabilities
     var publishingOutputs = 0
@@ -131,32 +133,60 @@ private struct PerformanceReport: Codable {
     var uplinkQualification = "Not measured by this local recorder workload; use the actual healthy RTMP/SRT fixture."
     var status: String
     var workloads: [WorkloadResult]
+    var qualification: PerformanceQualificationReport?
 }
 
 @main struct StudioPerformanceHarness {
     @MainActor static func main() async throws {
+        let activity = ProcessInfo.processInfo.beginActivity(
+            options: [.idleSystemSleepDisabled, .userInitiated, .latencyCritical],
+            reason: "Studio performance qualification"
+        )
+        defer { ProcessInfo.processInfo.endActivity(activity) }
         let directory = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true).appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let sustained = CommandLine.arguments.contains("--sustained")
+        let fullQualification = CommandLine.arguments.contains("--full-qualification")
+            || ProcessInfo.processInfo.environment["PERFORMANCE_FULL_QUALIFICATION"] == "1"
+        let extrasOnly = CommandLine.arguments.contains("--qualification-extras-only")
+        let quickExtras = CommandLine.arguments.contains("--quick-extras")
         let requestedSeconds = ProcessInfo.processInfo.environment["STUDIO_PERFORMANCE_SECONDS"].flatMap(Double.init) ?? 180
         guard requestedSeconds.isFinite, !sustained || (120...600).contains(requestedSeconds) else {
             throw NSError(domain: "StudioPerformance", code: 1, userInfo: [NSLocalizedDescriptionKey: "Sustained workloads require 120–600 seconds per case."])
         }
         let workloadSeconds = sustained ? requestedSeconds : 10
         let allCases = [(1280, 720, 30), (1920, 1080, 30), (1920, 1080, 60), (3840, 2160, 30)]
-        let cases = sustained ? [allCases[1], allCases[1]] : (CommandLine.arguments.contains("--4k-only") ? [allCases[3]] : allCases)
+        let cases = extrasOnly ? [] : (sustained ? [allCases[1], allCases[1]] : (CommandLine.arguments.contains("--4k-only") ? [allCases[3]] : allCases))
         var results: [WorkloadResult] = []
+        var qualificationReport: PerformanceQualificationReport?
         var previousRecording: URL?
         let sampler = DesktopResourceSampler()
         let journal = PerformanceEvidenceJournal(directory: directory)
         let limitations = sustained
-            ? "Sustained owned static/layer and actual H.264 replay/encoding workloads; no physical capture, universal capacity, independent waveform drift or Internet uplink qualification. Actual-source decoder cadence is distinct from nominal output capacity. Main-actor delay is a responsiveness proxy; kernel time is not GPU utilization."
-            : "Ten-second owned static/layer smoke baseline; not sustained or physical/network qualification."
+            ? (fullQualification
+                ? "Apple Silicon (arm64) Release qualification: sustained static/layer + H.264 replay with periodic flash/tone waveform A/V sync (<80ms), representative multi-source mix with optional preview degradation, 1->4 concurrent encoder scaling + shared-encoder path + 5th refusal, local storage write ceilings, and local loopback RTMP/SRT uplink ceilings. Public Internet WAN uplink jitter remains external to loopback testing. Main-actor delay is a responsiveness proxy; kernel time is not GPU utilization."
+                : "Sustained owned static/layer and actual H.264 replay/encoding workloads with periodic flash/tone waveform A/V sync (<80ms); no physical capture, universal capacity, or public Internet uplink qualification. Actual-source decoder cadence is distinct from nominal output capacity. Main-actor delay is a responsiveness proxy; kernel time is not GPU utilization.")
+            : (extrasOnly
+                ? "Apple Silicon (arm64) standalone qualification extras (representative multi-source mix, 1->4 encoder scaling + shared encoder, storage ceiling, loopback RTMP/SRT uplink ceiling)."
+                : "Ten-second owned static/layer smoke baseline with periodic flash/tone waveform A/V sync (<80ms); not sustained or physical/network qualification.")
         func persist() throws {
-            let failed = results.contains { $0.checks.contains { $0.status == .failed } }
-            let complete = results.count == cases.count && results.allSatisfy(\.validationComplete)
+            let workloadFailed = results.contains { $0.checks.contains { $0.status == .failed } }
+            let qualFailed = qualificationReport?.checks.contains { $0.status == .failed } ?? false
+            let failed = workloadFailed || qualFailed
+            let workloadsComplete = results.count == cases.count && results.allSatisfy(\.validationComplete)
+            let qualComplete = !(fullQualification || extrasOnly) || qualificationReport != nil
+            let complete = workloadsComplete && qualComplete
+            let uplinkNote = qualificationReport.map {
+                String(format: "Measured local loopback simultaneous RTMP %.2f Mbps + SRT %.2f Mbps (%.2f Mbps aggregate, %d/%d drops). Public Internet WAN variance remains external.",
+                       $0.loopbackUplink.measuredRTMPMbps, $0.loopbackUplink.measuredSRTMbps,
+                       $0.loopbackUplink.measuredAggregateMbps, $0.loopbackUplink.rtmpDrops, $0.loopbackUplink.srtDrops)
+            } ?? "Not measured by this local recorder workload; run with --full-qualification or the actual healthy RTMP/SRT fixture."
             try journal.write(PerformanceReport(limitations: limitations, metal: sampler.metalCapabilities,
-                status: failed ? "failed" : complete ? "passed" : "incomplete", workloads: results), name: "performance.json")
+                publishingOutputs: qualificationReport != nil ? 2 : 0,
+                encoderSessions: qualificationReport != nil ? 4 : 1,
+                uplinkQualification: uplinkNote,
+                status: failed ? "failed" : complete ? "passed" : "incomplete",
+                workloads: results, qualification: qualificationReport), name: "performance.json")
         }
         try persist()
         print("Performance artifacts: \(directory.path)")
@@ -176,9 +206,18 @@ private struct PerformanceReport: Codable {
                 scene.layers.append(LayerNode(name: "Editable title \(index)", payload: .text(TextSourcePayload(text: "Workload title \(index)", fontSize: 30)),
                     transform: LayerTransform(position: GraphPoint(x: 0.02, y: Double(index) * 0.08), size: GraphSize(width: 0.65, height: 0.07), anchor: .topLeft)))
             }
+            let periodicCues = PerformanceQualification.cueSchedule(workloadSeconds: workloadSeconds)
+            let cueClock = PeriodicCueClock(cues: periodicCues, duration: 0.12)
+            var cueScene = scene
+            cueScene.layers[2].payload = .shape(ShapeSourcePayload(fillColorHex: "#FFFFFF"))
+            let frozenCueScene = cueScene
             let engine = CompositionEngine(screenProvider: { replay.frame(fallback: fixed.buffer) }, cameraProvider: { .init(buffer: replay.frame(fallback: fixed.buffer), position: .back) },
                 sourcePayloadProvider: { [:] }, overlayContextProvider: { .empty }, sceneRegistryProvider: { [:] },
-                transitionRequestProvider: { nil }, annotationProvider: { .empty }, canvasSize: CGSize(width: width, height: height), frameRate: fps)
+                transitionRequestProvider: { nil }, annotationProvider: { .empty }, canvasSize: CGSize(width: width, height: height), frameRate: fps,
+                frameOverrideProvider: {
+                    let now = CMClockGetTime(CMClockGetHostTimeClock()).seconds
+                    return cueClock.isCueActive(atHostSeconds: now) ? frozenCueScene : nil
+                })
             let probe = ArrivalProbe()
             var configuration = ProgramRecordingSession.Configuration()
             configuration.frameRate = fps
@@ -250,21 +289,24 @@ private struct PerformanceReport: Codable {
             let decode: Task<Void, Error>? = replayURL.map { url in Task.detached { try await replay.run(url: url) } }
             defer { decode?.cancel() }
             let sourceStart = CMTimeConvertScale(CMClockGetTime(CMClockGetHostTimeClock()), timescale: 48_000, method: .roundTowardNegativeInfinity)
+            cueClock.start(atHostSeconds: sourceStart.seconds)
             let audioBoundary = AudioFinishBoundary()
             // Independent PCM follows its original 48 kHz source grid while
-            // the engine runs. A fixed 1000 chunks ended at 10 s, before the
-            // last actual frame's nominal endpoint (often 10.02–10.04 s).
+            // the engine runs, carrying deterministic 1 kHz flash/tone cue
+            // bursts aligned with PeriodicCueClock on Editable shape 0.
             let audio = Task { () throws -> Int64 in
                 var frames: Int64 = 0
                 while true {
                     let pts = sourceStart + CMTime(value: frames, timescale: 48_000)
                     if let boundary = audioBoundary.snapshot(), pts >= boundary { return frames }
-                    let sample = try ProgramRecordingFixtures.audio(at: Double(frames) / 48_000, timestampBase: 0, constantTone: true)
-                    var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 48_000), presentationTimeStamp: pts, decodeTimeStamp: .invalid)
-                    var timed: CMSampleBuffer?
-                    let status = CMSampleBufferCreateCopyWithNewTiming(allocator: nil, sampleBuffer: sample, sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleBufferOut: &timed)
-                    guard status == noErr, let timed else { throw CocoaError(.fileReadUnknown) }
-                    recording.appendAudio(timed)
+                    let sample = try PerformanceQualification.cueAudio(
+                        at: Double(frames) / 48_000,
+                        pts: pts,
+                        cues: periodicCues,
+                        cueDuration: 0.12,
+                        amplitude: 0.8
+                    )
+                    recording.appendAudio(sample)
                     frames += Int64(sample.numSamples)
                     try await clock.sleep(until: started.advanced(by: .milliseconds(frames * 1000 / 48_000)))
                 }
@@ -359,6 +401,18 @@ private struct PerformanceReport: Codable {
                     checks[5].status = .failed
                     checks[5].detail = error.localizedDescription
                 }
+                do {
+                    let avSync = try await PerformanceQualification.verifyPeriodicAVSync(
+                        url: url, width: width, height: height,
+                        sampleXFraction: 0.14, sampleYFraction: 0.82,
+                        expectedCues: periodicCues, maxOffsetMilliseconds: 80.0
+                    )
+                    results[caseIndex].periodicAVSync = avSync
+                    checks.append(.check("periodicWaveformAVSync", avSync.passed, avSync.summary))
+                    print("AV-SYNC: \(width)x\(height) \(fps) fps -> \(avSync.summary)")
+                } catch {
+                    checks.append(.check("periodicWaveformAVSync", false, error.localizedDescription))
+                }
             }
             results[caseIndex].checks = checks
             results[caseIndex].validationComplete = true
@@ -370,13 +424,24 @@ private struct PerformanceReport: Codable {
             print("SOURCE GRID: \(width)x\(height) \(fps) fps, \(audioFrames) independent PCM frames, final video source end \(finalVideoSourceEnd.seconds), PCM tail coverage \(String(describing: sourceAudioTailCoverage)) seconds, recording complete \(result.completed)")
             print("MEASURED: \(width)x\(height) \(fps) fps, \(scene.layers.count) layers, achieved \(metrics.achievedFPS), mean render \(metrics.meanRenderMilliseconds) ms, host-clock error \(arrival.error), main actor max lag \(maxDelay) ms")
         }
+        if fullQualification || extrasOnly {
+            let report = try await PerformanceQualification.runFullSuite(
+                directory: directory,
+                replaySourceURL: previousRecording,
+                sampler: sampler,
+                quick: quickExtras
+            )
+            qualificationReport = report
+            try journal.write(report, name: "qualification.json")
+        }
         try persist()
         let failures = results.flatMap(\.checks).filter { $0.status == .failed }
+            + (qualificationReport?.checks.filter { $0.status == .failed } ?? [])
         if !failures.isEmpty {
             print("FAIL: workload qualification failed; original gates and per-case evidence retained at \(directory.path)")
             for failure in failures { print("FAILED GATE: \(failure.name): \(failure.detail)") }
             exit(1)
         }
-        print("PASS: \(sustained ? "sustained owned media" : "short smoke") workload checks and observations persisted. Artifacts: \(directory.path)")
+        print("PASS: \(fullQualification ? "full Apple Silicon qualification" : extrasOnly ? "qualification extras" : sustained ? "sustained owned media" : "short smoke") workload checks and observations persisted. Artifacts: \(directory.path)")
     }
 }

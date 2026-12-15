@@ -25,10 +25,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-26, macos-26-intel]
-    runs-on: [self-hosted, macOS, "${{ matrix.runner }}"]
-    # A fresh native Intel transport + app build can take over 35 minutes.
-    # Reserve the full two 600-second windows plus finalization and upload.
+        runner: [macos-26]
+    runs-on: [self-hosted, macOS, ARM64, "${{ matrix.runner }}"]
+    # Reserve the full two 600-second windows plus build, finalization, and upload.
     timeout-minutes: 90
     defaults:
       run:
@@ -51,11 +50,7 @@ jobs:
           sw_vers
           xcodebuild -version
           uname -m
-          if [[ "${{ matrix.runner }}" == "macos-26-intel" ]]; then
-            test "$(uname -m)" = "x86_64"
-          else
-            test "$(uname -m)" = "arm64"
-          fi
+          test "$(uname -m)" = "arm64"
           test "$(sysctl -in sysctl.proc_translated || true)" != "1"
           brew install xcodegen cmake
       - name: Measure actual render, decode, encoder, storage and process resources

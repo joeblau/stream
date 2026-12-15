@@ -709,13 +709,14 @@ actor CompositionEngine {
         let domain = StableFrameDomainID(workspace: resourceWorkspaceID, kind: .validation,
             outputID: token.uuidString, plane: clean ? .clean : canvas == .program ? .program : .secondary)
         let generation = UUID()
+        let deliveryCapacity = max(1, min(2, capacity))
         do {
             let receipt = try RawVideoResourceCoordinator.shared.reserveBatch([.init(domain: domain,
                 descriptor: .init(width: max(1, Int(size.width.rounded())), height: max(1, Int(size.height.rounded())), capacity: max(4, min(64, capacity + 2))),
                 sessionGeneration: generation)])
             guard let bank = receipt.banks.first else { return }
             do { try installFrameDelivery(token: token, domain: domain, generation: generation, bank: bank,
-                capacity: capacity, cancellation: cancellation, canvas: canvas, clean: clean, authorized: authorized, sink: sink) }
+                capacity: deliveryCapacity, cancellation: cancellation, canvas: canvas, clean: clean, authorized: authorized, sink: sink) }
             catch { RawVideoResourceCoordinator.shared.rollback(receipt) }
         } catch { /* No unadmitted/original-buffer fallback. */ }
     }

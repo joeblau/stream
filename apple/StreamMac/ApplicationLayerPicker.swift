@@ -28,7 +28,7 @@ struct ApplicationLayerPicker: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
-                Text("Add Application Layer").font(.title2.weight(.semibold))
+                StudioSectionHeading(title: "Add Application Layer", systemImage: "macwindow")
                 Spacer()
                 Button(action: chooseInstalledApplication) {
                     Label("Browse…", systemImage: "folder")
@@ -52,8 +52,8 @@ struct ApplicationLayerPicker: View {
             }
             .listStyle(.inset)
             .scrollContentBackground(.hidden)
-            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 14))
-            .clipShape(RoundedRectangle(cornerRadius: 14))
+            .background { StudioCardSurface() }
+            .clipShape(RoundedRectangle(cornerRadius: StudioChromeMetrics.sectionRadius, style: .continuous))
             .accessibilityLabel("Applications")
             .overlay {
                 if choices.isEmpty {
@@ -88,7 +88,6 @@ struct ApplicationLayerPicker: View {
                 }
                 if let error { Text(error).font(.callout).foregroundStyle(.orange) }
             }
-            Divider()
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }
@@ -107,6 +106,7 @@ struct ApplicationLayerPicker: View {
         }
         .padding(22)
         .frame(width: 510, height: 500)
+        .background { StudioPanelGlow() }
         .onAppear {
             for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
                 if let id = app.bundleIdentifier, id != Bundle.main.bundleIdentifier {

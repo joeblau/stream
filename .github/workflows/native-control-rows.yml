@@ -16,8 +16,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-26, macos-26-intel]
-    runs-on: [self-hosted, macOS, "${{ matrix.runner }}"]
+        runner: [macos-26]
+    runs-on: [self-hosted, macOS, ARM64, "${{ matrix.runner }}"]
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -27,11 +27,7 @@ jobs:
           xcodebuild -version
           xcrun swiftc --version
           uname -m
-          if [[ "${{ matrix.runner }}" == "macos-26-intel" ]]; then
-            test "$(uname -m)" = "x86_64"
-          else
-            test "$(uname -m)" = "arm64"
-          fi
+          test "$(uname -m)" = "arm64"
           test "$(sysctl -in sysctl.proc_translated || true)" != "1"
       - name: Check all owned native row and scroller cases
         working-directory: apple

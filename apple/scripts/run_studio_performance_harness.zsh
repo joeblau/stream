@@ -1,8 +1,17 @@
 #!/bin/zsh
 set -euo pipefail
+if [[ "$(uname -m)" != "arm64" ]]; then
+    print -u2 "Studio performance qualification requires Apple Silicon (arm64); Intel (x86_64) support has been dropped."
+    exit 1
+fi
 cd "${0:A:h:h}"
 readonly WORKSPACE_DIR="${PERFORMANCE_DIR:-build/studio-performance-validation}"
 readonly PERFORMANCE_BUILD_PATH="${PERFORMANCE_BUILD_PATH:-$WORKSPACE_DIR/derived}"
+readonly PERFORMANCE_CONFIGURATION="${PERFORMANCE_CONFIGURATION:-Release}"
+if [[ "$PERFORMANCE_CONFIGURATION" != "Release" && "$PERFORMANCE_CONFIGURATION" != "Debug" ]]; then
+    print -u2 "PERFORMANCE_CONFIGURATION must be Release or Debug (got: $PERFORMANCE_CONFIGURATION)"
+    exit 2
+fi
 mkdir -p "$WORKSPACE_DIR"
 readonly CYCLE_TRACE_MODE="${STUDIO_PERFORMANCE_CYCLE_TRACE:-0}"
 if [[ "$CYCLE_TRACE_MODE" != 0 && "$CYCLE_TRACE_MODE" != 1 ]]; then
@@ -46,6 +55,7 @@ end
 h['sources'] << File.join(root,'scripts/program_recording_fixtures.swift')
 h['sources'] << File.join(root,'scripts/performance_owned_replay.swift')
 h['sources'] << File.join(root,'scripts/performance_workload_evidence.swift')
+h['sources'] << File.join(root,'scripts/performance_qualification_workloads.swift')
 spec['targets']['StudioPerformanceHarness']=h
 spec['schemes']['StudioPerformanceHarness']={'build'=>{'targets'=>{'StudioPerformanceHarness'=>'all'}}}
 require File.join(root, 'scripts/desktop_transport_fixture')
@@ -57,18 +67,21 @@ xcodebuild -jobs 2 -resolvePackageDependencies -project "$WORKSPACE_DIR/StudioPe
     -scheme StudioPerformanceHarness -derivedDataPath "$PERFORMANCE_BUILD_PATH"
 python3 scripts/repair_desktop_transport_archives.py "$PERFORMANCE_BUILD_PATH"
 xcodebuild -jobs 2 -project "$WORKSPACE_DIR/StudioPerformanceValidation.xcodeproj" \
-    -scheme StudioPerformanceHarness -destination 'platform=macOS' \
+    -scheme StudioPerformanceHarness -configuration "$PERFORMANCE_CONFIGURATION" \
+    -destination 'platform=macOS,arch=arm64' ARCHS=arm64 \
     -derivedDataPath "$PERFORMANCE_BUILD_PATH" CODE_SIGNING_ALLOWED=NO OTHER_SWIFT_FLAGS='$(inherited) -j2' build
 if [[ "${1:-}" == "--build-only" ]]; then exit 0; fi
+readonly PRODUCTS_DIR="${PERFORMANCE_BUILD_PATH:A}/Build/Products/${PERFORMANCE_CONFIGURATION}"
 if [[ "$CYCLE_TRACE_MODE" == 1 ]]; then
     python3 scripts/retain_composition_cycle_trace_inputs.py --inputs "$cycle_trace_inputs" \
-        --binary "${PERFORMANCE_BUILD_PATH:A}/Build/Products/Debug/StudioPerformanceHarness" \
+        --binary "${PRODUCTS_DIR}/StudioPerformanceHarness" \
         --frames "${WORKSPACE_DIR:A}/frames" --recipe "$WORKSPACE_DIR/project.json" \
         --xcode-project "$WORKSPACE_DIR/StudioPerformanceValidation.xcodeproj/project.pbxproj"
 fi
 sysctl -n hw.model machdep.cpu.brand_string
 sw_vers
 xcodebuild -version
-env DYLD_FRAMEWORK_PATH="${PERFORMANCE_BUILD_PATH:A}/Build/Products/Debug" \
+print "Performance configuration: ${PERFORMANCE_CONFIGURATION} (arm64)"
+caffeinate -i env DYLD_FRAMEWORK_PATH="${PRODUCTS_DIR}" \
     python3 scripts/run_studio_performance_workloads.py \
-    "${PERFORMANCE_BUILD_PATH:A}/Build/Products/Debug/StudioPerformanceHarness" "${WORKSPACE_DIR:A}/frames" "$@"
+    "${PRODUCTS_DIR}/StudioPerformanceHarness" "${WORKSPACE_DIR:A}/frames" "$@"

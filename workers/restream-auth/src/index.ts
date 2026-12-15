@@ -4,7 +4,12 @@ const enc = new TextEncoder();
 const random = () => btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32)))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const digest = async (s: string) => btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(s))))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const equal = (a: string, b: string) => a.length === b.length && crypto.subtle.timingSafeEqual(enc.encode(a), enc.encode(b));
-class Refusal extends Error { constructor(readonly status: number) { super(`broker_refusal:${status}`); } }
+class Refusal extends Error { constructor(readonly status: number, readonly retryAfter?: number) { super(`broker_refusal:${status}`); } }
+function retrySeconds(header: string | null): number | undefined {
+  if (!header) return;
+  const seconds = /^\d+$/.test(header) ? Number(header) : (Date.parse(header) - Date.now()) / 1000;
+  if (Number.isFinite(seconds) && seconds > 0) return Math.min(86400, Math.ceil(seconds));
+}
 const json = (v: unknown, status = 200) => Response.json(v, { status, headers: { 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff' } });
 async function bytes(response: Request | Response, limit: number): Promise<string> {
   const reader = response.body?.getReader(); if (!reader) throw new Refusal(400);
@@ -25,7 +30,7 @@ function origin(env: Env): string {
   if (u.protocol !== 'https:' || u.origin !== env.PUBLIC_ORIGIN || u.username || u.password) throw new Refusal(503); return u.origin;
 }
 type Token = { access: string; refresh: string; scopes: string[]; expires: number };
-type State = { phase: 'waiting' | 'exchanging' | 'ready' | 'active' | 'refreshing'; id: string; challenge: string; nativeState: string; providerState: string; expires: number; token?: Token; owner?: string };
+type State = { phase: 'waiting' | 'exchanging' | 'ready' | 'active' | 'refreshing'; id: string; challenge: string; nativeState: string; providerState: string; expires: number; token?: Token; owner?: string; cooldown?: { status: number; until: number } };
 type Grant = { access_token: string; scope: string[]; expires_in: number };
 const grant = (t: Token): Grant => ({ access_token: t.access, scope: t.scopes, expires_in: Math.max(1, Math.floor((t.expires - Date.now()) / 1000)) });
 export class RestreamAuthorization extends DurableObject<Env> {
@@ -37,7 +42,11 @@ export class RestreamAuthorization extends DurableObject<Env> {
   }
   private write(s: State): void { this.ctx.storage.sql.exec('INSERT OR REPLACE INTO authorization VALUES (1, ?)', JSON.stringify(s)); }
   private async respond(operation: () => Promise<Response>): Promise<Response> {
-    try { return await operation(); } catch (e) { return json({ error: 'authorization_unavailable' }, e instanceof Refusal ? e.status : 502); }
+    try { return await operation(); } catch (e) {
+      const response = json({ error: 'authorization_unavailable' }, e instanceof Refusal ? e.status : 502);
+      if (e instanceof Refusal && e.retryAfter) response.headers.set('Retry-After', String(e.retryAfter));
+      return response;
+    }
   }
   async begin(id: string, challenge: string, nativeState: string): Promise<Response> { return this.respond(() => this.beginAttempt(id, challenge, nativeState)); }
   async callback(state: string, code: string): Promise<Response> { return this.respond(() => this.acceptCallback(state, code)); }
@@ -54,9 +63,9 @@ export class RestreamAuthorization extends DurableObject<Env> {
   private async exchange(fields: Record<string, string>, previous?: Token): Promise<Token> {
     const response = await fetch('https://api.restream.io/oauth/token', { method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(15_000), headers: { 'Content-Type': 'application/x-www-form-urlencoded', Authorization: `Basic ${btoa(this.env.RESTREAM_CLIENT_ID + ':' + this.env.RESTREAM_CLIENT_SECRET)}` }, body: new URLSearchParams(fields) });
     if (response.status !== 200) {
-      await response.body?.cancel();
-      if (response.status === 429) throw new Refusal(429);
-      if (response.status >= 500) throw new Refusal(503);
+      const retry = retrySeconds(response.headers.get('Retry-After'));
+      await response.body?.cancel().catch(() => {});
+      if (response.status === 429 || response.status >= 500) throw new Refusal(response.status, retry);
       throw new Refusal(401);
     }
     const v = JSON.parse(await bytes(response, 65_536)) as Record<string, unknown>;
@@ -95,6 +104,11 @@ export class RestreamAuthorization extends DurableObject<Env> {
     // captured record. Cached recovery must revalidate the live owner too.
     const current = this.read(); if (current.phase !== 'active' || current.owner !== s.owner || !current.token) throw new Refusal(401);
     if ((!equal(hash, knownAccess) || current.token.access !== s.token.access) && current.token.expires > Date.now() + 60_000) return json(grant(current.token));
+    // Rate limits belong to this grant. Other users behind the same NAT can rotate normally.
+    if (current.cooldown && current.cooldown.until > Date.now()) {
+      throw new Refusal(current.cooldown.status, Math.max(1, Math.ceil((current.cooldown.until - Date.now()) / 1000)));
+    }
+    delete current.cooldown;
     current.phase = 'refreshing'; this.write(current); // Persist rotation ownership before external I/O.
     const job = this.rotate(current); this.refreshJob = job;
     try { return json(await job); } finally { if (this.refreshJob === job) this.refreshJob = undefined; }
@@ -116,6 +130,9 @@ export class RestreamAuthorization extends DurableObject<Env> {
           const current = this.read();
           if (current.phase === 'refreshing' && current.owner === s.owner) {
             current.phase = 'active';
+            if (error instanceof Refusal && error.retryAfter) {
+              current.cooldown = { status: error.status, until: Date.now() + error.retryAfter * 1000 };
+            }
             this.write(current);
           }
         } catch { /* Expired or forgotten during rotation; leave deleted. */ }
