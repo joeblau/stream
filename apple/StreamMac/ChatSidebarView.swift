@@ -22,11 +22,7 @@ private struct ChatComposeRequest: Identifiable {
 }
 
 private enum ChatProviderSeverity: Int, Comparable {
-    case offline = 0
-    case connected = 1
-    case connecting = 2
-    case warning = 3
-    case error = 4
+    case offline, waiting, connected, connecting, warning, error
 
     static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
 }
@@ -59,10 +55,11 @@ private struct ChatProviderStatus: Identifiable, Equatable {
 ///     │              ╰─────────────╯ │
 ///     └──────────────────────────────┘
 ///
-/// The pin beside a name puts that message over Program, in its bottom-right
+/// The pin beside a name puts that message over Program, in its bottom-left
 /// corner, and takes it off again.
 struct ChatSidebarView: View {
     @ObservedObject var coordinator: StudioChatCoordinator
+    @Environment(\.openURL) private var openURL
     @Environment(\.studioReduceMotion) private var reduceMotion
     @State private var scrollAnchor: String?
     @State private var unreadWhileScrolled = 0
@@ -179,6 +176,7 @@ struct ChatSidebarView: View {
             }
         })
         let statuses = providerStatuses(at: now, coveredWriteFailureProviders: coveredWriteFailureProviders)
+        let primary = statuses.max { $0.severity < $1.severity }
         let viewerItems = coordinator.viewerSummaries(at: now)
         let inlineNotices = statuses.filter { $0.showsInlineBanner && !dismissedStatusSignatures.contains($0.signature) }
         let runClock = needsFreshnessClock(at: now, viewerItems: viewerItems)
@@ -205,7 +203,7 @@ struct ChatSidebarView: View {
                 errorBanner(error)
             }
             Divider()
-            messageStream
+            messageStream(waitingDetail: primary?.severity == .waiting ? primary?.detail : nil)
         }
         .frame(maxWidth: .infinity)
         .background {
@@ -278,42 +276,34 @@ struct ChatSidebarView: View {
 
     @ViewBuilder
     private func connectionBadge(statuses: [ChatProviderStatus]) -> some View {
-        let connectedCount = statuses.filter(\.isConnected).count
-        let highestIssue = statuses.filter { $0.severity >= .connecting }.max(by: { $0.severity < $1.severity })
-        if connectedCount > 0 || highestIssue != nil {
+        let connectedCount = statuses.filter { $0.isConnected && $0.severity != .waiting }.count
+        if let primary = statuses.max(by: { $0.severity < $1.severity }), primary.severity != .offline {
             Button {
                 showingConnectionsPopover = true
             } label: {
                 HStack(spacing: 4) {
-                    if let issue = highestIssue {
-                        switch issue.severity {
-                        case .error:
-                            Image(systemName: "xmark.octagon.fill")
-                                .studioTextStyle(.caption2)
-                                .foregroundStyle(.red)
-                                .accessibilityHidden(true)
-                            Text(connectedCount > 0 ? "\(connectedCount) · Failed" : "Failed")
-                                .studioTextStyle(.caption2, weight: .semibold)
-                                .foregroundStyle(.primary)
-                        case .warning:
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .studioTextStyle(.caption2)
-                                .foregroundStyle(.orange)
-                                .accessibilityHidden(true)
-                            Text(connectedCount > 0 ? "\(connectedCount) · Notice" : shortHeaderStatus(issue.statusLabel))
-                                .studioTextStyle(.caption2, weight: .semibold)
-                                .foregroundStyle(.primary)
-                        case .connecting:
-                            ProgressView()
-                                .controlSize(.mini)
-                                .accessibilityHidden(true)
-                            Text(connectedCount > 0 ? "\(connectedCount) · Connecting" : "Connecting")
-                                .studioTextStyle(.caption2, weight: .medium)
-                                .foregroundStyle(.studioSecondary)
-                        case .connected, .offline:
-                            EmptyView()
+                    switch primary.severity {
+                    case .error:
+                        providerSeverityIcon(.error)
+                        Text(connectedCount > 0 ? "\(connectedCount) · Failed" : "Failed")
+                            .studioTextStyle(.caption2, weight: .semibold)
+                    case .warning:
+                        providerSeverityIcon(.warning)
+                        ViewThatFits(in: .horizontal) {
+                            Text(connectedCount > 0 ? "\(connectedCount) · Notice" : shortHeaderStatus(primary.statusLabel))
+                                .fixedSize()
+                            Text("Notice")
                         }
-                    } else {
+                        .studioTextStyle(.caption2, weight: .semibold)
+                    case .connecting:
+                        providerSeverityIcon(.connecting)
+                        Text(connectedCount > 0 ? "\(connectedCount) · Connecting" : "Connecting")
+                            .studioTextStyle(.caption2, weight: .medium)
+                            .foregroundStyle(.studioSecondary)
+                    case .waiting:
+                        Text("Waiting")
+                            .studioTextStyle(.caption2, weight: .semibold)
+                    case .connected:
                         Image(systemName: "checkmark.circle.fill")
                             .studioTextStyle(.caption2)
                             .foregroundStyle(.green)
@@ -321,12 +311,14 @@ struct ChatSidebarView: View {
                         Text(connectedCount == 1 ? "Live" : "\(connectedCount) Live")
                             .studioTextStyle(.caption2, weight: .semibold)
                             .foregroundStyle(.studioSecondary)
+                    case .offline:
+                        EmptyView()
                     }
                 }
                 .lineLimit(1)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 3)
-                .background(badgeBackground(for: highestIssue?.severity), in: Capsule())
+                .background(badgeBackground(for: primary.severity), in: Capsule())
             }
             .buttonStyle(.plain)
             .help(connectionSummaryHelp(statuses))
@@ -337,8 +329,8 @@ struct ChatSidebarView: View {
         }
     }
 
-    private func badgeBackground(for issueSeverity: ChatProviderSeverity?) -> Color {
-        switch issueSeverity {
+    private func badgeBackground(for severity: ChatProviderSeverity) -> Color {
+        switch severity {
         case .error: Color.red.opacity(0.16)
         case .warning: Color.orange.opacity(0.16)
         default: Color.primary.opacity(0.07)
@@ -428,6 +420,11 @@ struct ChatSidebarView: View {
             ProgressView()
                 .controlSize(.mini)
                 .accessibilityHidden(true)
+        case .waiting:
+            Image(systemName: "clock")
+                .studioTextStyle(.caption)
+                .foregroundStyle(.studioSecondary)
+                .accessibilityHidden(true)
         case .connected:
             Image(systemName: "checkmark.circle.fill")
                 .studioTextStyle(.caption)
@@ -458,7 +455,16 @@ struct ChatSidebarView: View {
                             .foregroundStyle(.primary)
                             .lineLimit(1)
                         Spacer(minLength: 4)
-                        if item.severity >= .warning {
+                        if item.provider == .restream && item.isConnected && item.severity == .warning {
+                            Button {
+                                openURL(URL(string: "https://app.restream.io")!)
+                            } label: {
+                                Image(systemName: "arrow.up.right.square")
+                            }
+                            .buttonStyle(.plain)
+                            .help("Open the Restream dashboard")
+                            .accessibilityLabel("Open Restream dashboard")
+                        } else if item.severity >= .warning {
                             Button("Settings…") { coordinator.openCommentSettings() }
                                 .controlSize(.mini)
                                 .buttonStyle(.bordered)
@@ -506,19 +512,15 @@ struct ChatSidebarView: View {
     private func restreamProviderStatus() -> ChatProviderStatus {
         switch coordinator.restream.status {
         case .connected:
-            let failedRelays = coordinator.connections
-                .filter { !$0.key.hasPrefix("direct:") && $0.value.state.caseInsensitiveCompare("error") == .orderedSame }
-                .values.map(\.platform)
-                .sorted()
-            if !failedRelays.isEmpty {
-                let detail = "Relayed channel error: \(failedRelays.joined(separator: ", "))."
+            let channels = coordinator.restreamChannels
+            if let detail = channels.warning {
                 return ChatProviderStatus(
                     provider: .restream,
                     isConnected: true,
                     severity: .warning,
-                    statusLabel: "Relay issue",
+                    statusLabel: "Chat issue",
                     detail: detail,
-                    target: nil,
+                    target: channels.waitingDetail,
                     showsInlineBanner: true,
                     isDismissible: true,
                     signature: "restream|relay-error|\(detail)"
@@ -527,9 +529,9 @@ struct ChatSidebarView: View {
             return ChatProviderStatus(
                 provider: .restream,
                 isConnected: true,
-                severity: .connected,
-                statusLabel: "Connected",
-                detail: nil,
+                severity: channels.allWaiting ? .waiting : .connected,
+                statusLabel: channels.allWaiting ? "Waiting for live chat" : "Connected",
+                detail: channels.waitingDetail,
                 target: nil,
                 showsInlineBanner: false,
                 isDismissible: false,
@@ -1429,7 +1431,7 @@ struct ChatSidebarView: View {
 
     // MARK: - Message Stream
 
-    private var messageStream: some View {
+    private func messageStream(waitingDetail: String?) -> some View {
         let messages = displayedMessages
         let featuredID = coordinator.isFeaturedVisibleOnAir ? coordinator.queue.featuredID : nil
         return ScrollViewReader { proxy in
@@ -1501,14 +1503,14 @@ struct ChatSidebarView: View {
             }
             .overlay {
                 if messages.isEmpty {
-                    emptyState
+                    emptyState(waitingDetail: waitingDetail)
                 }
             }
         }
     }
 
     @ViewBuilder
-    private var emptyState: some View {
+    private func emptyState(waitingDetail: String?) -> some View {
         VStack(spacing: 8) {
             if isFiltering {
                 Image(systemName: "line.3.horizontal.decrease.circle")
@@ -1523,6 +1525,14 @@ struct ChatSidebarView: View {
                     alertEventFilter = nil
                 }
                 .controlSize(.small)
+            } else if let waitingDetail {
+                Text("Waiting for live chat")
+                    .studioTextStyle(.caption)
+                    .foregroundStyle(.studioSecondary)
+                Text(waitingDetail)
+                    .studioTextStyle(.caption2)
+                    .foregroundStyle(.studioSecondary)
+                    .multilineTextAlignment(.center)
             } else if coordinator.isAnyChatConnected {
                 Text("Waiting for messages…")
                     .studioTextStyle(.caption)
@@ -1715,7 +1725,7 @@ private struct ChatMessageRow: View, Equatable {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(isPinned ? "Unpin from Program" : "Pin over Program, bottom right")
+        .help(isPinned ? "Unpin from Program" : "Pin over Program, bottom left")
         .accessibilityLabel(isPinned ? "Unpin \(message.author)’s message from Program"
                                      : "Pin \(message.author)’s message to Program")
     }

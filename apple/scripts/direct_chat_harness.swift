@@ -191,7 +191,7 @@ private func twitchEvent(_ id: String, type: String = "channel.chat.message", au
         switch action {
         case .message(let message): queue.receive(message)
         case .removed(let ids): queue.discard(ids)
-        case .connection(let id, let uuid, _, _): connections[id] = uuid
+        case .connection(let id, let uuid, _, _, _): connections[id] = uuid
         case .closed(let uuid): connections = connections.filter { $0.value != uuid }
         case .heartbeat: break
         }

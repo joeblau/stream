@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreGraphics
+import CoreImage
 import CoreMedia
 import Foundation
 import ImageIO
@@ -27,6 +28,8 @@ private func requireComment(_ value: @autoclosure () throws -> Bool, _ reason: S
         try requireComment(runtime.dispatcher.execute(.showLastComment).error == nil, "First Show Last Comment failed")
         let slot = runtime.chat.selectedSlot!
         try requireComment(runtime.chat.availableSlots.count == 1, "First Show must create one reusable slot")
+        let bottomLeft = LayerTransform(position: .init(x: 0.025, y: 0.735), size: .init(width: 0.52, height: 0.24), anchor: .topLeft)
+        try requireComment(runtime.chat.availableSceneSlots.first?.transform == bottomLeft, "New scene pin missed the lower left")
         try requireComment(!runtime.chat.dropMessage("untrusted external text"), "Drop accepted arbitrary external text")
         try requireComment(runtime.chat.dropMessage(message.id, into: slot), "Normalized local message drop failed")
         try requireComment(runtime.previewProgram.programScene == before, "Drop changed Program before Take")
@@ -98,13 +101,16 @@ private func requireComment(_ value: @autoclosure () throws -> Bool, _ reason: S
         CVPixelBufferLockBaseAddress(pixels, .readOnly)
         let bytes = CVPixelBufferGetBaseAddress(pixels)!.assumingMemoryBound(to: UInt8.self)
         func green(_ x: Int, _ y: Int) -> UInt8 { bytes[y * CVPixelBufferGetBytesPerRow(pixels) + 4 * x + 1] }
-        // A pinned comment sits in Program's lower-right corner: the slot spans
-        // x 874...1872 and y 794...1053 at 1080p, and the chip hugs its right edge.
-        let isCompact = green(1865, 1050) > 220 && green(900, 1005) > 220 && green(1770, 800) > 220
-        let blended = green(1758, 1044)
+        // At 1080p the chip begins 48 px from the left and ends 27 px above
+        // the bottom. Its rounded corner and the old right edge stay clear.
+        let isCompact = green(55, 1050) > 220 && green(900, 1005) > 220 && green(150, 800) > 220
+            && green(1758, 1044) > 220
+        let blended = green(162, 1044)
         CVPixelBufferUnlockBaseAddress(pixels, .readOnly)
         try requireComment(isCompact && blended > 20 && blended < 180,
-                           "Short chat chip must have rounded, translucent edges at the lower right")
+                           "Short chat chip must have rounded, translucent edges at the lower left")
+        try CIContext().writePNGRepresentation(of: CIImage(cvPixelBuffer: pixels), to: folder.appendingPathComponent("PinnedComment.png"),
+            format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!)
         let box = CGSize(width: layer.transform.size.width * 1920 - stagedSecond.padding * 2 - 64 - stagedSecond.padding,
                          height: layer.transform.size.height * 1080 - stagedSecond.padding * 2)
         let avatarLayout = CommentTextLayout.make(text: stagedSecond.text, headerLength: stagedSecond.commentHeaderUTF16Length!,
@@ -162,6 +168,23 @@ private func requireComment(_ value: @autoclosure () throws -> Bool, _ reason: S
         let tiny = CommentTextLayout.make(text: stagedSecond.text, headerLength: stagedSecond.commentHeaderUTF16Length!, requestedFontSize: 42,
             minimumFontSize: 24, fontName: nil, box: CGSize(width: 2, height: 2), alignment: .leading)
         try requireComment(tiny.needsLargerBox, "Impossible size silently clipped comment")
+        runtime.previewProgram.setDirectLiveEditing(true)
+        runtime.chat.createOverlaySlot()
+        let overlay = runtime.chat.availableOverlaySlots.first!
+        guard case .text(var oldText) = overlay.payload else { fatalError("Missing comment overlay") }
+        try requireComment(overlay.transform == bottomLeft && oldText.alignment == .leading, "New all-scenes pin missed the lower left")
+        let oldRight = LayerTransform(position: .init(x: 0.455, y: 0.735), size: bottomLeft.size, anchor: .topLeft)
+        oldText.alignment = .trailing
+        try requireComment(runtime.dispatcher.execute(.setOverlayText(overlay.id, oldText)).error == nil &&
+                           runtime.dispatcher.execute(.setOverlayTransform(overlay.id, oldRight)).error == nil, "Could not prepare previous default")
+        runtime.chat.show(message.id)
+        guard let migrated = runtime.chat.availableOverlaySlots.first, case .text(let pinned) = migrated.payload else { fatalError() }
+        try requireComment(migrated.isVisible && migrated.transform == bottomLeft && pinned.alignment == .leading,
+                           "Pinning in a previous default overlay must move both the slot and the chip to the left")
+        let custom = LayerTransform(position: .init(x: 0.2, y: 0.3), size: bottomLeft.size, anchor: .topLeft)
+        try requireComment(runtime.dispatcher.execute(.setOverlayTransform(overlay.id, custom)).error == nil, "Could not move custom overlay")
+        runtime.chat.show(message.id)
+        try requireComment(runtime.chat.availableOverlaySlots.first?.transform == custom, "Pin moved a custom overlay")
         print("PASS: full bounded long Unicode messages retained across grapheme-safe readable pages; actual native page pixels/media and archive page ranges; staged click/drop/Next Page/Hide; literal public braces; optional bounded avatar pixels/host/decode policy; impossible slot size surfaced. \(avatarLayout.pages.count) native pages. Artifacts: \(folder.path)")
     }
 }

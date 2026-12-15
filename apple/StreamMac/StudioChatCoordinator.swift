@@ -50,7 +50,38 @@ enum StudioGuestPublicChatUpdate {
     private let audienceStylesURL: URL
     private var closed = false
 
-    struct Connection { let uuid: String; let platform: String; let state: String }
+    struct Connection {
+        let uuid: String
+        let platform: String
+        let state: String
+        let restreamIssue: StudioRestreamIssue?
+    }
+
+    struct RestreamChannels {
+        let allWaiting: Bool
+        let waitingDetail: String?
+        let warning: String?
+    }
+
+    var restreamChannels: RestreamChannels {
+        var waiting = Set<String>(), warnings = Set<String>()
+        var hasActiveChannel = false
+        for (id, channel) in connections where !id.hasPrefix("direct:") {
+            guard let issue = channel.restreamIssue else {
+                hasActiveChannel = true
+                continue
+            }
+            let detail = issue.detail(for: channel.platform)
+            if issue.isWaitingForBroadcast { waiting.insert(detail) }
+            else { warnings.insert(detail) }
+        }
+        return RestreamChannels(
+            allWaiting: !waiting.isEmpty && !hasActiveChannel && warnings.isEmpty,
+            waitingDetail: waiting.isEmpty ? nil : waiting.sorted().joined(separator: "\n"),
+            warning: warnings.isEmpty ? nil : warnings.sorted().joined(separator: "\n")
+        )
+    }
+
     struct SlotPreferences: Codable { var version = 1; var slots: [LayerID]; var alertSlots: [LayerID]? = nil }
     private struct AudiencePreferences: Codable { var version = 1; var styles: [String: String] }
 
@@ -77,12 +108,12 @@ enum StudioGuestPublicChatUpdate {
             }
         }
         restream.onStudioEnvelope = { [weak self] data in self?.receive(data) }
-        // Signing out of one adapter cannot clear another adapter's messages,
-        // curated queue, favorites, or reading position.
+        // A new socket gets a fresh snapshot of enabled channels. Keep direct
+        // readers, their emote loads and the curated message queue intact.
         restream.onStudioReset = { [weak self] in
-            self?.cancelStaticEmoteLoads()
-            self?.sourceEpochs = self?.sourceEpochs.filter { $0.key.hasPrefix("direct:") } ?? [:]
-            self?.connections = self?.connections.filter { $0.key.hasPrefix("direct:") } ?? [:]
+            guard let self else { return }
+            sourceEpochs = sourceEpochs.filter { $0.key.hasPrefix("direct:") }
+            connections = connections.filter { $0.key.hasPrefix("direct:") }
         }
     }
     private static func preferenceData(at url: URL, limit: Int) -> Data? {
@@ -136,16 +167,19 @@ enum StudioGuestPublicChatUpdate {
                 guestPublicUpdates.send(.message(message))
             }
         case .heartbeat: break
-        case .connection(let id, let uuid, let platform, let state):
+        case .connection(let id, let uuid, let platform, let state, let restreamIssue):
             if connections[id] != nil || connections.count < 64 {
                 if connections[id]?.uuid != uuid || connections[id]?.state != state {
-                    cancelStaticEmoteLoads(); sourceEpochs[id] = UUID()
+                    if id.hasPrefix("direct:") { cancelStaticEmoteLoads() }
+                    sourceEpochs[id] = UUID()
                 }
-                connections[id] = .init(uuid: uuid, platform: platform, state: state)
+                connections[id] = .init(uuid: uuid, platform: platform, state: state, restreamIssue: restreamIssue)
             }
         case .closed(let uuid):
-            cancelStaticEmoteLoads()
-            for id in connections.keys where connections[id]?.uuid == uuid { sourceEpochs[id] = nil }
+            for id in connections.keys where connections[id]?.uuid == uuid {
+                if id.hasPrefix("direct:") { cancelStaticEmoteLoads() }
+                sourceEpochs[id] = nil
+            }
             connections = connections.filter { $0.value.uuid != uuid }
         case .removed(let ids):
             cancelStaticEmoteLoads(); for id in ids { emoteMessageEpochs[id] = nil }
@@ -334,7 +368,7 @@ enum StudioGuestPublicChatUpdate {
         let before = Set(dispatcher.controllerOverlays().map(\.id))
         var payload = TextSourcePayload(text: "")
         payload.fontSize = 32; payload.backgroundColorHex = "#101010CC"
-        payload.padding = 20; payload.overflow = .scaleDown; payload.alignment = .trailing
+        payload.padding = 20; payload.overflow = .scaleDown
         guard run(.addOverlay(.text(payload))),
               let layer = dispatcher.controllerOverlays().first(where: { !before.contains($0.id) }) else { return }
         guard run(.renameOverlay(layer.id, to: "Comment Overlay")),
@@ -350,15 +384,13 @@ enum StudioGuestPublicChatUpdate {
         createSlot(alert: true)
     }
     private static let originalSlotFrame = LayerTransform(position: .init(x: 0.08, y: 0.65), size: .init(width: 0.84, height: 0.28), anchor: .topLeft)
-    /// Where the comment chip sat before pinning moved it: along the bottom, hugging the left.
-    private static let bottomLeftChipFrame = LayerTransform(position: .init(x: 0.025, y: 0.735), size: .init(width: 0.86, height: 0.24), anchor: .topLeft)
-    /// A pinned comment sits in Program's bottom-right corner. The chip hugs
-    /// its text, so the slot's trailing alignment holds it against that corner.
-    private static let chipFrame = LayerTransform(position: .init(x: 0.455, y: 0.735), size: .init(width: 0.52, height: 0.24), anchor: .topLeft)
-    /// A slot still at a placement Stream chose moves to the pinned corner;
-    /// one the producer has moved or resized stays where they put it.
-    private static func usesStockPlacement(_ layer: LayerNode) -> Bool {
-        layer.transform == originalSlotFrame || layer.transform == bottomLeftChipFrame
+    /// Keep the chip 2.5% in from Program's left and bottom edges.
+    private static let chipFrame = LayerTransform(position: .init(x: 0.025, y: 0.735), size: .init(width: 0.52, height: 0.24), anchor: .topLeft)
+    private static let legacyWideFrame = LayerTransform(position: .init(x: 0.025, y: 0.735), size: .init(width: 0.86, height: 0.24), anchor: .topLeft)
+    private static let legacyRightFrame = LayerTransform(position: .init(x: 0.455, y: 0.735), size: .init(width: 0.52, height: 0.24), anchor: .topLeft)
+    /// Move previous defaults on the next pin, leaving custom placements alone.
+    private static func usesLegacyPlacement(_ layer: LayerNode) -> Bool {
+        layer.transform == originalSlotFrame || layer.transform == legacyWideFrame || layer.transform == legacyRightFrame
     }
 
     private func createSlot(alert: Bool) {
@@ -369,7 +401,6 @@ enum StudioGuestPublicChatUpdate {
         var payload = TextSourcePayload(text: "")
         payload.fontSize = alert ? 42 : 32; payload.backgroundColorHex = alert ? "#171717E6" : "#101010CC"
         payload.padding = 20; payload.overflow = .scaleDown
-        if !alert { payload.alignment = .trailing }
         guard run(.addLayer(.text(payload), in: scene.id)),
               let layer = previewProgram?.stagedScene?.layers.first(where: { !before.contains($0.id) }) else { return }
         let transform = alert ? Self.originalSlotFrame : Self.chipFrame
@@ -468,8 +499,8 @@ enum StudioGuestPublicChatUpdate {
         }
         payload.boxSizing = .fixed; payload.wraps = true; payload.overflow = .scaleDown
         payload.recordingChatMessageID = message.id
-        let relocates = Self.usesStockPlacement(layer)
-        if relocates { payload.alignment = .trailing }
+        let relocates = Self.usesLegacyPlacement(layer)
+        if relocates { payload.alignment = .leading }
         var commands: [StudioCommand] = []
         if isOverlay {
             if relocates {

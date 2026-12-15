@@ -11,7 +11,33 @@ import Foundation
         guard case .message(let result) = StudioRestreamDecoder.decode(data) else { fatalError("Expected public message") }
         return result
     }
+    static func checkChannelStatus() throws {
+        func connection(_ source: Int, _ reason: String?, status: String = "error") throws -> (String, StudioRestreamIssue?) {
+            var payload: [String: Any] = ["connectionIdentifier": "channel", "connectionUuid": "uuid",
+                                          "eventSourceId": source, "status": status]
+            payload["reason"] = reason
+            let data = try JSONSerialization.data(withJSONObject: ["action": "connection_info", "payload": payload])
+            guard case .connection(_, _, let platform, _, let issue) = StudioRestreamDecoder.decode(data)
+            else { fatalError("Missing channel status") }
+            return (platform, issue)
+        }
+        for reason in ["event_not_started", "youtube_livechat_ended", "youtube_broadcast_completed"] {
+            let (platform, issue) = try connection(13, reason)
+            precondition(platform == "YouTube" && issue?.isWaitingForBroadcast == true)
+        }
+        let facebook = message(try event("facebook", type: 13))
+        precondition(facebook.platform == "Facebook", "A message type is distinct from a channel source")
+        let expired = try connection(13, "restream_channel_connection_expired")
+        precondition(expired.1 == .expired && expired.1?.isWaitingForBroadcast == false)
+        let recovered = try connection(13, "youtube_livechat_ended", status: "connected")
+        precondition(recovered.1 == nil)
+        for reason in [nil, "unexpected", String(repeating: "x", count: 129)] {
+            let (platform, issue) = try connection(999, reason)
+            precondition(platform == "Restream source 999" && issue == .unknown && issue?.isWaitingForBroadcast == false)
+        }
+    }
     static func main() throws {
+        try checkChannelStatus()
         let replyPayload: [String: Any] = ["replyUuid": "reply-1", "text": "hello", "eventSourceId": 1, "connectionIdentifiers": [String]()]
         let replyData = try JSONSerialization.data(withJSONObject: ["action": "reply_created", "payload": replyPayload])
         let reply = message(replyData)

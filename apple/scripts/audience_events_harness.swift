@@ -9,6 +9,37 @@ private func requireAudience(_ value: @autoclosure () -> Bool, _ reason: String)
 }
 
 @main @MainActor private enum AudienceEventsHarness {
+    static func checkRestreamChannels(_ chat: StudioChatCoordinator) throws {
+        func update(_ id: String, _ uuid: String, _ source: Int, _ status: String, _ reason: String) throws {
+            let data = try JSONSerialization.data(withJSONObject: ["action": "connection_info", "payload": [
+                "connectionIdentifier": id, "connectionUuid": uuid, "eventSourceId": source,
+                "status": status, "reason": reason]])
+            chat.restream.onStudioEnvelope?(data)
+        }
+        chat.receive(.connection(id: "direct:twitch:test", uuid: "direct", platform: "Twitch", state: "Connected"))
+        try update("yt", "old", 13, "error", "youtube_livechat_ended")
+        requireAudience(chat.restreamChannels.allWaiting && chat.restreamChannels.warning == nil
+                        && chat.restreamChannels.waitingDetail?.contains("YouTube") == true,
+                        "An ended YouTube chat asked for account repair")
+        try update("tw", "second", 2, "connected", "")
+        requireAudience(!chat.restreamChannels.allWaiting && chat.restreamChannels.warning == nil,
+                        "An inactive channel masked another live chat")
+        try update("yt", "new", 13, "error", "restream_channel_connection_expired")
+        chat.receive(.closed(uuid: "old"))
+        requireAudience(chat.restreamChannels.warning?.contains("YouTube access expired") == true,
+                        "A late close hid the replacement channel's failure")
+        try update("yt", "new", 13, "connected", "restream_channel_connection_expired")
+        requireAudience(chat.restreamChannels.warning == nil, "Recovery retained an expired-channel warning")
+        try update("yt", "new", 13, "error", "private-unknown-reason")
+        requireAudience(chat.restreamChannels.warning?.contains("private") == false,
+                        "Unknown errors must warn without echoing server data")
+        chat.restream.disconnectStudioSession()
+        requireAudience(chat.restreamChannels.warning == nil && chat.connections.count == 1
+                        && chat.connections["direct:twitch:test"]?.uuid == "direct",
+                        "Socket teardown retained stale channels or removed a direct reader")
+        chat.receive(.closed(uuid: "direct"))
+    }
+
     static func event(_ id: String, type: Int = 7, body: String = "Thank you 👩🏽‍🚀 世界 {host}") throws -> Data {
         try JSONSerialization.data(withJSONObject: ["action": "event", "payload": [
             "connectionIdentifier": "owned-provider-fixture", "eventTypeId": type,
@@ -40,6 +71,7 @@ private func requireAudience(_ value: @autoclosure () -> Bool, _ reason: String)
         let runtime = workspace.runtime, chat = runtime.chat, preview = runtime.previewProgram
         preview.setDirectLiveEditing(false)
         defer { chat.shutdown(); runtime.interviews.shutdown(); runtime.controller.retireGuestMedia() }
+        try checkRestreamChannels(chat)
         // Exercise the same retained manager bound to native settings/sidebar
         // and the actual guest status encoder, with nil validation credentials.
         // No provider grant or network feed is created by this projection test.

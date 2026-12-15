@@ -13,6 +13,14 @@ and no-replay behavior are described in [NATIVE_GUEST_PUBLIC_CHAT.md](NATIVE_GUE
 | Restream | Existing public aggregated reader; adapter resets preserve other providers and local curation. | Existing staged comment actions. | No provider write is inferred from relay identity. Restream public replies/moderation are not implemented. |
 | Other direct providers | Explicitly unavailable. Ordinary relay publishing remains available. | None. | An ingest credential proves neither chat access nor an approved provider connector. |
 
+### Restream channel status
+
+Click the badge next to **Chat** to see each connection. Stream can be connected to Restream while Restream is waiting for a YouTube broadcast. [Restream source 13 is YouTube](https://developers.restream.io/chat/event-sources). YouTube chat is tied to an individual broadcast. When it ends, or before the first broadcast, the sidebar shows **Waiting** if no other chat is active. Signing in to Stream again won’t start a broadcast.
+
+If Restream reports expired channel access, reconnect the affected channel in the [Restream dashboard](https://app.restream.io). A manually added RTMP channel cannot supply chat. [Restream’s connection reasons](https://developers.restream.io/chat/connections) describe these states. Every chat reconnect rebuilds the channel list while keeping direct readers, queued messages and favorites.
+
+### Direct chat actions
+
 Writes require operator confirmation and current connected/granted/owned context. The composer starts with no selected destination; a review captures exact account, broadcast and reader generation. An account or broadcast change invalidates the review. Each chosen provider receives one request and a separate receipt, including partial success. Send requests honor Twitch `is_sent` and create no local message echo. A missing/rejected/uncertain response is not treated as delivered. **Stop Waiting** cancels local work. A write operation that has begun reports an unknown provider outcome because cancellation cannot undo a provider action; cancellation before it begins reports not sent. Nothing is automatically replayed after reconnect, cooldown, cancellation, project change or recovery.
 
 Deletes always supply the selected provider message ID: Twitch never sends a delete without `message_id`, which would clear a channel. Timeout and ban require a separate author/target confirmation. Owner/moderator messages are conservatively protected; Twitch messages older than six hours cannot be deleted locally. API permission checks can still reject a grant. Successful delete responses and validated ban resources remove only known matching messages, favorites and queued selections, including a staged featured comment. An uncertain response leaves local messages intact. Staged changes reach Program with **Take** unless Direct Live Editing applies them immediately.

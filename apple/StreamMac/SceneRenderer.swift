@@ -1324,7 +1324,7 @@ final class SceneRenderer {
         let height = max(side, textHeight) + 2 * padding
         let bubbleWidth = textWidth + avatarInset + 2 * padding
         // The chip hugs its text; the layer's horizontal alignment picks the
-        // edge of the box it sits against (a pinned comment hugs the right).
+        // edge of the box it sits against.
         let originX: CGFloat
         switch payload.alignment {
         case .leading: originX = 0

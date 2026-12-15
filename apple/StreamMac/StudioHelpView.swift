@@ -47,7 +47,7 @@ struct StudioHelpTopic: Hashable, Identifiable {
         ]),
         StudioHelpTopic(title: "Chat and Comment Queue", systemImage: "bubble.left.and.bubble.right.fill", tint: .green, paragraphs: [
             "Use Restream in Settings › Comments or explicitly Read Public Chat for an authorized YouTube/Twitch account.",
-            "Search/filter public messages, favorite them and build a queue. The pin beside a name puts that message over Program, in the bottom-right corner, and takes it off again immediately.",
+            "Search or filter public messages, favorite them and build a queue. Pin a message to show it in the bottom-left corner of Program by default. Click the pin again to remove it.",
             "Long comments use complete pages: Previous/Next Page stages each page. Avatar is off by default and loads only available supported public images.",
             "Reply/delete require the actual provider's granted permissions; threaded YouTube replies are unavailable.",
             "Static Twitch emote tiles are off by default; explicitly enable them, then stage a supported tile; it reaches Program immediately. Animated and inline image emotes remain unavailable.",

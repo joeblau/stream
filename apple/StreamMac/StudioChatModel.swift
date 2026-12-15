@@ -122,10 +122,51 @@ enum StudioChatActivity: String, Sendable {
 
 enum StudioChatAction: Sendable {
     case message(StudioChatMessage)
-    case connection(id: String, uuid: String, platform: String, state: String)
+    case connection(id: String, uuid: String, platform: String, state: String, restreamIssue: StudioRestreamIssue? = nil)
     case closed(uuid: String)
     case heartbeat
     case removed(ids: [String])
+}
+
+/// Restream reports both inactive broadcasts and channel failures as "error".
+/// Only documented reasons enter the model. Never display arbitrary server text.
+/// https://developers.restream.io/chat/connections
+enum StudioRestreamIssue: String, Sendable {
+    case eventNotStarted = "event_not_started"
+    case youtubeChatEnded = "youtube_livechat_ended"
+    case youtubeBroadcastCompleted = "youtube_broadcast_completed"
+    case facebookNotLive = "facebook_event_not_live"
+    case expired = "restream_channel_connection_expired"
+    case discordToken = "discord_invalid_refresh_token"
+    case manualChannel = "channel_added_manually"
+    case serviceError = "internal"
+    case unknown
+
+    var isWaitingForBroadcast: Bool {
+        switch self {
+        case .eventNotStarted, .youtubeChatEnded, .youtubeBroadcastCompleted, .facebookNotLive: true
+        default: false
+        }
+    }
+
+    func detail(for platform: String) -> String {
+        switch self {
+        case .eventNotStarted, .facebookNotLive:
+            "\(platform) chat is waiting for a live broadcast through Restream."
+        case .youtubeChatEnded, .youtubeBroadcastCompleted:
+            "\(platform) chat ended. Waiting for the next live broadcast."
+        case .expired:
+            "\(platform) access expired. Reconnect the channel in Restream."
+        case .discordToken:
+            "Reconnect Discord in Restream Chat settings."
+        case .manualChannel:
+            "Restream can’t read chat for the manually added \(platform) channel."
+        case .serviceError:
+            "Restream had trouble connecting to \(platform) chat. Retry in Restream."
+        case .unknown:
+            "Restream can’t read \(platform) chat. Check the channel in Restream."
+        }
+    }
 }
 
 /// Documented public Restream events only. Unknown events and private whispers
@@ -145,7 +186,11 @@ enum StudioRestreamDecoder {
            let uuid = bounded(payload["connectionUuid"], limit: 256),
            let state = payload["status"] as? String,
            ["connecting", "connected", "error"].contains(state) {
-            return .connection(id: id, uuid: uuid, platform: platform(payload["eventSourceId"] as? Int), state: state)
+            let issue: StudioRestreamIssue? = state == "error"
+                ? bounded(payload["reason"], limit: 128).flatMap(StudioRestreamIssue.init(rawValue:)) ?? .unknown
+                : nil
+            return .connection(id: id, uuid: uuid, platform: platform(payload["eventSourceId"] as? Int),
+                               state: state, restreamIssue: issue)
         }
         let seconds = object["timestamp"] as? Double
         let validTime = seconds.flatMap { $0.isFinite && $0 > 0 && $0 < 253_402_300_800 ? Date(timeIntervalSince1970: $0) : nil }
@@ -201,7 +246,25 @@ enum StudioRestreamDecoder {
         22: ("Trovo", "Text"), 23: ("YouTube", "Milestone"), 24: ("X", "Text"),
         25: ("Kick", "Text"), 28: ("YouTube", "Membership"), 29: ("YouTube", "Gift"), 32: ("Rumble", "Text")
     ]
-    private static func platform(_ id: Int?) -> String { "Restream source \(id.map(String.init) ?? "unknown")" }
+    // Connection eventSourceId and message eventTypeId use separate tables.
+    // https://developers.restream.io/chat/event-sources
+    private static func platform(_ id: Int?) -> String {
+        switch id {
+        case 1: "Restream"
+        case 2: "Twitch"
+        case 13: "YouTube"
+        case 19, 20: "Facebook"
+        case 24: "DLive"
+        case 25: "Discord"
+        case 26: "LinkedIn"
+        case 27: "Trovo"
+        case 28: "X"
+        case 29: "Kick"
+        case 33: "Rumble"
+        case let id?: "Restream source \(id)"
+        case nil: "Unknown channel"
+        }
+    }
 }
 
 struct StudioChatQueue: Sendable {

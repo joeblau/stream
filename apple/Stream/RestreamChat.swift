@@ -255,6 +255,11 @@ final class RestreamChat: NSObject {
             wsSession?.invalidateAndCancel()
             wsSession = nil
         }
+        #if os(macOS)
+        // Channels removed while disconnected won't send connection_closed
+        // on the replacement socket. Discard the old snapshot on every retry.
+        onStudioReset?()
+        #endif
     }
 
     var hasCredentials: Bool { usesAuthorizationService || personal != nil }
@@ -292,7 +297,6 @@ final class RestreamChat: NSObject {
         }
         brokerURL = broker.origin.absoluteString; loadBrokerSession(); status = .signedOut
         #if os(macOS)
-        onStudioReset?()
         notifyProviderAuthorizationChange()
         #endif
         return true
@@ -347,7 +351,6 @@ final class RestreamChat: NSObject {
         status = saved ? (hasCredentials ? .signedOut : .needsCredentials)
             : .failed("Connection stopped. Stored authorization removal failed; retry sign-out when local storage is available.")
         #if os(macOS)
-        onStudioReset?()
         notifyProviderAuthorizationChange()
         #endif
     }
@@ -359,7 +362,6 @@ final class RestreamChat: NSObject {
         closeWebSocket(invalidateSession: true)
         status = hasCredentials ? .signedOut : .needsCredentials
         #if os(macOS)
-        onStudioReset?()
         notifyProviderAuthorizationChange()
         #endif
     }
@@ -635,9 +637,6 @@ final class RestreamChat: NSObject {
                 guard let self, self.webSocket === socket else { return }
                 guard self.hasCredentials, self.accessToken != nil else {
                     self.closeWebSocket(invalidateSession: true); self.status = .signedOut
-                    #if os(macOS)
-                    self.onStudioReset?()
-                    #endif
                     return
                 }
                 switch result {
