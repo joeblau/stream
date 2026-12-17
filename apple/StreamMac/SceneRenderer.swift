@@ -5,6 +5,7 @@ import CoreText
 import CoreVideo
 import Metal
 import StreamCore
+import os.lock
 
 /// Composites one scene graph onto the output-profile canvas using a single
 /// reused Metal-backed `CIContext` and a `CVPixelBufferPool` sized to the
@@ -217,12 +218,16 @@ final class SceneRenderer {
     /// the full content + pixel-size descriptor, so a static overlay draws
     /// once and is composited from cache every frame after. Bounded — a
     /// resize drag churns sizes, so the cache clears itself past the cap.
-    private struct GeneratedKey: Hashable {
+    fileprivate struct GeneratedKey: Hashable {
         let descriptor: String
         let width: Int
         let height: Int
     }
-    private var generatedCache: [GeneratedKey: CIImage] = [:]
+    private struct GeneratedRaster {
+        var ciImage: CIImage?
+        var texture: MTLTexture?
+    }
+    private var generatedCache: [GeneratedKey: GeneratedRaster] = [:]
     private var generatedCacheOrder: [GeneratedKey] = []
     private let generatedCacheLimit = 64
     private var generatedCacheBytes = 0
@@ -262,13 +267,42 @@ final class SceneRenderer {
     #if DEBUG
     /// Direct Core Text raster inspection when CI/Metal services are unavailable.
     func debugGeneratedRasters() -> [CGImage] {
-        generatedCache.sorted { $0.key.descriptor < $1.key.descriptor }.compactMap { $0.value.cgImage }
+        generatedCache.sorted { $0.key.descriptor < $1.key.descriptor }.compactMap { $0.value.ciImage?.cgImage }
     }
-    var debugNestedCacheCount: Int { nestedCache.count }
+    var debugNestedCacheCount: Int { nestedCache.count + nestedMetalCache.count }
     #endif
 
-    private(set) var kernelMetrics = CompositionKernelMetrics()
+    private let metricsBox = MetricsBox()
+    var kernelMetrics: CompositionKernelMetrics {
+        drainPendingMetricSamples()
+        return metricsBox.snapshot()
+    }
     private var completedRenderCount = 0
+
+    // MARK: - Direct Metal TBDR compositor state
+
+    private let metalShared: DirectMetalShared?
+    private var cvMetalTextureCache: CVMetalTextureCache?
+    private var metalFrameCounter = 0
+    private var inFlightFences: [FrameGPUFence] = []
+    private var pendingSampledCBs: [SampledCommandBuffer] = []
+    private var premulColorCache: [String: SIMD4<Float>] = [:]
+    private var shapeColorCache: [String: SIMD4<Float>] = [:]
+    private var nestedMetalCache: [GeneratedKey: MTLTexture] = [:]
+    private var textPrepCache: [TextPrepKey: TextPrepEntry] = [:]
+    private var tickerPrepCache: [TickerPrepKey: TickerPrepEntry] = [:]
+    private var shadowCache: [ShadowCacheKey: CachedShadow] = [:]
+    private var shadowCacheOrder: [ShadowCacheKey] = []
+    private var imageTextureCache: [ObjectIdentifier: CachedImageTexture] = [:]
+    private var cpuBufferTextureCache: [ObjectIdentifier: CachedCPUBufferTexture] = [:]
+    private var transitionTexA: MTLTexture?
+    private var transitionTexB: MTLTexture?
+    private var transitionTexWidth = 0
+    private var transitionTexHeight = 0
+
+    deinit {
+        drainInFlightFences()
+    }
 
     init(sourceEffectsProvider: @escaping () -> [SourceDefinitionID: SourceEffects] =
             { SourceEffectsStore.shared.snapshot() },
@@ -293,12 +327,26 @@ final class SceneRenderer {
             .cacheIntermediates: false
         ]
         if usesSoftwareRendering { options[.useSoftwareRenderer] = true }
-        if !usesSoftwareRendering, let device = MTLCreateSystemDefaultDevice() {
+        if !usesSoftwareRendering, let shared = DirectMetalShared.shared {
+            metalShared = shared
+            ciContext = CIContext(mtlDevice: shared.device, options: options)
+            metricsBox.setBackend("Core Image on Metal: \(String(shared.device.name.prefix(128)))")
+            let cacheAttrs: [String: Any] = [
+                kCVMetalTextureCacheMaximumTextureAgeKey as String: 0.5
+            ]
+            var cache: CVMetalTextureCache?
+            if CVMetalTextureCacheCreate(kCFAllocatorDefault, cacheAttrs as CFDictionary,
+                                         shared.device, nil, &cache) == kCVReturnSuccess {
+                cvMetalTextureCache = cache
+            }
+        } else if !usesSoftwareRendering, let device = MTLCreateSystemDefaultDevice() {
+            metalShared = nil
             ciContext = CIContext(mtlDevice: device, options: options)
-            kernelMetrics.backend = "Core Image on Metal: \(String(device.name.prefix(128)))"
+            metricsBox.setBackend("Core Image on Metal: \(String(device.name.prefix(128)))")
         } else {
+            metalShared = nil
             ciContext = CIContext(options: options)
-            kernelMetrics.unavailableReason = usesSoftwareRendering ? "Software renderer selected." : "No Metal device available."
+            metricsBox.setUnavailableReason(usesSoftwareRendering ? "Software renderer selected." : "No Metal device available.")
         }
     }
 
@@ -366,12 +414,35 @@ final class SceneRenderer {
         // next appearance replays the timing).
         currentPresentationSeconds = CMTimeGetSeconds(presentationTime)
         currentGuestPresentationTime = presentationTime
-        textTimingSeen.removeAll()
+        textTimingSeen.removeAll(keepingCapacity: true)
         chatMasks.removeAll(keepingCapacity: true)
         placedNestedChat.removeAll(keepingCapacity: true)
         renderedCommentPages.removeAll(keepingCapacity: true)
         collectingChat = RecordingChatPaintDemand.shared.isRequested
         layerMotionPlan = nil
+
+        if !usesSoftwareRendering, !collectingChat,
+           (annotations.strokes[scene.id]?.isEmpty ?? true),
+           annotations.pointer?.sceneID != scene.id,
+           let directFrame = tryRenderDirectMetal(
+               scene: scene,
+               overlayContext: overlayContext,
+               canvas: canvas,
+               width: outWidth,
+               height: outHeight,
+               frames: frames,
+               sourcePayloads: sourcePayloads,
+               scenes: scenes,
+               presentationTime: presentationTime,
+               frameDuration: frameDuration,
+               sequence: sequence,
+               layerOpacity: layerOpacity,
+               exitingLayers: exitingLayers,
+               stinger: stinger) {
+            pruneTextTimingAnchors()
+            return directFrame
+        }
+        textTimingSeen.removeAll(keepingCapacity: true)
 
         var output = sceneComposite(scene, overlayContext: overlayContext, canvas: canvas,
                                     frames: frames, sourcePayloads: sourcePayloads,
@@ -425,13 +496,33 @@ final class SceneRenderer {
         currentFrameIntervalMs = max(1, CMTimeGetSeconds(frameDuration) * 1000)
         currentPresentationSeconds = CMTimeGetSeconds(presentationTime)
         currentGuestPresentationTime = presentationTime
-        textTimingSeen.removeAll()
+        textTimingSeen.removeAll(keepingCapacity: true)
         chatMasks.removeAll(keepingCapacity: true)
         placedNestedChat.removeAll(keepingCapacity: true)
         renderedCommentPages.removeAll(keepingCapacity: true)
         collectingChat = RecordingChatPaintDemand.shared.isRequested
         layerMotionPlan = nil
         defer { layerMotionPlan = nil }
+
+        if !usesSoftwareRendering, !collectingChat, blend.style != .layerMotion,
+           let directFrame = tryRenderTransitionDirectMetal(
+               from: from,
+               to: to,
+               blend: blend,
+               overlayContext: overlayContext,
+               canvas: canvas,
+               width: outWidth,
+               height: outHeight,
+               frames: frames,
+               sourcePayloads: sourcePayloads,
+               scenes: scenes,
+               presentationTime: presentationTime,
+               frameDuration: frameDuration,
+               sequence: sequence) {
+            pruneTextTimingAnchors()
+            return directFrame
+        }
+        textTimingSeen.removeAll(keepingCapacity: true)
 
         var output: CIImage
         if blend.style == .layerMotion {
@@ -630,24 +721,8 @@ final class SceneRenderer {
                         presentationTime: CMTime,
                         frameDuration: CMTime,
                         sequence: Int64) -> CompositedFrame? {
-        let outBuffer: CVPixelBuffer
-        if let frameAllocator {
-            guard frameAllocator.descriptor.width == outWidth,
-                  frameAllocator.descriptor.height == outHeight,
-                  frameAllocator.allocationThreshold == 4,
-                  let allocated = try? frameAllocator.allocatePixelBuffer() else { return nil }
-            outBuffer = allocated
-        } else {
-            guard let pool = ensurePool(width: outWidth, height: outHeight) else { return nil }
-            // Standalone render validation retains the original cap. Shipping
-            // Engine/ISO renderers inject an admitted source bank at this cap.
-            let allocationLimit = [kCVPixelBufferPoolAllocationThresholdKey as String: 4] as CFDictionary
-            var out: CVPixelBuffer?
-            guard CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
-                kCFAllocatorDefault, pool, allocationLimit, &out
-            ) == kCVReturnSuccess, let allocated = out else { return nil }
-            outBuffer = allocated
-        }
+        drainInFlightFences()
+        guard let outBuffer = allocateOutputBuffer(width: outWidth, height: outHeight) else { return nil }
 
         if usesSoftwareRendering {
             CVPixelBufferLockBaseAddress(outBuffer, [])
@@ -659,7 +734,7 @@ final class SceneRenderer {
             CVPixelBufferUnlockBaseAddress(outBuffer, [])
         } else {
             completedRenderCount += 1
-            if kernelMetrics.backend != "unavailable", completedRenderCount % 30 == 1 {
+            if metricsBox.backend != "unavailable", completedRenderCount % 30 == 1 {
                 // Sample one actual render task per thirty frames. Never infer
                 // GPU utilization from CPU wall time or insert an empty GPU job.
                 let destination = CIRenderDestination(pixelBuffer: outBuffer)
@@ -667,10 +742,9 @@ final class SceneRenderer {
                 do {
                     let task = try ciContext.startTask(toRender: output, from: canvas, to: destination, at: .zero)
                     let info = try task.waitUntilCompleted()
-                    kernelMetrics.record(seconds: info.kernelExecutionTime)
+                    metricsBox.record(seconds: info.kernelExecutionTime)
                 } catch {
-                    kernelMetrics.unavailableSamples += 1
-                    kernelMetrics.unavailableReason = "Core Image render-task timing unavailable."
+                    metricsBox.recordUnavailable(reason: "Core Image render-task timing unavailable.")
                     ciContext.render(output, to: outBuffer, bounds: canvas, colorSpace: workingColorSpace)
                 }
             } else {
@@ -1221,8 +1295,14 @@ final class SceneRenderer {
         // Font-dependent rasters, layouts and baked nested scenes must refresh
         // even when every document/style value stays identical.
         generatedCache.removeAll(keepingCapacity: true)
+        generatedCacheOrder.removeAll(keepingCapacity: true)
         generatedCacheBytes = 0
         nestedCache.removeAll(keepingCapacity: true)
+        nestedMetalCache.removeAll(keepingCapacity: true)
+        textPrepCache.removeAll(keepingCapacity: true)
+        tickerPrepCache.removeAll(keepingCapacity: true)
+        shadowCache.removeAll(keepingCapacity: true)
+        shadowCacheOrder.removeAll(keepingCapacity: true)
         commentLayouts.removeAll(keepingCapacity: true)
         tickerLines.removeAll(keepingCapacity: true)
     }
@@ -1255,12 +1335,12 @@ final class SceneRenderer {
     /// without bound.
     private func generated(key: GeneratedKey,
                            draw: (CGContext, CGRect) -> Void) -> CIImage? {
-        if let cached = generatedCache[key] {
+        if let cached = generatedCache[key], let ci = cached.ciImage {
             if generatedCacheOrder.last != key {
                 generatedCacheOrder.removeAll { $0 == key }
                 generatedCacheOrder.append(key)
             }
-            return cached
+            return ci
         }
         let rasterBytes = key.width * key.height * 4
         // Evict oldest entries incrementally (LRU) instead of wiping every cached
@@ -1286,9 +1366,14 @@ final class SceneRenderer {
         guard let cgImage = context.makeImage() else { return nil }
         let image = CIImage(cgImage: cgImage)
         if rasterBytes <= Self.generatedCacheByteLimit {
-            generatedCache[key] = image
-            generatedCacheOrder.append(key)
-            generatedCacheBytes += rasterBytes
+            var entry = generatedCache[key] ?? GeneratedRaster(ciImage: nil, texture: nil)
+            let wasPresent = generatedCache[key] != nil
+            entry.ciImage = image
+            generatedCache[key] = entry
+            if !wasPresent {
+                generatedCacheOrder.append(key)
+                generatedCacheBytes += rasterBytes
+            }
         }
         return image
     }
@@ -2310,14 +2395,22 @@ final class SceneRenderer {
 
     func setFrameAllocator(_ allocator: RawVideoResourceBank) {
         guard frameAllocator?.id != allocator.id else { return }
+        drainInFlightFences()
         frameAllocator = allocator
         pool = nil
         formatDescription = nil
+        if let cache = cvMetalTextureCache {
+            CVMetalTextureCacheFlush(cache, 0)
+        }
     }
 
     private func ensurePool(width: Int, height: Int) -> CVPixelBufferPool? {
         if let pool, width == poolWidth, height == poolHeight {
             return pool
+        }
+        drainInFlightFences()
+        if let cache = cvMetalTextureCache {
+            CVMetalTextureCacheFlush(cache, 0)
         }
         var attrs: [String: Any] = [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
@@ -2380,5 +2473,2951 @@ final class SceneRenderer {
         roundedMaskCache[key] = mask
         roundedMaskOrder.append(key)
         return mask
+    }
+}
+
+// MARK: - Direct Single-Pass Metal 2D TBDR Compositor
+
+private extension SceneRenderer {
+
+    // MARK: Lock-protected GPU metrics & Sendable wrappers
+
+    final class MetricsBox: @unchecked Sendable {
+        private let lock: UnsafeMutablePointer<os_unfair_lock_s>
+        private var value = CompositionKernelMetrics()
+
+        init() {
+            lock = .allocate(capacity: 1)
+            lock.initialize(to: os_unfair_lock_s())
+        }
+
+        deinit {
+            lock.deinitialize(count: 1)
+            lock.deallocate()
+        }
+
+        var backend: String {
+            os_unfair_lock_lock(lock)
+            defer { os_unfair_lock_unlock(lock) }
+            return value.backend
+        }
+
+        func setBackend(_ name: String) {
+            os_unfair_lock_lock(lock)
+            value.backend = name
+            os_unfair_lock_unlock(lock)
+        }
+
+        func setUnavailableReason(_ reason: String) {
+            os_unfair_lock_lock(lock)
+            value.unavailableReason = reason
+            os_unfair_lock_unlock(lock)
+        }
+
+        func record(seconds: Double) {
+            os_unfair_lock_lock(lock)
+            value.record(seconds: seconds)
+            os_unfair_lock_unlock(lock)
+        }
+
+        func recordUnavailable(reason: String) {
+            os_unfair_lock_lock(lock)
+            value.unavailableSamples += 1
+            value.unavailableReason = reason
+            os_unfair_lock_unlock(lock)
+        }
+
+        func snapshot() -> CompositionKernelMetrics {
+            os_unfair_lock_lock(lock)
+            defer { os_unfair_lock_unlock(lock) }
+            return value
+        }
+    }
+
+    final class SampledCommandBuffer: @unchecked Sendable {
+        private let lock: UnsafeMutablePointer<os_unfair_lock_s>
+        private var recorded = false
+        let commandBuffer: MTLCommandBuffer
+        private let metricsBox: MetricsBox
+
+        init(commandBuffer: MTLCommandBuffer, metricsBox: MetricsBox) {
+            self.lock = .allocate(capacity: 1)
+            self.lock.initialize(to: os_unfair_lock_s())
+            self.commandBuffer = commandBuffer
+            self.metricsBox = metricsBox
+        }
+
+        deinit {
+            lock.deinitialize(count: 1)
+            lock.deallocate()
+        }
+
+        func recordIfNeeded(from cb: MTLCommandBuffer) {
+            os_unfair_lock_lock(lock)
+            if recorded {
+                os_unfair_lock_unlock(lock)
+                return
+            }
+            recorded = true
+            os_unfair_lock_unlock(lock)
+            let dt = cb.gpuEndTime - cb.gpuStartTime
+            metricsBox.record(seconds: dt)
+        }
+
+        var isRecorded: Bool {
+            os_unfair_lock_lock(lock)
+            defer { os_unfair_lock_unlock(lock) }
+            return recorded
+        }
+
+        func waitAndRecord() {
+            if isRecorded { return }
+            commandBuffer.waitUntilCompleted()
+            recordIfNeeded(from: commandBuffer)
+        }
+    }
+
+    final class SendableCommandBuffer: @unchecked Sendable {
+        let buffer: MTLCommandBuffer
+        init(_ buffer: MTLCommandBuffer) { self.buffer = buffer }
+    }
+
+    final class RetainedCVTextures: @unchecked Sendable {
+        let textures: [CVMetalTexture]
+        init(_ textures: [CVMetalTexture]) { self.textures = textures }
+    }
+
+    // MARK: Process-shared Metal pipelines & shaders
+
+    final class DirectMetalShared: @unchecked Sendable {
+        static let shared: DirectMetalShared? = DirectMetalShared()
+
+        let device: MTLDevice
+        let commandQueue: MTLCommandQueue
+        let linearClampZero: MTLSamplerState
+        let dummyTransparent: MTLTexture
+        let dummyWhite: MTLTexture
+        let psoSolidRectBlend: MTLRenderPipelineState
+        let psoGradientOpaque: MTLRenderPipelineState
+        let psoGradientBlend: MTLRenderPipelineState
+        let psoTexturedSimpleOpaque: MTLRenderPipelineState
+        let psoTexturedSimpleBlend: MTLRenderPipelineState
+        let psoTexturedStyledBlend: MTLRenderPipelineState
+        let psoTransitionOpaque: MTLRenderPipelineState
+
+        private static let shaderSource: String = """
+        #include <metal_stdlib>
+        using namespace metal;
+
+        struct QuadVertexParams {
+            float2 canvasSize;
+            float2 quadOrigin;
+            float2 quadSize;
+            float2 rotCenter;
+            float2 rotCosSin;
+            float2 uvOrigin;
+            float2 uvDeltaX;
+            float2 uvDeltaY;
+            float2 localOffset;
+        };
+
+        struct QuadOut {
+            float4 position [[position]];
+            float2 uv;
+            float2 localPos;
+            float2 canvasPos;
+        };
+
+        vertex QuadOut vert_quad(uint vid [[vertex_id]],
+                                 constant QuadVertexParams &vp [[buffer(0)]]) {
+            float2 corner = float2((vid & 1u) ? 1.0f : 0.0f, (vid & 2u) ? 1.0f : 0.0f);
+            float2 unrot = vp.quadOrigin + corner * vp.quadSize;
+            float2 localPos = vp.localOffset + corner * vp.quadSize;
+            float2 rel = unrot - vp.rotCenter;
+            float2 rotPos = vp.rotCenter + float2(
+                rel.x * vp.rotCosSin.x - rel.y * vp.rotCosSin.y,
+                rel.x * vp.rotCosSin.y + rel.y * vp.rotCosSin.x
+            );
+            float2 ndc = (rotPos / vp.canvasSize) * 2.0f - 1.0f;
+            QuadOut out;
+            out.position = float4(ndc, 0.0f, 1.0f);
+            out.uv = vp.uvOrigin + corner.x * vp.uvDeltaX + corner.y * vp.uvDeltaY;
+            out.localPos = localPos;
+            out.canvasPos = rotPos;
+            return out;
+        }
+
+        struct SolidRectParams {
+            float4 premulColor;
+            float2 rectSize;
+            float opacity;
+            float _pad0;
+        };
+
+        fragment half4 frag_solid_rect(QuadOut in [[stage_in]],
+                                       constant SolidRectParams &fp [[buffer(0)]]) {
+            float covX = clamp(min(in.localPos.x + 0.5f, fp.rectSize.x + 0.5f - in.localPos.x), 0.0f, 1.0f);
+            float covY = clamp(min(in.localPos.y + 0.5f, fp.rectSize.y + 0.5f - in.localPos.y), 0.0f, 1.0f);
+            float cov = covX * covY * fp.opacity;
+            return half4(fp.premulColor * cov);
+        }
+
+        struct GradientParams {
+            float4 topPremul;
+            float4 bottomPremul;
+            float2 rectSize;
+            float _pad0;
+            float _pad1;
+        };
+
+        fragment half4 frag_gradient(QuadOut in [[stage_in]],
+                                     constant GradientParams &fp [[buffer(0)]]) {
+            float covX = clamp(min(in.localPos.x + 0.5f, fp.rectSize.x + 0.5f - in.localPos.x), 0.0f, 1.0f);
+            float covY = clamp(min(in.localPos.y + 0.5f, fp.rectSize.y + 0.5f - in.localPos.y), 0.0f, 1.0f);
+            float t = clamp((fp.rectSize.y - in.localPos.y) / fp.rectSize.y, 0.0f, 1.0f);
+            return half4(mix(fp.topPremul, fp.bottomPremul, t) * (covX * covY));
+        }
+
+        static inline half4 sample_mip1(texture2d<half> tex, sampler s, float2 uv) {
+            float2 texSize = float2(float(tex.get_width()), float(tex.get_height()));
+            float2 p1 = uv * (texSize * 0.5f);
+            float2 f = p1 - 0.5f;
+            float2 base = floor(f);
+            float2 w = f - base;
+            float2 invSize = 1.0f / texSize;
+            float2 u0 = (2.0f * base + 1.0f) * invSize;
+            float2 u1 = (2.0f * (base + 1.0f) + 1.0f) * invSize;
+            half4 c00 = tex.sample(s, float2(u0.x, u0.y));
+            half4 c10 = tex.sample(s, float2(u1.x, u0.y));
+            half4 c01 = tex.sample(s, float2(u0.x, u1.y));
+            half4 c11 = tex.sample(s, float2(u1.x, u1.y));
+            half4 c0 = mix(c00, c10, half(w.x));
+            half4 c1 = mix(c01, c11, half(w.x));
+            return mix(c0, c1, half(w.y));
+        }
+
+        struct TexturedSimpleParams {
+            float4 tintPremul;
+            float2 clipMin;
+            float2 clipMax;
+            uint flags;
+            uint _pad0;
+            uint _pad1;
+            uint _pad2;
+        };
+
+        fragment half4 frag_textured_simple(QuadOut in [[stage_in]],
+                                            constant TexturedSimpleParams &fp [[buffer(0)]],
+                                            texture2d<half> tex [[texture(0)]],
+                                            sampler s [[sampler(0)]]) {
+            if ((fp.flags & 4u) != 0u) {
+                float covX = clamp(min(in.canvasPos.x - fp.clipMin.x + 0.5f, fp.clipMax.x - in.canvasPos.x + 0.5f), 0.0f, 1.0f);
+                float covY = clamp(min(in.canvasPos.y - fp.clipMin.y + 0.5f, fp.clipMax.y - in.canvasPos.y + 0.5f), 0.0f, 1.0f);
+                half cov = half(covX * covY);
+                if (cov <= 0.0h) discard_fragment();
+                half4 c = tex.sample(s, in.uv);
+                return c * (half4(fp.tintPremul) * cov);
+            }
+            if (in.canvasPos.x < fp.clipMin.x || in.canvasPos.x > fp.clipMax.x ||
+                in.canvasPos.y < fp.clipMin.y || in.canvasPos.y > fp.clipMax.y) {
+                discard_fragment();
+            }
+            half4 c = ((fp.flags & 2u) != 0u) ? sample_mip1(tex, s, in.uv) : tex.sample(s, in.uv);
+            if ((fp.flags & 1u) != 0u) {
+                return half4(fp.tintPremul) * c.a;
+            }
+            return c * half4(fp.tintPremul);
+        }
+
+        struct TexturedStyledParams {
+            float4 solidPremulColor;
+            float2 rectSize;
+            float2 cornerRectMin;
+            float2 cornerRectSize;
+            float2 maskSize;
+            float2 borderSize;
+            float cornerRadius;
+            float opacity;
+            uint flags;
+            uint _pad0;
+            uint _pad1;
+            uint _pad2;
+        };
+
+        fragment half4 frag_textured_styled(QuadOut in [[stage_in]],
+                                            constant TexturedStyledParams &fp [[buffer(0)]],
+                                            texture2d<half> tex [[texture(0)]],
+                                            texture2d<half> borderTex [[texture(1)]],
+                                            texture2d<half> maskTex [[texture(2)]],
+                                            sampler s [[sampler(0)]]) {
+            half4 src;
+            if ((fp.flags & 8u) != 0u) {
+                float covX = clamp(min(in.localPos.x + 0.5f, fp.rectSize.x + 0.5f - in.localPos.x), 0.0f, 1.0f);
+                float covY = clamp(min(in.localPos.y + 0.5f, fp.rectSize.y + 0.5f - in.localPos.y), 0.0f, 1.0f);
+                src = half4(fp.solidPremulColor * (covX * covY));
+            } else {
+                src = ((fp.flags & 32u) != 0u) ? sample_mip1(tex, s, in.uv) : tex.sample(s, in.uv);
+                if ((fp.flags & 1u) != 0u) {
+                    float clipCovX = clamp(min(in.localPos.x + 0.5f, fp.rectSize.x + 0.5f - in.localPos.x), 0.0f, 1.0f);
+                    float clipCovY = clamp(min(in.localPos.y + 0.5f, fp.rectSize.y + 0.5f - in.localPos.y), 0.0f, 1.0f);
+                    src *= half(clipCovX * clipCovY);
+                }
+            }
+
+            if (fp.cornerRadius > 0.0f) {
+                float2 halfSize = fp.cornerRectSize * 0.5f;
+                float2 center = fp.cornerRectMin + halfSize;
+                float r = min(fp.cornerRadius, min(halfSize.x, halfSize.y));
+                float2 p = abs(in.localPos - center) - (halfSize - r);
+                float sd = length(max(p, float2(0.0f))) + min(max(p.x, p.y), 0.0f) - r;
+                float cornerAlpha = clamp(0.5f - sd, 0.0f, 1.0f);
+                src *= half(cornerAlpha);
+            }
+
+            if ((fp.flags & 2u) != 0u) {
+                float2 maskUV = float2(in.localPos.x / fp.maskSize.x, 1.0f - in.localPos.y / fp.maskSize.y);
+                half maskA = maskTex.sample(s, maskUV).a;
+                src *= maskA;
+            } else if ((fp.flags & 16u) != 0u) {
+                float mCovX = clamp(min(in.localPos.x + 0.5f, fp.maskSize.x + 0.5f - in.localPos.x), 0.0f, 1.0f);
+                float mCovY = clamp(min(in.localPos.y + 0.5f, fp.maskSize.y + 0.5f - in.localPos.y), 0.0f, 1.0f);
+                src *= half(mCovX * mCovY);
+            }
+
+            if ((fp.flags & 4u) != 0u) {
+                float2 borderUV = float2(in.localPos.x / fp.borderSize.x, 1.0f - in.localPos.y / fp.borderSize.y);
+                half4 b = borderTex.sample(s, borderUV);
+                src = b + src * (1.0h - b.a);
+            }
+
+            src *= half(fp.opacity);
+            return src;
+        }
+
+        struct TransitionParams {
+            float4 dipPremulColor;
+            float2 canvasSize;
+            float2 wipeMin;
+            float2 wipeMax;
+            float2 slideOffset;
+            float progress;
+            uint mode;
+            uint _pad0;
+            uint _pad1;
+        };
+
+        fragment half4 frag_transition(QuadOut in [[stage_in]],
+                                       constant TransitionParams &fp [[buffer(0)]],
+                                       texture2d<half> fromTex [[texture(0)]],
+                                       texture2d<half> toTex [[texture(1)]],
+                                       sampler s [[sampler(0)]]) {
+            if (fp.mode == 0u) {
+                float4 a = float4(fromTex.sample(s, in.uv));
+                float4 b = float4(toTex.sample(s, in.uv));
+                return half4(mix(a, b, fp.progress));
+            } else if (fp.mode == 1u) {
+                float4 dip = fp.dipPremulColor;
+                if (fp.progress < 0.5f) {
+                    float4 a = float4(fromTex.sample(s, in.uv));
+                    return half4(mix(a, dip, fp.progress * 2.0f));
+                } else {
+                    float4 b = float4(toTex.sample(s, in.uv));
+                    return half4(mix(dip, b, (fp.progress - 0.5f) * 2.0f));
+                }
+            } else if (fp.mode == 2u) {
+                half4 a = fromTex.sample(s, in.uv);
+                if (fp.progress <= 0.0f) return a;
+                float covX = clamp(min(in.canvasPos.x - fp.wipeMin.x + 0.5f, fp.wipeMax.x - in.canvasPos.x + 0.5f), 0.0f, 1.0f);
+                float covY = clamp(min(in.canvasPos.y - fp.wipeMin.y + 0.5f, fp.wipeMax.y - in.canvasPos.y + 0.5f), 0.0f, 1.0f);
+                half cov = half(covX * covY);
+                if (cov <= 0.0h) return a;
+                half4 b = toTex.sample(s, in.uv) * cov;
+                return b + a * (1.0h - b.a);
+            } else {
+                half4 a = fromTex.sample(s, in.uv);
+                if (fp.progress >= 1.0f) return toTex.sample(s, in.uv);
+                float2 toPos = in.canvasPos - fp.slideOffset;
+                float2 toUV = float2(toPos.x / fp.canvasSize.x, 1.0f - toPos.y / fp.canvasSize.y);
+                half4 b = toTex.sample(s, toUV);
+                return b + a * (1.0h - b.a);
+            }
+        }
+        """
+
+        private init?() {
+            guard let device = MTLCreateSystemDefaultDevice(),
+                  let queue = device.makeCommandQueue(),
+                  let library = try? device.makeLibrary(source: Self.shaderSource, options: nil),
+                  let vert = library.makeFunction(name: "vert_quad"),
+                  let fSolid = library.makeFunction(name: "frag_solid_rect"),
+                  let fGrad = library.makeFunction(name: "frag_gradient"),
+                  let fSimple = library.makeFunction(name: "frag_textured_simple"),
+                  let fStyled = library.makeFunction(name: "frag_textured_styled"),
+                  let fTrans = library.makeFunction(name: "frag_transition")
+            else { return nil }
+
+            let samplerDesc = MTLSamplerDescriptor()
+            samplerDesc.minFilter = .linear
+            samplerDesc.magFilter = .linear
+            samplerDesc.sAddressMode = .clampToZero
+            samplerDesc.tAddressMode = .clampToZero
+            samplerDesc.normalizedCoordinates = true
+            guard let sampler = device.makeSamplerState(descriptor: samplerDesc) else { return nil }
+
+            func makeDummy(rgba: [UInt8]) -> MTLTexture? {
+                let desc = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: .rgba8Unorm, width: 1, height: 1, mipmapped: false)
+                desc.usage = .shaderRead
+                desc.storageMode = .shared
+                guard let tex = device.makeTexture(descriptor: desc) else { return nil }
+                rgba.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress {
+                        tex.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0,
+                                    withBytes: base, bytesPerRow: 4)
+                    }
+                }
+                return tex
+            }
+
+            func makePSO(frag: MTLFunction, blend: Bool) -> MTLRenderPipelineState? {
+                let desc = MTLRenderPipelineDescriptor()
+                desc.vertexFunction = vert
+                desc.fragmentFunction = frag
+                let att = desc.colorAttachments[0]!
+                att.pixelFormat = .bgra8Unorm
+                att.isBlendingEnabled = blend
+                if blend {
+                    att.rgbBlendOperation = .add
+                    att.alphaBlendOperation = .add
+                    att.sourceRGBBlendFactor = .one
+                    att.destinationRGBBlendFactor = .oneMinusSourceAlpha
+                    att.sourceAlphaBlendFactor = .one
+                    att.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+                }
+                return try? device.makeRenderPipelineState(descriptor: desc)
+            }
+
+            guard let dummyTransparent = makeDummy(rgba: [0, 0, 0, 0]),
+                  let dummyWhite = makeDummy(rgba: [255, 255, 255, 255]),
+                  let psoSolidRectBlend = makePSO(frag: fSolid, blend: true),
+                  let psoGradientOpaque = makePSO(frag: fGrad, blend: false),
+                  let psoGradientBlend = makePSO(frag: fGrad, blend: true),
+                  let psoTexturedSimpleOpaque = makePSO(frag: fSimple, blend: false),
+                  let psoTexturedSimpleBlend = makePSO(frag: fSimple, blend: true),
+                  let psoTexturedStyledBlend = makePSO(frag: fStyled, blend: true),
+                  let psoTransitionOpaque = makePSO(frag: fTrans, blend: false)
+            else { return nil }
+
+            self.device = device
+            self.commandQueue = queue
+            self.linearClampZero = sampler
+            self.dummyTransparent = dummyTransparent
+            self.dummyWhite = dummyWhite
+            self.psoSolidRectBlend = psoSolidRectBlend
+            self.psoGradientOpaque = psoGradientOpaque
+            self.psoGradientBlend = psoGradientBlend
+            self.psoTexturedSimpleOpaque = psoTexturedSimpleOpaque
+            self.psoTexturedSimpleBlend = psoTexturedSimpleBlend
+            self.psoTexturedStyledBlend = psoTexturedStyledBlend
+            self.psoTransitionOpaque = psoTransitionOpaque
+        }
+    }
+
+    // MARK: Uniform structs (exact MSL layout)
+
+    struct MetalQuadVertexParams {
+        var canvasSize: SIMD2<Float>
+        var quadOrigin: SIMD2<Float>
+        var quadSize: SIMD2<Float>
+        var rotCenter: SIMD2<Float>
+        var rotCosSin: SIMD2<Float>
+        var uvOrigin: SIMD2<Float>
+        var uvDeltaX: SIMD2<Float>
+        var uvDeltaY: SIMD2<Float>
+        var localOffset: SIMD2<Float>
+    }
+
+    struct MetalSolidRectParams {
+        var premulColor: SIMD4<Float>
+        var rectSize: SIMD2<Float>
+        var opacity: Float
+        var _pad0: Float = 0
+    }
+
+    struct MetalGradientParams {
+        var topPremul: SIMD4<Float>
+        var bottomPremul: SIMD4<Float>
+        var rectSize: SIMD2<Float>
+        var _pad0: Float = 0
+        var _pad1: Float = 0
+    }
+
+    struct MetalTexturedSimpleParams {
+        var tintPremul: SIMD4<Float>
+        var clipMin: SIMD2<Float>
+        var clipMax: SIMD2<Float>
+        var flags: UInt32
+        var _pad0: UInt32 = 0
+        var _pad1: UInt32 = 0
+        var _pad2: UInt32 = 0
+    }
+
+    struct MetalTexturedStyledParams {
+        var solidPremulColor: SIMD4<Float>
+        var rectSize: SIMD2<Float>
+        var cornerRectMin: SIMD2<Float>
+        var cornerRectSize: SIMD2<Float>
+        var maskSize: SIMD2<Float>
+        var borderSize: SIMD2<Float>
+        var cornerRadius: Float
+        var opacity: Float
+        var flags: UInt32
+        var _pad0: UInt32 = 0
+        var _pad1: UInt32 = 0
+        var _pad2: UInt32 = 0
+    }
+
+    struct MetalTransitionParams {
+        var dipPremulColor: SIMD4<Float>
+        var canvasSize: SIMD2<Float>
+        var wipeMin: SIMD2<Float>
+        var wipeMax: SIMD2<Float>
+        var slideOffset: SIMD2<Float>
+        var progress: Float
+        var mode: UInt32
+        var _pad0: UInt32 = 0
+        var _pad1: UInt32 = 0
+    }
+
+    // MARK: Cache keys & entries
+
+    struct TextPrepKey: Hashable {
+        let fontGeneration: UInt64
+        let resolvedText: String
+        let fontName: String?
+        let fontSize: Double
+        let colorHex: String
+        let backgroundColorHex: String?
+        let padding: Double
+        let alignment: TextHorizontalAlignment
+        let verticalAlignment: TextVerticalAlignment
+        let boxSizing: TextBoxSizing
+        let wraps: Bool
+        let overflow: TextOverflow
+        let transformWidthMilli: Int
+        let transformHeightMilli: Int
+        let scaleMilli: Int
+        let commentChip: CommentChip?
+        let commentHeaderUTF16Length: Int?
+        let commentPageIndex: Int
+        let isRecordingChat: Bool
+    }
+
+    struct TextPrepEntry {
+        let pixelWidth: Int
+        let pixelHeight: Int
+        let generatedKey: GeneratedKey
+        let texture: MTLTexture
+        let renderedCommentPage: (NSRange, Int, Int)?
+    }
+
+    struct TickerPrepKey: Hashable {
+        let fontGeneration: UInt64
+        let string: String
+        let fontName: String?
+        let scaledFontSizeMilli: Int
+        let colorHex: String
+    }
+
+    struct TickerPrepEntry {
+        let line: CTLine
+        let ascent: CGFloat
+        let descent: CGFloat
+        let textWidth: CGFloat
+        let descriptor: String
+    }
+
+    struct ShadowCacheKey: Hashable {
+        let contentID: String
+        let subX: Int
+        let subY: Int
+        let widthMilli: Int
+        let heightMilli: Int
+        let cornerRectMinXMilli: Int
+        let cornerRectMinYMilli: Int
+        let cornerRectWMilli: Int
+        let cornerRectHMilli: Int
+        let cornerRadiusTenths: Int
+        let mask: LayerMask
+        let border: LayerBorder
+        let rotationTenths: Int
+        let blurRadiusTenths: Int
+        let styleScaleMilli: Int
+    }
+
+    struct CachedShadow {
+        let texture: MTLTexture
+        let offsetFromFloor: CGPoint
+        let size: CGSize
+    }
+
+    struct CachedImageTexture {
+        let texture: MTLTexture
+        let width: Int
+        let height: Int
+    }
+
+    struct CachedCPUBufferTexture {
+        let texture: MTLTexture
+        let width: Int
+        let height: Int
+        let bytesPerRow: Int
+        let fp0: UInt32
+        let fpMid: UInt32
+        let fpLast: UInt32
+    }
+
+    // MARK: Draw ops & pass plan
+
+    enum MetalDrawOp {
+        case solidRect(MetalQuadVertexParams, MetalSolidRectParams)
+        case gradient(MetalQuadVertexParams, MetalGradientParams, Bool)
+        case texturedSimple(MetalQuadVertexParams, MetalTexturedSimpleParams, MTLTexture, Bool)
+        case texturedStyled(MetalQuadVertexParams, MetalTexturedStyledParams, MTLTexture, MTLTexture, MTLTexture)
+    }
+
+    struct MetalPrePass {
+        let target: MTLTexture
+        let plan: MetalPassPlan
+    }
+
+    struct MetalPassPlan {
+        var clearColor: MTLClearColor?
+        var ops: [MetalDrawOp] = []
+    }
+
+    struct PlanBuildContext {
+        let shared: DirectMetalShared
+        let sourceDefaults: [SourceDefinitionID: SourceEffects]
+        var cachedTokens: [String: String]? = nil
+        var cachedGuestSlots: [UUID: GuestSlot]? = nil
+        var retainedCVTextures: [CVMetalTexture] = []
+        var prePasses: [MetalPrePass] = []
+        var seenTimedLayers: Set<LayerID> = []
+        var newTimingStarts: [(LayerID, Double)] = []
+    }
+
+    // MARK: Fence & buffer management
+
+    func drainInFlightFences() {
+        while !inFlightFences.isEmpty {
+            inFlightFences.removeFirst().wait()
+        }
+    }
+
+    func drainPendingMetricSamples() {
+        guard !pendingSampledCBs.isEmpty else { return }
+        for sample in pendingSampledCBs {
+            sample.waitAndRecord()
+        }
+        pendingSampledCBs.removeAll(keepingCapacity: true)
+    }
+
+    func allocateOutputBuffer(width outWidth: Int, height outHeight: Int) -> CVPixelBuffer? {
+        if let frameAllocator {
+            guard frameAllocator.descriptor.width == outWidth,
+                  frameAllocator.descriptor.height == outHeight,
+                  frameAllocator.allocationThreshold == 4 else { return nil }
+            do {
+                return try frameAllocator.allocatePixelBuffer()
+            } catch RawVideoResourceFailure.capacityOccupied {
+                drainInFlightFences()
+                return try? frameAllocator.allocatePixelBuffer()
+            } catch {
+                return nil
+            }
+        } else {
+            guard let pool = ensurePool(width: outWidth, height: outHeight) else { return nil }
+            let allocationLimit = [kCVPixelBufferPoolAllocationThresholdKey as String: 4] as CFDictionary
+            var out: CVPixelBuffer?
+            let status = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
+                kCFAllocatorDefault, pool, allocationLimit, &out
+            )
+            if status == kCVReturnSuccess, let allocated = out {
+                return allocated
+            }
+            if status == kCVReturnWouldExceedAllocationThreshold {
+                drainInFlightFences()
+                out = nil
+                if CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
+                    kCFAllocatorDefault, pool, allocationLimit, &out
+                ) == kCVReturnSuccess, let allocated = out {
+                    return allocated
+                }
+            }
+            return nil
+        }
+    }
+
+    func premulColor(_ hex: String) -> SIMD4<Float> {
+        if let cached = premulColorCache[hex] { return cached }
+        let c = HexColor.components(hex)
+        let a = Float(c.alpha)
+        let v = SIMD4<Float>(Float(c.red) * a, Float(c.green) * a, Float(c.blue) * a, a)
+        if premulColorCache.count >= 64 { premulColorCache.removeAll(keepingCapacity: true) }
+        premulColorCache[hex] = v
+        return v
+    }
+
+    func premulCGShapeColor(_ hex: String) -> SIMD4<Float> {
+        if let cached = shapeColorCache[hex] { return cached }
+        var rgba: [UInt8] = [0, 0, 0, 0]
+        if let context = CGContext(data: &rgba, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                                   space: workingColorSpace,
+                                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+            context.setFillColor(cgColor(hex))
+            context.fill(CGRect(x: 0, y: 0, width: 1, height: 1))
+            let v = SIMD4<Float>(Float(rgba[0]) / 255.0, Float(rgba[1]) / 255.0,
+                                 Float(rgba[2]) / 255.0, Float(rgba[3]) / 255.0)
+            if shapeColorCache.count >= 64 { shapeColorCache.removeAll(keepingCapacity: true) }
+            shapeColorCache[hex] = v
+            return v
+        }
+        return premulColor(hex)
+    }
+
+    // MARK: Texture helpers
+
+    func metalTexture(for pixelBuffer: CVPixelBuffer,
+                      shared: DirectMetalShared,
+                      retained: inout [CVMetalTexture]) -> MTLTexture? {
+        guard CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA,
+              !CVPixelBufferIsPlanar(pixelBuffer) else { return nil }
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        guard width > 0, height > 0 else { return nil }
+
+        if CVPixelBufferGetIOSurface(pixelBuffer) != nil, let cache = cvMetalTextureCache {
+            var cvTex: CVMetalTexture?
+            let status = CVMetalTextureCacheCreateTextureFromImage(
+                kCFAllocatorDefault, cache, pixelBuffer, nil,
+                .bgra8Unorm, width, height, 0, &cvTex)
+            guard status == kCVReturnSuccess, let cvTex,
+                  let tex = CVMetalTextureGetTexture(cvTex) else { return nil }
+            retained.append(cvTex)
+            return tex
+        }
+
+        // Non-IOSurface CVPixelBuffer fallback (e.g. StaticFrame / ProgramRecordingFixtures).
+        guard CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return nil }
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        let activeBytes = width * 4
+        guard bytesPerRow >= activeBytes else { return nil }
+        let u32 = base.assumingMemoryBound(to: UInt32.self)
+        let fp0 = u32[0]
+        let midRowOffset = (height / 2) * bytesPerRow + (width / 2) * 4
+        let fpMid = base.advanced(by: midRowOffset).loadUnaligned(as: UInt32.self)
+        let lastOffset = (height - 1) * bytesPerRow + (width - 1) * 4
+        let fpLast = base.advanced(by: lastOffset).loadUnaligned(as: UInt32.self)
+
+        let id = ObjectIdentifier(pixelBuffer)
+        if let hit = cpuBufferTextureCache[id],
+           hit.width == width, hit.height == height, hit.bytesPerRow == bytesPerRow,
+           hit.fp0 == fp0, hit.fpMid == fpMid, hit.fpLast == fpLast {
+            return hit.texture
+        }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
+        desc.usage = .shaderRead
+        desc.storageMode = .shared
+        guard let tex = shared.device.makeTexture(descriptor: desc) else { return nil }
+        tex.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0,
+                    withBytes: base, bytesPerRow: bytesPerRow)
+        if cpuBufferTextureCache.count >= 4 {
+            cpuBufferTextureCache.removeAll(keepingCapacity: true)
+        }
+        cpuBufferTextureCache[id] = CachedCPUBufferTexture(
+            texture: tex, width: width, height: height, bytesPerRow: bytesPerRow,
+            fp0: fp0, fpMid: fpMid, fpLast: fpLast)
+        return tex
+    }
+
+    func metalTexture(for ciImage: CIImage, shared: DirectMetalShared) -> (texture: MTLTexture, extent: CGRect)? {
+        let extent = ciImage.extent
+        guard extent.width > 0, extent.height > 0, !extent.isInfinite else { return nil }
+        let integral = extent.integral
+        let width = Int(integral.width)
+        let height = Int(integral.height)
+        guard width > 0, height > 0, width <= 8192, height <= 8192 else { return nil }
+        let id = ObjectIdentifier(ciImage)
+        if let hit = imageTextureCache[id], hit.width == width, hit.height == height {
+            return (hit.texture, integral)
+        }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
+        desc.usage = [.shaderRead, .shaderWrite]
+        desc.storageMode = .private
+        guard let tex = shared.device.makeTexture(descriptor: desc) else { return nil }
+        let dest = CIRenderDestination(mtlTexture: tex, commandBuffer: nil)
+        dest.isFlipped = true
+        dest.colorSpace = workingColorSpace
+        do {
+            let task = try ciContext.startTask(toRender: ciImage, from: integral, to: dest, at: .zero)
+            _ = try task.waitUntilCompleted()
+        } catch {
+            return nil
+        }
+        if imageTextureCache.count >= 16 {
+            imageTextureCache.removeAll(keepingCapacity: true)
+        }
+        imageTextureCache[id] = CachedImageTexture(texture: tex, width: width, height: height)
+        return (tex, integral)
+    }
+
+    func generatedMetal(key: GeneratedKey,
+                        shared: DirectMetalShared,
+                        draw: (CGContext, CGRect) -> Void) -> MTLTexture? {
+        if let cached = generatedCache[key], let tex = cached.texture {
+            if generatedCacheOrder.last != key {
+                generatedCacheOrder.removeAll { $0 == key }
+                generatedCacheOrder.append(key)
+            }
+            return tex
+        }
+        let rasterBytes = key.width * key.height * 4
+        while !generatedCacheOrder.isEmpty
+            && (generatedCache.count >= generatedCacheLimit
+                || generatedCacheBytes + rasterBytes > Self.generatedCacheByteLimit) {
+            let evicted = generatedCacheOrder.removeFirst()
+            if generatedCache.removeValue(forKey: evicted) != nil {
+                generatedCacheBytes = max(0, generatedCacheBytes - evicted.width * evicted.height * 4)
+            }
+        }
+        let rect = CGRect(x: 0, y: 0, width: key.width, height: key.height)
+        guard let context = CGContext(data: nil,
+                                      width: key.width,
+                                      height: key.height,
+                                      bitsPerComponent: 8,
+                                      bytesPerRow: 0,
+                                      space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let data = context.data
+        else { return nil }
+        draw(context, rect)
+
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm, width: key.width, height: key.height, mipmapped: false)
+        desc.usage = .shaderRead
+        desc.storageMode = .shared
+        guard let tex = shared.device.makeTexture(descriptor: desc) else { return nil }
+        tex.replace(region: MTLRegionMake2D(0, 0, key.width, key.height), mipmapLevel: 0,
+                    withBytes: data, bytesPerRow: context.bytesPerRow)
+
+        var ciImg: CIImage? = generatedCache[key]?.ciImage
+        #if DEBUG
+        if ciImg == nil, let cgImage = context.makeImage() {
+            ciImg = CIImage(cgImage: cgImage)
+        }
+        #endif
+
+        if rasterBytes <= Self.generatedCacheByteLimit {
+            let wasPresent = generatedCache[key] != nil
+            generatedCache[key] = GeneratedRaster(ciImage: ciImg, texture: tex)
+            if !wasPresent {
+                generatedCacheOrder.append(key)
+                generatedCacheBytes += rasterBytes
+            }
+        }
+        return tex
+    }
+
+    // MARK: Vertex param builders
+
+    func makeFullCanvasVertexParams(canvas: CGRect) -> MetalQuadVertexParams {
+        MetalQuadVertexParams(
+            canvasSize: SIMD2<Float>(Float(canvas.width), Float(canvas.height)),
+            quadOrigin: SIMD2<Float>(0, 0),
+            quadSize: SIMD2<Float>(Float(canvas.width), Float(canvas.height)),
+            rotCenter: SIMD2<Float>(0, 0),
+            rotCosSin: SIMD2<Float>(1, 0),
+            uvOrigin: SIMD2<Float>(0, 1),
+            uvDeltaX: SIMD2<Float>(1, 0),
+            uvDeltaY: SIMD2<Float>(0, -1),
+            localOffset: SIMD2<Float>(0, 0)
+        )
+    }
+
+    func makeQuadVertexParams(canvas: CGRect,
+                              quadOrigin: CGPoint,
+                              quadSize: CGSize,
+                              localOrigin: CGPoint,
+                              rotCenter: CGPoint,
+                              rotationDegrees: Double,
+                              imgOrigin: CGPoint,
+                              imgSize: CGSize,
+                              mirrored: Bool) -> MetalQuadVertexParams {
+        let radians = -rotationDegrees * .pi / 180.0
+        let cosR = rotationDegrees == 0 ? Float(1) : Float(cos(radians))
+        let sinR = rotationDegrees == 0 ? Float(0) : Float(sin(radians))
+
+        let u0: Float
+        let duX: Float
+        if imgSize.width > 0 {
+            if mirrored {
+                u0 = Float(1.0 - (quadOrigin.x - imgOrigin.x) / imgSize.width)
+                duX = Float(-quadSize.width / imgSize.width)
+            } else {
+                u0 = Float((quadOrigin.x - imgOrigin.x) / imgSize.width)
+                duX = Float(quadSize.width / imgSize.width)
+            }
+        } else {
+            u0 = 0; duX = 1
+        }
+
+        let v0: Float
+        let dvY: Float
+        if imgSize.height > 0 {
+            v0 = Float(1.0 - (quadOrigin.y - imgOrigin.y) / imgSize.height)
+            dvY = Float(-quadSize.height / imgSize.height)
+        } else {
+            v0 = 1; dvY = -1
+        }
+
+        return MetalQuadVertexParams(
+            canvasSize: SIMD2<Float>(Float(canvas.width), Float(canvas.height)),
+            quadOrigin: SIMD2<Float>(Float(quadOrigin.x), Float(quadOrigin.y)),
+            quadSize: SIMD2<Float>(Float(quadSize.width), Float(quadSize.height)),
+            rotCenter: SIMD2<Float>(Float(rotCenter.x), Float(rotCenter.y)),
+            rotCosSin: SIMD2<Float>(cosR, sinR),
+            uvOrigin: SIMD2<Float>(u0, v0),
+            uvDeltaX: SIMD2<Float>(duX, 0),
+            uvDeltaY: SIMD2<Float>(0, dvY),
+            localOffset: SIMD2<Float>(Float(quadOrigin.x - localOrigin.x), Float(quadOrigin.y - localOrigin.y))
+        )
+    }
+
+    // MARK: Direct Metal entry points
+
+    func tryRenderDirectMetal(scene: Scene,
+                              overlayContext: OverlayContext,
+                              canvas: CGRect,
+                              width outWidth: Int,
+                              height outHeight: Int,
+                              frames: SourceFrameLookup,
+                              sourcePayloads: [SourceDefinitionID: LayerPayload],
+                              scenes: [SceneID: Scene],
+                              presentationTime: CMTime,
+                              frameDuration: CMTime,
+                              sequence: Int64,
+                              layerOpacity: [LayerID: Double],
+                              exitingLayers: [LayerNode],
+                              stinger: CVPixelBuffer?) -> CompositedFrame? {
+        guard let shared = metalShared, cvMetalTextureCache != nil else { return nil }
+        var ctx = PlanBuildContext(shared: shared, sourceDefaults: sourceEffectsProvider())
+
+        guard var mainPlan = buildScenePlan(
+            scene,
+            background: overlayContext.background(for: scene),
+            isTopLevel: true,
+            canvas: canvas,
+            frames: frames,
+            sourcePayloads: sourcePayloads,
+            scenes: scenes,
+            layerOpacity: layerOpacity,
+            exitingLayers: exitingLayers,
+            depth: 0,
+            visited: [scene.id],
+            ctx: &ctx
+        ) else { return nil }
+
+        // Project overlays above scene layers.
+        if !overlayContext.overlays.isEmpty {
+            for overlay in overlayContext.overlays(for: scene) {
+                guard appendLayerOps(
+                    overlay,
+                    canvas: canvas,
+                    frames: frames,
+                    sourcePayloads: sourcePayloads,
+                    scenes: scenes,
+                    layerFade: 1.0,
+                    depth: 0,
+                    visited: [scene.id],
+                    into: &mainPlan.ops,
+                    ctx: &ctx
+                ) else { return nil }
+            }
+        }
+
+        // Optional stinger fullscreen above everything.
+        if let stinger {
+            guard let stingerTex = metalTexture(for: stinger, shared: shared, retained: &ctx.retainedCVTextures) else {
+                return nil
+            }
+            let srcW = CGFloat(stingerTex.width), srcH = CGFloat(stingerTex.height)
+            if srcW > 0, srcH > 0 {
+                let fill = max(canvas.width / srcW, canvas.height / srcH)
+                let imgW = srcW * fill, imgH = srcH * fill
+                let imgOrigin = CGPoint(x: canvas.midX - imgW / 2, y: canvas.midY - imgH / 2)
+                let vp = makeQuadVertexParams(
+                    canvas: canvas,
+                    quadOrigin: canvas.origin,
+                    quadSize: canvas.size,
+                    localOrigin: canvas.origin,
+                    rotCenter: .zero,
+                    rotationDegrees: 0,
+                    imgOrigin: imgOrigin,
+                    imgSize: CGSize(width: imgW, height: imgH),
+                    mirrored: false
+                )
+                let fp = MetalTexturedSimpleParams(
+                    tintPremul: SIMD4<Float>(1, 1, 1, 1),
+                    clipMin: SIMD2<Float>(-1e9, -1e9),
+                    clipMax: SIMD2<Float>(1e9, 1e9),
+                    flags: 0
+                )
+                mainPlan.ops.append(.texturedSimple(vp, fp, stingerTex, true))
+            }
+        }
+
+        // Commit timed-text state only now that Direct Metal plan succeeded.
+        commitTimingState(ctx)
+
+        return submitDirectMetal(
+            shared: shared,
+            outWidth: outWidth,
+            outHeight: outHeight,
+            presentationTime: presentationTime,
+            frameDuration: frameDuration,
+            sequence: sequence,
+            retainedCVTextures: ctx.retainedCVTextures
+        ) { commandBuffer, outTex in
+            for pre in ctx.prePasses {
+                self.encodePass(pre.plan, into: pre.target, commandBuffer: commandBuffer, shared: shared)
+            }
+            self.encodePass(mainPlan, into: outTex, commandBuffer: commandBuffer, shared: shared)
+        }
+    }
+
+    func tryRenderTransitionDirectMetal(from: Scene,
+                                        to: Scene,
+                                        blend: SceneBlend,
+                                        overlayContext: OverlayContext,
+                                        canvas: CGRect,
+                                        width outWidth: Int,
+                                        height outHeight: Int,
+                                        frames: SourceFrameLookup,
+                                        sourcePayloads: [SourceDefinitionID: LayerPayload],
+                                        scenes: [SceneID: Scene],
+                                        presentationTime: CMTime,
+                                        frameDuration: CMTime,
+                                        sequence: Int64) -> CompositedFrame? {
+        guard let shared = metalShared, cvMetalTextureCache != nil else { return nil }
+        var ctx = PlanBuildContext(shared: shared, sourceDefaults: sourceEffectsProvider())
+
+        let progress = min(1.0, max(0.0, blend.progress))
+
+        guard let fromPlan = buildScenePlan(
+            from,
+            background: overlayContext.background(for: from),
+            isTopLevel: true,
+            canvas: canvas,
+            frames: frames,
+            sourcePayloads: sourcePayloads,
+            scenes: scenes,
+            layerOpacity: [:],
+            exitingLayers: [],
+            depth: 0,
+            visited: [from.id],
+            ctx: &ctx
+        ) else { return nil }
+
+        guard let toPlan = buildScenePlan(
+            to,
+            background: overlayContext.background(for: to),
+            isTopLevel: true,
+            canvas: canvas,
+            frames: frames,
+            sourcePayloads: sourcePayloads,
+            scenes: scenes,
+            layerOpacity: [:],
+            exitingLayers: [],
+            depth: 0,
+            visited: [to.id],
+            ctx: &ctx
+        ) else { return nil }
+
+        var overlayOps: [MetalDrawOp] = []
+        if !overlayContext.overlays.isEmpty {
+            for overlay in overlayContext.overlays(for: to) {
+                guard appendLayerOps(
+                    overlay,
+                    canvas: canvas,
+                    frames: frames,
+                    sourcePayloads: sourcePayloads,
+                    scenes: scenes,
+                    layerFade: 1.0,
+                    depth: 0,
+                    visited: [to.id],
+                    into: &overlayOps,
+                    ctx: &ctx
+                ) else { return nil }
+            }
+        }
+
+        // Fast cut: single pass directly to output.
+        if blend.style == .cut || (blend.style == .slide && progress >= 1.0) {
+            var directPlan = toPlan
+            directPlan.ops.append(contentsOf: overlayOps)
+            commitTimingState(ctx)
+            return submitDirectMetal(
+                shared: shared,
+                outWidth: outWidth,
+                outHeight: outHeight,
+                presentationTime: presentationTime,
+                frameDuration: frameDuration,
+                sequence: sequence,
+                retainedCVTextures: ctx.retainedCVTextures
+            ) { commandBuffer, outTex in
+                for pre in ctx.prePasses {
+                    self.encodePass(pre.plan, into: pre.target, commandBuffer: commandBuffer, shared: shared)
+                }
+                self.encodePass(directPlan, into: outTex, commandBuffer: commandBuffer, shared: shared)
+            }
+        }
+
+        // Single-pass slide: render fromPlan, then shifted toPlan, then overlays all in 1 render pass!
+        if blend.style == .slide {
+            let w = Float(canvas.width), h = Float(canvas.height), rem = Float(1.0 - progress)
+            let slideDelta: SIMD2<Float>
+            switch blend.direction {
+            case .right: slideDelta = SIMD2<Float>(-w * rem, 0)
+            case .left:  slideDelta = SIMD2<Float>(w * rem, 0)
+            case .up:    slideDelta = SIMD2<Float>(0, -h * rem)
+            case .down:  slideDelta = SIMD2<Float>(0, h * rem)
+            }
+            var combinedPlan = fromPlan
+            appendShiftedPlan(toPlan, by: slideDelta, canvas: canvas, into: &combinedPlan.ops)
+            combinedPlan.ops.append(contentsOf: overlayOps)
+            commitTimingState(ctx)
+            return submitDirectMetal(
+                shared: shared,
+                outWidth: outWidth,
+                outHeight: outHeight,
+                presentationTime: presentationTime,
+                frameDuration: frameDuration,
+                sequence: sequence,
+                retainedCVTextures: ctx.retainedCVTextures
+            ) { commandBuffer, outTex in
+                for pre in ctx.prePasses {
+                    self.encodePass(pre.plan, into: pre.target, commandBuffer: commandBuffer, shared: shared)
+                }
+                self.encodePass(combinedPlan, into: outTex, commandBuffer: commandBuffer, shared: shared)
+            }
+        }
+
+        // Two-pass wipe: render toPlan -> texB, then fromPlan + soft-clipped wipe quad + overlays -> outTex (zero texA!).
+        if blend.style == .wipe {
+            if progress <= 0.0 {
+                var directPlan = fromPlan
+                directPlan.ops.append(contentsOf: overlayOps)
+                commitTimingState(ctx)
+                return submitDirectMetal(
+                    shared: shared,
+                    outWidth: outWidth,
+                    outHeight: outHeight,
+                    presentationTime: presentationTime,
+                    frameDuration: frameDuration,
+                    sequence: sequence,
+                    retainedCVTextures: ctx.retainedCVTextures
+                ) { commandBuffer, outTex in
+                    for pre in ctx.prePasses {
+                        self.encodePass(pre.plan, into: pre.target, commandBuffer: commandBuffer, shared: shared)
+                    }
+                    self.encodePass(directPlan, into: outTex, commandBuffer: commandBuffer, shared: shared)
+                }
+            }
+            guard let (_, texB) = ensureTransitionTextures(width: outWidth, height: outHeight, shared: shared) else {
+                return nil
+            }
+            let w = canvas.width, h = canvas.height, p = CGFloat(progress)
+            let wipeRect: CGRect
+            switch blend.direction {
+            case .right: wipeRect = CGRect(x: 0, y: 0, width: w * p, height: h)
+            case .left:  wipeRect = CGRect(x: w * (1 - p), y: 0, width: w * p, height: h)
+            case .up:    wipeRect = CGRect(x: 0, y: 0, width: w, height: h * p)
+            case .down:  wipeRect = CGRect(x: 0, y: h * (1 - p), width: w, height: h * p)
+            }
+            let pad: CGFloat = 1.0
+            let qMinX = max(0, wipeRect.minX - pad)
+            let qMinY = max(0, wipeRect.minY - pad)
+            let qMaxX = min(w, wipeRect.maxX + pad)
+            let qMaxY = min(h, wipeRect.maxY + pad)
+            var combinedPlan = fromPlan
+            if qMaxX > qMinX, qMaxY > qMinY {
+                let vp = makeQuadVertexParams(
+                    canvas: canvas,
+                    quadOrigin: CGPoint(x: qMinX, y: qMinY),
+                    quadSize: CGSize(width: qMaxX - qMinX, height: qMaxY - qMinY),
+                    localOrigin: .zero,
+                    rotCenter: .zero,
+                    rotationDegrees: 0,
+                    imgOrigin: .zero,
+                    imgSize: canvas.size,
+                    mirrored: false
+                )
+                let fp = MetalTexturedSimpleParams(
+                    tintPremul: SIMD4<Float>(1, 1, 1, 1),
+                    clipMin: SIMD2<Float>(Float(wipeRect.minX), Float(wipeRect.minY)),
+                    clipMax: SIMD2<Float>(Float(wipeRect.maxX), Float(wipeRect.maxY)),
+                    flags: 4
+                )
+                combinedPlan.ops.append(.texturedSimple(vp, fp, texB, true))
+            }
+            combinedPlan.ops.append(contentsOf: overlayOps)
+            commitTimingState(ctx)
+            return submitDirectMetal(
+                shared: shared,
+                outWidth: outWidth,
+                outHeight: outHeight,
+                presentationTime: presentationTime,
+                frameDuration: frameDuration,
+                sequence: sequence,
+                retainedCVTextures: ctx.retainedCVTextures
+            ) { commandBuffer, outTex in
+                for pre in ctx.prePasses {
+                    self.encodePass(pre.plan, into: pre.target, commandBuffer: commandBuffer, shared: shared)
+                }
+                self.encodePass(toPlan, into: texB, commandBuffer: commandBuffer, shared: shared)
+                self.encodePass(combinedPlan, into: outTex, commandBuffer: commandBuffer, shared: shared)
+            }
+        }
+
+        guard let (texA, texB) = ensureTransitionTextures(width: outWidth, height: outHeight, shared: shared) else {
+            return nil
+        }
+
+        let transParams = makeTransitionParams(blend: blend, progress: progress, canvas: canvas)
+        let fullVP = makeFullCanvasVertexParams(canvas: canvas)
+
+        commitTimingState(ctx)
+
+        return submitDirectMetal(
+            shared: shared,
+            outWidth: outWidth,
+            outHeight: outHeight,
+            presentationTime: presentationTime,
+            frameDuration: frameDuration,
+            sequence: sequence,
+            retainedCVTextures: ctx.retainedCVTextures
+        ) { commandBuffer, outTex in
+            for pre in ctx.prePasses {
+                self.encodePass(pre.plan, into: pre.target, commandBuffer: commandBuffer, shared: shared)
+            }
+            self.encodePass(fromPlan, into: texA, commandBuffer: commandBuffer, shared: shared)
+            self.encodePass(toPlan, into: texB, commandBuffer: commandBuffer, shared: shared)
+
+            let rpd = MTLRenderPassDescriptor()
+            let att = rpd.colorAttachments[0]!
+            att.texture = outTex
+            att.loadAction = .dontCare
+            att.storeAction = .store
+            guard let enc = commandBuffer.makeRenderCommandEncoder(descriptor: rpd) else { return }
+            enc.setFragmentSamplerState(shared.linearClampZero, index: 0)
+            enc.setRenderPipelineState(shared.psoTransitionOpaque)
+            var vp = fullVP
+            var fp = transParams
+            enc.setVertexBytes(&vp, length: MemoryLayout<MetalQuadVertexParams>.stride, index: 0)
+            enc.setFragmentBytes(&fp, length: MemoryLayout<MetalTransitionParams>.stride, index: 0)
+            enc.setFragmentTexture(texA, index: 0)
+            enc.setFragmentTexture(texB, index: 1)
+            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+
+            if !overlayOps.isEmpty {
+                self.encodeOps(overlayOps, encoder: enc, shared: shared, currentPipeline: shared.psoTransitionOpaque)
+            }
+            enc.endEncoding()
+        }
+    }
+
+    func shiftVertexParams(_ vp: MetalQuadVertexParams, by delta: SIMD2<Float>) -> MetalQuadVertexParams {
+        var out = vp
+        let oldW = vp.quadSize.x
+        let oldH = vp.quadSize.y
+        let uvPerPxX = oldW > 0 ? vp.uvDeltaX / oldW : SIMD2<Float>(0, 0)
+        let uvPerPxY = oldH > 0 ? vp.uvDeltaY / oldH : SIMD2<Float>(0, 0)
+        out.quadOrigin = vp.quadOrigin + delta - SIMD2<Float>(1, 1)
+        out.quadSize = vp.quadSize + SIMD2<Float>(2, 2)
+        out.rotCenter = vp.rotCenter + delta
+        out.localOffset = vp.localOffset - SIMD2<Float>(1, 1)
+        out.uvOrigin = vp.uvOrigin - uvPerPxX - uvPerPxY
+        out.uvDeltaX = vp.uvDeltaX + uvPerPxX * 2
+        out.uvDeltaY = vp.uvDeltaY + uvPerPxY * 2
+        return out
+    }
+
+    func appendShiftedPlan(_ plan: MetalPassPlan,
+                           by delta: SIMD2<Float>,
+                           canvas: CGRect,
+                           into ops: inout [MetalDrawOp]) {
+        if let clear = plan.clearColor {
+            let color = SIMD4<Float>(Float(clear.red), Float(clear.green), Float(clear.blue), Float(clear.alpha))
+            let vp = shiftVertexParams(makeFullCanvasVertexParams(canvas: canvas), by: delta)
+            let fp = MetalSolidRectParams(
+                premulColor: color,
+                rectSize: SIMD2<Float>(Float(canvas.width), Float(canvas.height)),
+                opacity: 1.0
+            )
+            ops.append(.solidRect(vp, fp))
+        }
+        for op in plan.ops {
+            switch op {
+            case .solidRect(let vp, let fp):
+                ops.append(.solidRect(shiftVertexParams(vp, by: delta), fp))
+            case .gradient(let vp, let fp, _):
+                ops.append(.gradient(shiftVertexParams(vp, by: delta), fp, true))
+            case .texturedSimple(let vp, var fp, let tex, _):
+                if fp.clipMin.x > -1e8 { fp.clipMin += delta }
+                if fp.clipMax.x < 1e8 { fp.clipMax += delta }
+                ops.append(.texturedSimple(shiftVertexParams(vp, by: delta), fp, tex, true))
+            case .texturedStyled(let vp, let fp, let tex, let borderTex, let maskTex):
+                ops.append(.texturedStyled(shiftVertexParams(vp, by: delta), fp, tex, borderTex, maskTex))
+            }
+        }
+    }
+
+    func commitTimingState(_ ctx: PlanBuildContext) {
+        for id in ctx.seenTimedLayers {
+            textTimingSeen.insert(id)
+        }
+        for (id, start) in ctx.newTimingStarts {
+            textTimingStart[id] = start
+        }
+    }
+
+    func makeTransitionParams(blend: SceneBlend, progress: Double, canvas: CGRect) -> MetalTransitionParams {
+        var wipeMin = SIMD2<Float>(0, 0)
+        var wipeMax = SIMD2<Float>(Float(canvas.width), Float(canvas.height))
+        var slideOffset = SIMD2<Float>(0, 0)
+        let mode: UInt32
+        switch blend.style {
+        case .dissolve, .stinger, .layerMotion:
+            mode = 0
+        case .dipToColor:
+            mode = 1
+        case .wipe:
+            mode = 2
+            let w = Float(canvas.width), h = Float(canvas.height), p = Float(progress)
+            switch blend.direction {
+            case .right: wipeMin = SIMD2<Float>(0, 0); wipeMax = SIMD2<Float>(w * p, h)
+            case .left:  wipeMin = SIMD2<Float>(w * (1 - p), 0); wipeMax = SIMD2<Float>(w, h)
+            case .up:    wipeMin = SIMD2<Float>(0, 0); wipeMax = SIMD2<Float>(w, h * p)
+            case .down:  wipeMin = SIMD2<Float>(0, h * (1 - p)); wipeMax = SIMD2<Float>(w, h)
+            }
+        case .slide:
+            mode = 3
+            let w = Float(canvas.width), h = Float(canvas.height), rem = Float(1.0 - progress)
+            switch blend.direction {
+            case .right: slideOffset = SIMD2<Float>(-w * rem, 0)
+            case .left:  slideOffset = SIMD2<Float>(w * rem, 0)
+            case .up:    slideOffset = SIMD2<Float>(0, -h * rem)
+            case .down:  slideOffset = SIMD2<Float>(0, h * rem)
+            }
+        case .cut:
+            mode = 0
+        }
+        return MetalTransitionParams(
+            dipPremulColor: blend.style == .dipToColor ? premulColor(blend.dipColorHex) : SIMD4<Float>(0, 0, 0, 1),
+            canvasSize: SIMD2<Float>(Float(canvas.width), Float(canvas.height)),
+            wipeMin: wipeMin,
+            wipeMax: wipeMax,
+            slideOffset: slideOffset,
+            progress: Float(progress),
+            mode: mode
+        )
+    }
+
+    func ensureTransitionTextures(width: Int, height: Int, shared: DirectMetalShared) -> (MTLTexture, MTLTexture)? {
+        if let a = transitionTexA, let b = transitionTexB,
+           transitionTexWidth == width, transitionTexHeight == height {
+            return (a, b)
+        }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
+        desc.usage = [.renderTarget, .shaderRead]
+        desc.storageMode = .private
+        guard let a = shared.device.makeTexture(descriptor: desc),
+              let b = shared.device.makeTexture(descriptor: desc) else { return nil }
+        transitionTexA = a
+        transitionTexB = b
+        transitionTexWidth = width
+        transitionTexHeight = height
+        return (a, b)
+    }
+
+    func submitDirectMetal(shared: DirectMetalShared,
+                           outWidth: Int,
+                           outHeight: Int,
+                           presentationTime: CMTime,
+                           frameDuration: CMTime,
+                           sequence: Int64,
+                           retainedCVTextures: [CVMetalTexture],
+                           encode: (MTLCommandBuffer, MTLTexture) -> Void) -> CompositedFrame? {
+        // Cap in-flight GPU submissions to 2 so pool capacity (4) stays healthy.
+        while inFlightFences.count >= 2 {
+            inFlightFences.removeFirst().wait()
+        }
+
+        guard let outBuffer = allocateOutputBuffer(width: outWidth, height: outHeight) else { return nil }
+        guard let cache = cvMetalTextureCache else { return nil }
+
+        var outCVTex: CVMetalTexture?
+        let status = CVMetalTextureCacheCreateTextureFromImage(
+            kCFAllocatorDefault, cache, outBuffer, nil,
+            .bgra8Unorm, outWidth, outHeight, 0, &outCVTex)
+        guard status == kCVReturnSuccess, let outCVTex,
+              let outTex = CVMetalTextureGetTexture(outCVTex) else { return nil }
+
+        CVBufferSetAttachment(outBuffer, kCVImageBufferCGColorSpaceKey, workingColorSpace, .shouldPropagate)
+
+        guard let commandBuffer = shared.commandQueue.makeCommandBuffer() else { return nil }
+        encode(commandBuffer, outTex)
+
+        var allRetained = retainedCVTextures
+        allRetained.append(outCVTex)
+        let retainedBox = RetainedCVTextures(allRetained)
+
+        let sendableCB = SendableCommandBuffer(commandBuffer)
+        let fence = FrameGPUFence {
+            sendableCB.buffer.waitUntilCompleted()
+        }
+
+        completedRenderCount += 1
+        let sampleToken: SampledCommandBuffer?
+        if metricsBox.backend != "unavailable", completedRenderCount % 30 == 1 {
+            let token = SampledCommandBuffer(commandBuffer: commandBuffer, metricsBox: metricsBox)
+            pendingSampledCBs.append(token)
+            if pendingSampledCBs.count > 8 {
+                pendingSampledCBs.removeAll { $0.isRecorded }
+            }
+            sampleToken = token
+        } else {
+            sampleToken = nil
+        }
+
+        commandBuffer.addCompletedHandler { completedCB in
+            fence.markCompleted()
+            sampleToken?.recordIfNeeded(from: completedCB)
+            _ = retainedBox
+        }
+
+        commandBuffer.commit()
+        inFlightFences.append(fence)
+
+        metalFrameCounter += 1
+        if metalFrameCounter % 120 == 0 {
+            CVMetalTextureCacheFlush(cache, 0)
+        }
+
+        guard let sample = makeSampleBuffer(from: outBuffer,
+                                            presentationTime: presentationTime,
+                                            frameDuration: frameDuration) else {
+            fence.wait()
+            return nil
+        }
+
+        return CompositedFrame(
+            sampleBuffer: sample,
+            presentationTime: presentationTime,
+            frameDuration: frameDuration,
+            sequence: sequence,
+            gpuFence: fence
+        )
+    }
+
+    // MARK: Pass encoding
+
+    func encodePass(_ plan: MetalPassPlan,
+                    into target: MTLTexture,
+                    commandBuffer: MTLCommandBuffer,
+                    shared: DirectMetalShared) {
+        let rpd = MTLRenderPassDescriptor()
+        let att = rpd.colorAttachments[0]!
+        att.texture = target
+        if let clear = plan.clearColor {
+            att.loadAction = .clear
+            att.clearColor = clear
+        } else {
+            att.loadAction = .dontCare
+        }
+        att.storeAction = .store
+        guard let enc = commandBuffer.makeRenderCommandEncoder(descriptor: rpd) else { return }
+        enc.setFragmentSamplerState(shared.linearClampZero, index: 0)
+        encodeOps(plan.ops, encoder: enc, shared: shared, currentPipeline: nil)
+        enc.endEncoding()
+    }
+
+    func encodeOps(_ ops: [MetalDrawOp],
+                   encoder enc: MTLRenderCommandEncoder,
+                   shared: DirectMetalShared,
+                   currentPipeline initialPipeline: MTLRenderPipelineState?) {
+        var currentPipeline = initialPipeline
+        for op in ops {
+            switch op {
+            case .solidRect(var vp, var fp):
+                if currentPipeline !== shared.psoSolidRectBlend {
+                    enc.setRenderPipelineState(shared.psoSolidRectBlend)
+                    currentPipeline = shared.psoSolidRectBlend
+                }
+                enc.setVertexBytes(&vp, length: MemoryLayout<MetalQuadVertexParams>.stride, index: 0)
+                enc.setFragmentBytes(&fp, length: MemoryLayout<MetalSolidRectParams>.stride, index: 0)
+                enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+
+            case .gradient(var vp, var fp, let blend):
+                let pso = blend ? shared.psoGradientBlend : shared.psoGradientOpaque
+                if currentPipeline !== pso {
+                    enc.setRenderPipelineState(pso)
+                    currentPipeline = pso
+                }
+                enc.setVertexBytes(&vp, length: MemoryLayout<MetalQuadVertexParams>.stride, index: 0)
+                enc.setFragmentBytes(&fp, length: MemoryLayout<MetalGradientParams>.stride, index: 0)
+                enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+
+            case .texturedSimple(var vp, var fp, let tex, let blend):
+                let pso = blend ? shared.psoTexturedSimpleBlend : shared.psoTexturedSimpleOpaque
+                if currentPipeline !== pso {
+                    enc.setRenderPipelineState(pso)
+                    currentPipeline = pso
+                }
+                enc.setVertexBytes(&vp, length: MemoryLayout<MetalQuadVertexParams>.stride, index: 0)
+                enc.setFragmentBytes(&fp, length: MemoryLayout<MetalTexturedSimpleParams>.stride, index: 0)
+                enc.setFragmentTexture(tex, index: 0)
+                enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+
+            case .texturedStyled(var vp, var fp, let tex, let borderTex, let maskTex):
+                if currentPipeline !== shared.psoTexturedStyledBlend {
+                    enc.setRenderPipelineState(shared.psoTexturedStyledBlend)
+                    currentPipeline = shared.psoTexturedStyledBlend
+                }
+                enc.setVertexBytes(&vp, length: MemoryLayout<MetalQuadVertexParams>.stride, index: 0)
+                enc.setFragmentBytes(&fp, length: MemoryLayout<MetalTexturedStyledParams>.stride, index: 0)
+                enc.setFragmentTexture(tex, index: 0)
+                enc.setFragmentTexture(borderTex, index: 1)
+                enc.setFragmentTexture(maskTex, index: 2)
+                enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            }
+        }
+    }
+
+    // MARK: Scene & layer plan building
+
+    func buildScenePlan(_ scene: Scene,
+                        background: SceneBackground?,
+                        isTopLevel: Bool,
+                        canvas: CGRect,
+                        frames: SourceFrameLookup,
+                        sourcePayloads: [SourceDefinitionID: LayerPayload],
+                        scenes: [SceneID: Scene],
+                        layerOpacity: [LayerID: Double],
+                        exitingLayers: [LayerNode],
+                        depth: Int,
+                        visited: Set<SceneID>,
+                        ctx: inout PlanBuildContext) -> MetalPassPlan? {
+        var plan = MetalPassPlan()
+        plan.ops.reserveCapacity(scene.layers.count + exitingLayers.count + 4)
+
+        switch background {
+        case .solid(let hex):
+            let c = premulColor(hex)
+            plan.clearColor = MTLClearColor(red: Double(c.x), green: Double(c.y),
+                                            blue: Double(c.z), alpha: Double(c.w))
+        case .gradient(let topHex, let bottomHex):
+            plan.clearColor = nil
+            let vp = makeFullCanvasVertexParams(canvas: canvas)
+            let fp = MetalGradientParams(
+                topPremul: premulColor(topHex),
+                bottomPremul: premulColor(bottomHex),
+                rectSize: SIMD2<Float>(Float(canvas.width), Float(canvas.height))
+            )
+            plan.ops.append(.gradient(vp, fp, false))
+        case .image(let payload):
+            if let source = imageProvider(payload),
+               let (tex, extent) = metalTexture(for: source, shared: ctx.shared) {
+                plan.clearColor = nil
+                let fill = max(canvas.width / extent.width, canvas.height / extent.height)
+                let imgW = extent.width * fill, imgH = extent.height * fill
+                let imgOrigin = CGPoint(x: canvas.midX - imgW / 2, y: canvas.midY - imgH / 2)
+                let vp = makeQuadVertexParams(
+                    canvas: canvas,
+                    quadOrigin: canvas.origin,
+                    quadSize: canvas.size,
+                    localOrigin: canvas.origin,
+                    rotCenter: .zero,
+                    rotationDegrees: 0,
+                    imgOrigin: imgOrigin,
+                    imgSize: CGSize(width: imgW, height: imgH),
+                    mirrored: false
+                )
+                let fp = MetalTexturedSimpleParams(
+                    tintPremul: SIMD4<Float>(1, 1, 1, 1),
+                    clipMin: SIMD2<Float>(-1e9, -1e9),
+                    clipMax: SIMD2<Float>(1e9, 1e9),
+                    flags: 0
+                )
+                plan.ops.append(.texturedSimple(vp, fp, tex, false))
+            } else {
+                plan.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+            }
+        case nil:
+            plan.clearColor = isTopLevel
+                ? MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+                : MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        }
+
+        for layer in scene.layers where layer.isVisible {
+            guard appendLayerOps(
+                layer,
+                canvas: canvas,
+                frames: frames,
+                sourcePayloads: sourcePayloads,
+                scenes: scenes,
+                layerFade: layerOpacity[layer.id] ?? 1.0,
+                depth: depth,
+                visited: visited,
+                into: &plan.ops,
+                ctx: &ctx
+            ) else { return nil }
+        }
+
+        for layer in exitingLayers {
+            guard appendLayerOps(
+                layer,
+                canvas: canvas,
+                frames: frames,
+                sourcePayloads: sourcePayloads,
+                scenes: scenes,
+                layerFade: layerOpacity[layer.id] ?? 1.0,
+                depth: depth,
+                visited: visited,
+                into: &plan.ops,
+                ctx: &ctx
+            ) else { return nil }
+        }
+
+        return plan
+    }
+
+    func supportsLayerStyle(_ style: LayerStyle) -> Bool {
+        if style.hasPerspective { return false }
+        if style.hasMask {
+            if style.mask.isInverted || style.mask.feather > 0 { return false }
+        }
+        return true
+    }
+
+    func supportsSourceEffects(_ layer: LayerNode, defaults: [SourceDefinitionID: SourceEffects]) -> Bool {
+        guard let effects = layer.effectiveSourceEffects(defaults: defaults),
+              !effects.isBypassed else { return true }
+        if effects.hasBackgroundEffect { return false }
+        if effects.chromaKey.isEnabled && !effects.chromaKey.isBypassed { return false }
+        if effects.lut.isEnabled { return false }
+        if effects.hasPictureAdjustments { return false }
+        if effects.hasFraming { return false }
+        return true
+    }
+
+    func computeInnerOpacity(layer: LayerNode) -> Double {
+        var opacity = 1.0
+        for effect in layer.effects {
+            if case .opacity(let v) = effect {
+                opacity *= max(0, v)
+            }
+        }
+        if layer.style.opacity < 0.999 {
+            opacity *= max(0, layer.style.opacity)
+        }
+        return opacity
+    }
+
+    func appendLayerOps(_ layer: LayerNode,
+                        canvas: CGRect,
+                        frames: SourceFrameLookup,
+                        sourcePayloads: [SourceDefinitionID: LayerPayload],
+                        scenes: [SceneID: Scene],
+                        layerFade: Double,
+                        depth: Int,
+                        visited: Set<SceneID>,
+                        into ops: inout [MetalDrawOp],
+                        ctx: inout PlanBuildContext) -> Bool {
+        guard supportsLayerStyle(layer.style) else { return false }
+        let outerOpacity = layerFade < 0.999 ? max(0, layerFade) : 1.0
+
+        switch layer.payload {
+        case .screen:
+            guard supportsSourceEffects(layer, defaults: ctx.sourceDefaults) else { return false }
+            guard let key = captureKey(for: layer, sourcePayloads: sourcePayloads),
+                  let buffer = frames.screen(key) else { return true }
+            return appendSourcedPixelBuffer(
+                buffer, layer: layer, canvas: canvas, isCamera: false, mirrored: false,
+                isOpaqueForShadow: true, outerOpacity: outerOpacity, into: &ops, ctx: &ctx)
+
+        case .syphon:
+            guard supportsSourceEffects(layer, defaults: ctx.sourceDefaults) else { return false }
+            guard let key = captureKey(for: layer, sourcePayloads: sourcePayloads),
+                  let buffer = frames.screen(key) else { return true }
+            return appendSourcedPixelBuffer(
+                buffer, layer: layer, canvas: canvas, isCamera: false, mirrored: false,
+                isOpaqueForShadow: false, outerOpacity: outerOpacity, into: &ops, ctx: &ctx)
+
+        case .camera:
+            guard supportsSourceEffects(layer, defaults: ctx.sourceDefaults) else { return false }
+            guard let key = captureKey(for: layer, sourcePayloads: sourcePayloads),
+                  let camera = frames.camera(key) else { return true }
+            return appendSourcedPixelBuffer(
+                camera.buffer, layer: layer, canvas: canvas, isCamera: true,
+                mirrored: camera.position == .front,
+                isOpaqueForShadow: true, outerOpacity: outerOpacity, into: &ops, ctx: &ctx)
+
+        case .media:
+            guard supportsSourceEffects(layer, defaults: ctx.sourceDefaults) else { return false }
+            guard let key = captureKey(for: layer, sourcePayloads: sourcePayloads),
+                  let buffer = frames.media?(key) else { return true }
+            return appendSourcedPixelBuffer(
+                buffer, layer: layer, canvas: canvas, isCamera: false, mirrored: false,
+                isOpaqueForShadow: false, outerOpacity: outerOpacity, into: &ops, ctx: &ctx)
+
+        case .web(let web):
+            guard supportsSourceEffects(layer, defaults: ctx.sourceDefaults) else { return false }
+            guard let key = web.browserOverlayStoreKey,
+                  let buffer = BrowserOverlayFrameStore.shared.latest(for: key) else { return true }
+            return appendSourcedPixelBuffer(
+                buffer, layer: layer, canvas: canvas, isCamera: false, mirrored: false,
+                isOpaqueForShadow: false, outerOpacity: outerOpacity, into: &ops, ctx: &ctx)
+
+        case .pdf:
+            guard supportsSourceEffects(layer, defaults: ctx.sourceDefaults) else { return false }
+            guard let key = captureKey(for: layer, sourcePayloads: sourcePayloads),
+                  let buffer = frames.pdf?(key, canvas.size) ?? frames.media?(key) else { return true }
+            return appendSourcedPixelBuffer(
+                buffer, layer: layer, canvas: canvas, isCamera: false, mirrored: false,
+                isOpaqueForShadow: false, outerOpacity: outerOpacity, into: &ops, ctx: &ctx)
+
+        case .guest(let inline):
+            guard supportsSourceEffects(layer, defaults: ctx.sourceDefaults) else { return false }
+            let payload: GuestSourcePayload
+            if let id = layer.sourceID {
+                guard case .guest(let registered)? = sourcePayloads[id] else { return true }
+                payload = registered
+            } else {
+                payload = inline
+            }
+            guard let pixels = frames.guest?(payload, currentGuestPresentationTime) else {
+                // Guest placeholder fallback: hand off to CI when visible.
+                if let id = payload.slotID {
+                    let slots: [UUID: GuestSlot]
+                    if let cached = ctx.cachedGuestSlots { slots = cached }
+                    else { slots = guestSlotProvider(); ctx.cachedGuestSlots = slots }
+                    if let slot = slots[id] {
+                        let placeholder = payload.role == .camera ? slot.cameraPlaceholder : slot.screenPlaceholder
+                        if placeholder.visible { return false }
+                    }
+                }
+                return true
+            }
+            return appendSourcedPixelBuffer(
+                pixels, layer: layer, canvas: canvas, isCamera: false, mirrored: false,
+                isOpaqueForShadow: false, outerOpacity: outerOpacity, into: &ops, ctx: &ctx)
+
+        case .shape(let shape):
+            return appendShapeLayer(shape, layer: layer, canvas: canvas,
+                                    outerOpacity: outerOpacity, into: &ops, ctx: &ctx)
+
+        case .text(let text):
+            return appendTextLayer(text, layer: layer, canvas: canvas,
+                                   outerOpacity: outerOpacity, into: &ops, ctx: &ctx)
+
+        case .scene(let reference):
+            return appendNestedSceneLayer(
+                reference: reference, layer: layer, canvas: canvas,
+                frames: frames, sourcePayloads: sourcePayloads, scenes: scenes,
+                outerOpacity: outerOpacity, depth: depth, visited: visited,
+                into: &ops, ctx: &ctx)
+
+        case .image(let payload):
+            return appendImageLayer(payload, layer: layer, canvas: canvas,
+                                    outerOpacity: outerOpacity, into: &ops, ctx: &ctx)
+
+        default:
+            return true
+        }
+    }
+
+    // MARK: Sourced pixel buffer layer
+
+    func appendSourcedPixelBuffer(_ buffer: CVPixelBuffer,
+                                  layer: LayerNode,
+                                  canvas: CGRect,
+                                  isCamera: Bool,
+                                  mirrored: Bool,
+                                  isOpaqueForShadow: Bool,
+                                  outerOpacity: Double,
+                                  into ops: inout [MetalDrawOp],
+                                  ctx: inout PlanBuildContext) -> Bool {
+        guard let tex = metalTexture(for: buffer, shared: ctx.shared, retained: &ctx.retainedCVTextures) else {
+            return false
+        }
+        let srcW = CGFloat(tex.width)
+        let srcH = CGFloat(tex.height)
+        guard srcW > 0, srcH > 0 else { return true }
+
+        let cornerRadiusEffect = layer.cornerRadiusEffect.map { CGFloat($0) }
+        let rect: CGRect
+        let imgOrigin: CGPoint
+        let imgSize: CGSize
+        let clipToRect: Bool
+        let cornerRadius: CGFloat
+        let cornerRect: CGRect
+
+        if isCamera, layer.transform.frameFormat == nil, layer.transform.size.width < 1 {
+            // Classic PIP
+            let clampedScale = max(0.10, min(0.40, layer.transform.size.width))
+            let boxW = canvas.width * clampedScale
+            let boxH = boxW * (srcH / srcW)
+            let inset: CGFloat = 24
+            var r = rectInCanvas(for: layer.transform, canvas: canvas, width: boxW, height: boxH)
+            let anchor = anchorFraction(layer.transform.anchor)
+            if anchor.x == 0 { r.origin.x += inset }
+            if anchor.x == 1 { r.origin.x -= inset }
+            if anchor.y == 0 { r.origin.y -= inset }
+            if anchor.y == 1 { r.origin.y += inset }
+            let fill = max(boxW / srcW, boxH / srcH)
+            rect = r
+            imgOrigin = r.origin
+            imgSize = CGSize(width: srcW * fill, height: srcH * fill)
+            clipToRect = true
+            cornerRadius = cornerRadiusEffect ?? 16
+            cornerRect = r
+        } else {
+            // placeFit / centerFilled
+            let size = layer.transform.pixelSize(in: canvas.size)
+            let r = rectInCanvas(for: layer.transform, canvas: canvas, width: size.width, height: size.height)
+            rect = r
+            if layer.transform.frameFormat != nil {
+                let scale = max(r.width / srcW, r.height / srcH)
+                imgSize = CGSize(width: srcW * scale, height: srcH * scale)
+                imgOrigin = CGPoint(x: r.midX - imgSize.width / 2, y: r.midY - imgSize.height / 2)
+                clipToRect = true
+                cornerRect = r
+            } else {
+                let fit = min(r.width / srcW, r.height / srcH)
+                imgSize = CGSize(width: srcW * fit, height: srcH * fit)
+                imgOrigin = CGPoint(x: r.midX - imgSize.width / 2, y: r.midY - imgSize.height / 2)
+                clipToRect = false
+                cornerRect = layer.payload.isCamera ? CGRect(origin: imgOrigin, size: imgSize) : r
+            }
+            cornerRadius = isCamera ? legacyRadius(layer, isCamera: true) : (cornerRadiusEffect ?? 0)
+        }
+
+        let shadowContentID: String? = isOpaqueForShadow ? "opaque_rect" : nil
+        return appendStyledTextureDraw(
+            texture: tex,
+            solidPremulColor: nil,
+            rect: rect,
+            imgOrigin: imgOrigin,
+            imgSize: imgSize,
+            mirrored: mirrored,
+            clipToRect: clipToRect,
+            cornerRadius: cornerRadius,
+            cornerRect: cornerRect,
+            layer: layer,
+            canvas: canvas,
+            outerOpacity: outerOpacity,
+            translationOffset: .zero,
+            shadowContentID: shadowContentID,
+            shadowSourceCI: nil,
+            into: &ops,
+            ctx: &ctx
+        )
+    }
+
+    // MARK: Shape layer
+
+    func appendShapeLayer(_ shape: ShapeSourcePayload,
+                          layer: LayerNode,
+                          canvas: CGRect,
+                          outerOpacity: Double,
+                          into ops: inout [MetalDrawOp],
+                          ctx: inout PlanBuildContext) -> Bool {
+        let pixelWidth = Int((layer.transform.size.width * canvas.width).rounded())
+        let pixelHeight = Int((layer.transform.size.height * canvas.height).rounded())
+        guard pixelWidth > 0, pixelHeight > 0 else { return true }
+        let rect = rectInCanvas(for: layer.transform, canvas: canvas,
+                                width: CGFloat(pixelWidth), height: CGFloat(pixelHeight))
+        let cornerRadius = layer.cornerRadiusEffect.map { CGFloat($0) } ?? 0
+
+        if shape.shape == .rectangle {
+            let color = premulCGShapeColor(shape.fillColorHex)
+            let innerOpacity = computeInnerOpacity(layer: layer)
+            let totalOpacity = innerOpacity * outerOpacity
+            if cornerRadius <= 0, !layer.style.hasMask, !layer.style.hasBorder, !layer.style.hasShadow {
+                let pad: CGFloat = 1.0
+                let quadOrigin = CGPoint(x: rect.minX - pad, y: rect.minY - pad)
+                let quadSize = CGSize(width: rect.width + pad * 2, height: rect.height + pad * 2)
+                let vp = makeQuadVertexParams(
+                    canvas: canvas,
+                    quadOrigin: quadOrigin,
+                    quadSize: quadSize,
+                    localOrigin: rect.origin,
+                    rotCenter: CGPoint(x: rect.midX, y: rect.midY),
+                    rotationDegrees: layer.transform.rotationDegrees,
+                    imgOrigin: rect.origin,
+                    imgSize: rect.size,
+                    mirrored: false
+                )
+                let fp = MetalSolidRectParams(
+                    premulColor: color,
+                    rectSize: SIMD2<Float>(Float(rect.width), Float(rect.height)),
+                    opacity: Float(totalOpacity)
+                )
+                ops.append(.solidRect(vp, fp))
+                return true
+            }
+            return appendStyledTextureDraw(
+                texture: nil,
+                solidPremulColor: color,
+                rect: rect,
+                imgOrigin: rect.origin,
+                imgSize: rect.size,
+                mirrored: false,
+                clipToRect: false,
+                cornerRadius: cornerRadius,
+                cornerRect: rect,
+                layer: layer,
+                canvas: canvas,
+                outerOpacity: outerOpacity,
+                translationOffset: .zero,
+                shadowContentID: "opaque_rect",
+                shadowSourceCI: nil,
+                into: &ops,
+                ctx: &ctx
+            )
+        }
+
+        // .roundedRectangle and .ellipse: rasterize once into persistent GPU texture for exact CG AA parity.
+        let descriptor = "shape|\(shape.shape.rawValue)|\(shape.fillColorHex)"
+        let key = GeneratedKey(descriptor: descriptor, width: pixelWidth, height: pixelHeight)
+        guard let tex = generatedMetal(key: key, shared: ctx.shared, draw: { context, bounds in
+            context.setFillColor(cgColor(shape.fillColorHex))
+            switch shape.shape {
+            case .rectangle:
+                context.fill(bounds)
+            case .roundedRectangle:
+                let radius = min(bounds.width, bounds.height) * 0.15
+                context.addPath(CGPath(roundedRect: bounds, cornerWidth: radius,
+                                       cornerHeight: radius, transform: nil))
+                context.fillPath()
+            case .ellipse:
+                context.fillEllipse(in: bounds)
+            }
+        }) else { return false }
+
+        let shadowID = layer.style.hasShadow ? "gen|\(key.descriptor)|\(key.width)x\(key.height)" : nil
+        return appendStyledTextureDraw(
+            texture: tex,
+            solidPremulColor: nil,
+            rect: rect,
+            imgOrigin: rect.origin,
+            imgSize: rect.size,
+            mirrored: false,
+            clipToRect: false,
+            cornerRadius: cornerRadius,
+            cornerRect: rect,
+            layer: layer,
+            canvas: canvas,
+            outerOpacity: outerOpacity,
+            translationOffset: .zero,
+            shadowContentID: shadowID,
+            shadowSourceCI: layer.style.hasShadow ? { self.generated(key: key) { context, bounds in
+                context.setFillColor(self.cgColor(shape.fillColorHex))
+                switch shape.shape {
+                case .rectangle: context.fill(bounds)
+                case .roundedRectangle:
+                    let radius = min(bounds.width, bounds.height) * 0.15
+                    context.addPath(CGPath(roundedRect: bounds, cornerWidth: radius, cornerHeight: radius, transform: nil))
+                    context.fillPath()
+                case .ellipse: context.fillEllipse(in: bounds)
+                }
+            } } : nil,
+            into: &ops,
+            ctx: &ctx
+        )
+    }
+
+    // MARK: Image layer (G01)
+
+    func appendImageLayer(_ payload: ImageSourcePayload,
+                          layer: LayerNode,
+                          canvas: CGRect,
+                          outerOpacity: Double,
+                          into ops: inout [MetalDrawOp],
+                          ctx: inout PlanBuildContext) -> Bool {
+        if layer.style.hasShadow { return false }
+        guard let source = imageProvider(payload) else { return true }
+        let extent = source.extent
+        guard extent.width > 0, extent.height > 0, !extent.isInfinite else { return true }
+        let rect = rectInCanvas(for: layer.transform, canvas: canvas,
+                                width: layer.transform.size.width * canvas.width,
+                                height: layer.transform.size.height * canvas.height)
+        guard rect.width > 0, rect.height > 0 else { return true }
+        guard let (tex, integral) = metalTexture(for: source, shared: ctx.shared) else { return false }
+
+        let scale: CGFloat = payload.contentMode == .fit
+            ? min(rect.width / extent.width, rect.height / extent.height)
+            : max(rect.width / extent.width, rect.height / extent.height)
+        let imgW = integral.width * scale
+        let imgH = integral.height * scale
+        let imgOrigin = CGPoint(x: rect.midX - imgW / 2, y: rect.midY - imgH / 2)
+        let cornerRadius = layer.cornerRadiusEffect.map { CGFloat($0) } ?? 0
+
+        return appendStyledTextureDraw(
+            texture: tex,
+            solidPremulColor: nil,
+            rect: rect,
+            imgOrigin: imgOrigin,
+            imgSize: CGSize(width: imgW, height: imgH),
+            mirrored: false,
+            clipToRect: payload.contentMode == .fill,
+            cornerRadius: cornerRadius,
+            cornerRect: rect,
+            layer: layer,
+            canvas: canvas,
+            outerOpacity: outerOpacity,
+            translationOffset: .zero,
+            shadowContentID: nil,
+            shadowSourceCI: nil,
+            into: &ops,
+            ctx: &ctx
+        )
+    }
+
+    // MARK: Text & Ticker layers (G02)
+
+    func appendTextLayer(_ text: TextSourcePayload,
+                         layer: LayerNode,
+                         canvas: CGRect,
+                         outerOpacity: Double,
+                         into ops: inout [MetalDrawOp],
+                         ctx: inout PlanBuildContext) -> Bool {
+        let resolvedText: String
+        if let timer = text.timer {
+            guard let value = DynamicOverlayStore.shared.timer(timer, at: currentPresentationSeconds).text else {
+                return true
+            }
+            resolvedText = value
+        } else if text.recordingChatMessageID == nil, let binding = text.guestBinding {
+            let slots: [UUID: GuestSlot]
+            if let cached = ctx.cachedGuestSlots { slots = cached }
+            else { slots = guestSlotProvider(); ctx.cachedGuestSlots = slots }
+            if let slot = slots[binding.slotID] {
+                resolvedText = binding.field == .name ? slot.resolvedName : slot.title
+            } else if text.text.contains("{") {
+                let tokens: [String: String]
+                if let cached = ctx.cachedTokens { tokens = cached }
+                else { tokens = tokenProvider(); ctx.cachedTokens = tokens }
+                resolvedText = TitleTemplate.resolve(text.text, with: tokens)
+            } else {
+                resolvedText = text.text
+            }
+        } else if text.recordingChatMessageID == nil, text.text.contains("{") {
+            let tokens: [String: String]
+            if let cached = ctx.cachedTokens { tokens = cached }
+            else { tokens = tokenProvider(); ctx.cachedTokens = tokens }
+            resolvedText = TitleTemplate.resolve(text.text, with: tokens)
+        } else {
+            resolvedText = text.text
+        }
+
+        guard resolvedText.contains(where: { !$0.isWhitespace && !$0.isNewline }) else {
+            return true
+        }
+
+        if let ticker = text.ticker {
+            return appendTickerLayer(resolvedText, text: text, config: ticker,
+                                     layer: layer, canvas: canvas, outerOpacity: outerOpacity,
+                                     into: &ops, ctx: &ctx)
+        }
+
+        let scale = styleScale(canvas)
+        let transformWidth = max(1, layer.transform.size.width * canvas.width)
+        let transformHeight = max(1, layer.transform.size.height * canvas.height)
+        let avatar = text.commentAvatarKey.flatMap { CommentAvatarStore.shared.image($0) }
+        let fontGen = titleFontGeneration ?? titleFonts.registryGeneration()
+
+        let pixelWidth: Int
+        let pixelHeight: Int
+        let texture: MTLTexture
+
+        let prepKey: TextPrepKey? = avatar == nil ? TextPrepKey(
+            fontGeneration: fontGen,
+            resolvedText: resolvedText,
+            fontName: text.fontName,
+            fontSize: text.fontSize,
+            colorHex: text.colorHex,
+            backgroundColorHex: text.backgroundColorHex,
+            padding: text.padding,
+            alignment: text.alignment,
+            verticalAlignment: text.verticalAlignment,
+            boxSizing: text.boxSizing,
+            wraps: text.wraps,
+            overflow: text.overflow,
+            transformWidthMilli: Int((transformWidth * 1000).rounded()),
+            transformHeightMilli: Int((transformHeight * 1000).rounded()),
+            scaleMilli: Int((scale * 1000).rounded()),
+            commentChip: text.commentChip,
+            commentHeaderUTF16Length: text.commentHeaderUTF16Length,
+            commentPageIndex: text.commentPageIndex,
+            isRecordingChat: text.recordingChatMessageID != nil
+        ) : nil
+
+        if let prepKey, let hit = textPrepCache[prepKey] {
+            pixelWidth = hit.pixelWidth
+            pixelHeight = hit.pixelHeight
+            texture = hit.texture
+            if let page = hit.renderedCommentPage {
+                renderedCommentPages[layer.id] = page
+            }
+        } else {
+            let scaledFontSize = max(1, CGFloat(text.fontSize) * scale)
+            let scaledPadding = max(0, CGFloat(text.padding) * scale)
+            var paintedText = resolvedText
+            let hasPortrait = avatar != nil || text.commentChip?.initials != nil || text.commentChip?.platform != nil
+            let avatarInset = hasPortrait ? 64 * scale + scaledPadding : 0
+
+            var selectedFont = titleFonts.resolve(requested: text.fontName, size: scaledFontSize)
+            var font = selectedFont.font
+            var effectiveFontSize = scaledFontSize
+            let contentWidth: CGFloat
+            let contentHeight: CGFloat
+            var commentPageInfo: (NSRange, Int, Int)? = nil
+
+            switch text.commentHeaderUTF16Length != nil && text.recordingChatMessageID != nil ? TextBoxSizing.fixed : text.boxSizing {
+            case .auto:
+                let maxTextWidth = text.wraps
+                    ? max(1, transformWidth - scaledPadding * 2)
+                    : CGFloat.greatestFiniteMagnitude
+                let measured = TextMeasurement.measuredSize(text: resolvedText, font: font,
+                                                            maxWidth: maxTextWidth,
+                                                            alignment: text.alignment,
+                                                            wraps: text.wraps)
+                contentWidth = max(1, measured.width)
+                contentHeight = max(1, measured.height)
+            case .fixed:
+                let boxWidth = max(1, transformWidth - scaledPadding * 2 - avatarInset)
+                let boxHeight = max(1, transformHeight - scaledPadding * 2)
+                if let headerLength = text.commentHeaderUTF16Length, text.recordingChatMessageID != nil {
+                    let key = CommentLayoutKey(text: resolvedText, fontName: text.fontName, fontSize: Double(scaledFontSize),
+                        headerLength: headerLength, width: Double(boxWidth), height: Double(boxHeight), alignment: text.alignment,
+                        fontGeneration: selectedFont.generation)
+                    let layout: CommentTextLayout
+                    if let cached = commentLayouts[key] { layout = cached }
+                    else {
+                        layout = CommentTextLayout.make(text: resolvedText, headerLength: headerLength,
+                            requestedFontSize: scaledFontSize, minimumFontSize: 24 * scale, fontName: text.fontName,
+                            box: CGSize(width: boxWidth, height: boxHeight), alignment: text.alignment)
+                        if commentLayouts.count >= 32 { commentLayouts.removeAll() }
+                        commentLayouts[key] = layout
+                    }
+                    guard !layout.needsLargerBox, !layout.pages.isEmpty else { return true }
+                    let pageIndex = max(0, min(text.commentPageIndex, layout.pages.count - 1))
+                    let page = layout.pages[pageIndex]
+                    paintedText = page.displayedText; effectiveFontSize = layout.fontSize
+                    selectedFont = titleFonts.resolve(requested: text.fontName, size: effectiveFontSize)
+                    font = selectedFont.font
+                    commentPageInfo = (page.bodyRange, pageIndex, layout.pages.count)
+                    renderedCommentPages[layer.id] = commentPageInfo
+                } else if text.overflow == .scaleDown {
+                    let measured = TextMeasurement.measuredSize(text: resolvedText, font: font,
+                                                                maxWidth: boxWidth,
+                                                                alignment: text.alignment,
+                                                                wraps: text.wraps)
+                    let factor = CGFloat(TextMeasurement.scaleDownFactor(
+                        measured: measured, box: CGSize(width: boxWidth, height: boxHeight)))
+                    if factor < 1 {
+                        effectiveFontSize = max(1, scaledFontSize * factor)
+                        selectedFont = titleFonts.resolve(requested: text.fontName, size: effectiveFontSize)
+                        font = selectedFont.font
+                    }
+                }
+                contentWidth = boxWidth + avatarInset
+                contentHeight = boxHeight
+            }
+
+            let pw = Int((contentWidth + scaledPadding * 2).rounded(.up))
+            let ph = Int((contentHeight + scaledPadding * 2).rounded(.up))
+            guard pw > 0, ph > 0, pw <= 16384, ph <= 16384 else { return true }
+
+            let fontPostScriptName = CTFontCopyPostScriptName(font) as String
+            let descriptor = [
+                "text2", String(selectedFont.generation), paintedText, fontPostScriptName, String(Double(effectiveFontSize)),
+                text.colorHex, text.backgroundColorHex ?? "-", String(Double(scaledPadding)),
+                text.alignment.rawValue, text.verticalAlignment.rawValue,
+                text.boxSizing.rawValue, String(text.wraps), text.overflow.rawValue, avatar == nil ? "-" : text.commentAvatarKey ?? "-"
+            ].joined(separator: "|")
+            let chipDescriptor = text.commentChip.map { "|chip|\($0.initials ?? "")|\($0.platform ?? "")|\(text.commentHeaderUTF16Length ?? 0)" } ?? ""
+            let gKey = GeneratedKey(descriptor: descriptor + chipDescriptor, width: pw, height: ph)
+
+            guard let tex = generatedMetal(key: gKey, shared: ctx.shared, draw: { context, rect in
+                if let chip = text.commentChip, let headerLength = text.commentHeaderUTF16Length {
+                    drawCommentChip(paintedText, headerLength: headerLength, chip: chip, payload: text,
+                                    font: font, avatar: avatar, avatarInset: avatarInset, padding: scaledPadding,
+                                    in: rect, context: context)
+                    return
+                }
+                drawText(paintedText, font: font,
+                         colorHex: text.colorHex,
+                         backgroundColorHex: text.backgroundColorHex,
+                         alignment: text.alignment,
+                         verticalAlignment: text.verticalAlignment,
+                         padding: scaledPadding,
+                         wraps: text.wraps,
+                         overflow: text.overflow,
+                         avatar: avatar, avatarInset: avatarInset,
+                         staticEmote: text.commentAvatarKey?.hasPrefix("public-static-emote-") == true,
+                         in: rect, context: context)
+            }) else { return false }
+
+            pixelWidth = pw
+            pixelHeight = ph
+            texture = tex
+
+            if let prepKey, selectedFont.generation == titleFonts.registryGeneration() {
+                if textPrepCache.count >= 64 { textPrepCache.removeAll(keepingCapacity: true) }
+                textPrepCache[prepKey] = TextPrepEntry(
+                    pixelWidth: pw, pixelHeight: ph, generatedKey: gKey, texture: tex,
+                    renderedCommentPage: commentPageInfo)
+            }
+        }
+
+        var translationOffset = CGVector.zero
+        var combinedOuterOpacity = outerOpacity
+        if let timing = text.timing, timing.isActive {
+            ctx.seenTimedLayers.insert(layer.id)
+            let start: Double
+            if let anchored = textTimingStart[layer.id] {
+                start = anchored
+            } else {
+                start = currentPresentationSeconds
+                ctx.newTimingStarts.append((layer.id, start))
+            }
+            let state = timing.state(atElapsed: currentPresentationSeconds - start)
+            if state.isExpired { return true }
+            if state.travel > 0.001 {
+                translationOffset = flyInOffset(
+                    direction: timing.flyInDirection,
+                    travel: state.travel,
+                    width: CGFloat(pixelWidth),
+                    height: CGFloat(pixelHeight)
+                )
+            }
+            if state.opacity < 0.999 {
+                combinedOuterOpacity *= max(0, state.opacity)
+            }
+        }
+
+        let rect = rectInCanvas(for: layer.transform, canvas: canvas,
+                                width: CGFloat(pixelWidth), height: CGFloat(pixelHeight))
+        let cornerRadius = layer.cornerRadiusEffect.map { CGFloat($0) } ?? 0
+        if layer.style.hasShadow {
+            // Fall back to CI for rare drop-shadowed text if its CI raster isn't trivial.
+            return false
+        }
+
+        return appendStyledTextureDraw(
+            texture: texture,
+            solidPremulColor: nil,
+            rect: rect,
+            imgOrigin: rect.origin,
+            imgSize: rect.size,
+            mirrored: false,
+            clipToRect: false,
+            cornerRadius: cornerRadius,
+            cornerRect: rect,
+            layer: layer,
+            canvas: canvas,
+            outerOpacity: combinedOuterOpacity,
+            translationOffset: translationOffset,
+            shadowContentID: nil,
+            shadowSourceCI: nil,
+            into: &ops,
+            ctx: &ctx
+        )
+    }
+
+    func appendTickerLayer(_ string: String,
+                           text: TextSourcePayload,
+                           config: TickerOverlayConfiguration,
+                           layer: LayerNode,
+                           canvas: CGRect,
+                           outerOpacity: Double,
+                           into ops: inout [MetalDrawOp],
+                           ctx: inout PlanBuildContext) -> Bool {
+        guard TickerOverlayConfiguration.textValidationError(string) == nil else { return true }
+
+        // Styled, rotated, faded, or timed tickers fall back to CI to keep single-pass exact.
+        let innerOpacity = computeInnerOpacity(layer: layer)
+        let totalOpacity = innerOpacity * outerOpacity
+        if layer.cornerRadiusEffect != nil || layer.style.hasMask || layer.style.hasBorder
+            || layer.style.hasShadow || layer.transform.rotationDegrees != 0
+            || totalOpacity < 0.999 || text.timing?.isActive == true {
+            return false
+        }
+
+        let scale = styleScale(canvas)
+        let width = Int(max(1, layer.transform.size.width * canvas.width).rounded(.up))
+        let height = Int(max(1, layer.transform.size.height * canvas.height).rounded(.up))
+        guard width <= 16_384, height <= 2_048 else { return true }
+        let localRect = CGRect(x: 0, y: 0, width: width, height: height)
+        let padding = CGFloat(text.padding) * scale
+        let viewport = localRect.insetBy(dx: padding, dy: padding)
+        guard viewport.width > 0, viewport.height > 0 else { return true }
+
+        let scaledFontSize = max(1, CGFloat(text.fontSize) * scale)
+        let fontGen = titleFontGeneration ?? titleFonts.registryGeneration()
+        let tKey = TickerPrepKey(
+            fontGeneration: fontGen,
+            string: string,
+            fontName: text.fontName,
+            scaledFontSizeMilli: Int((scaledFontSize * 1000).rounded()),
+            colorHex: text.colorHex
+        )
+
+        let entry: TickerPrepEntry
+        if let hit = tickerPrepCache[tKey] {
+            entry = hit
+        } else {
+            let selectedFont = titleFonts.resolve(requested: text.fontName, size: scaledFontSize)
+            let font = selectedFont.font
+            let descriptor = ["ticker", String(selectedFont.generation), string, CTFontCopyPostScriptName(font) as String,
+                              String(Double(CTFontGetSize(font))), text.colorHex].joined(separator: "|")
+            let line: CTLine
+            if let cached = tickerLines[descriptor] {
+                line = cached
+            } else {
+                let attributes: [CFString: Any] = [kCTFontAttributeName: font,
+                                                   kCTForegroundColorAttributeName: cgColor(text.colorHex)]
+                guard let value = CFAttributedStringCreate(nil, string as CFString,
+                                                           attributes as CFDictionary) else { return true }
+                line = CTLineCreateWithAttributedString(value)
+                if tickerLines.count >= 16 { tickerLines.removeAll(keepingCapacity: true) }
+                tickerLines[descriptor] = line
+            }
+            var ascent: CGFloat = 0, descent: CGFloat = 0, leading: CGFloat = 0
+            let lineWidth = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
+            let textWidth = max(1, lineWidth.rounded(.up) + 2)
+            entry = TickerPrepEntry(line: line, ascent: ascent, descent: descent,
+                                    textWidth: textWidth, descriptor: descriptor)
+            if tickerPrepCache.count >= 16 { tickerPrepCache.removeAll(keepingCapacity: true) }
+            tickerPrepCache[tKey] = entry
+        }
+
+        let textWidth = entry.textWidth
+        let cycle = max(1, textWidth + CGFloat(config.clamped().gap) * scale)
+        let elapsed = DynamicOverlayStore.shared.state(for: config.runtimeID, autoplay: true,
+                                                       at: currentPresentationSeconds)
+            .elapsed(at: currentPresentationSeconds)
+        let origin = viewport.minX + CGFloat(config.offset(
+            elapsed: elapsed,
+            textWidth: Double(textWidth),
+            viewportWidth: Double(viewport.width),
+            scale: Double(scale)
+        ))
+        let baseline: CGFloat
+        switch text.verticalAlignment {
+        case .top: baseline = viewport.maxY - entry.ascent
+        case .center: baseline = viewport.midY - (entry.ascent - entry.descent) / 2
+        case .bottom: baseline = viewport.minY + entry.descent
+        }
+
+        let layerRect = rectInCanvas(for: layer.transform, canvas: canvas,
+                                     width: CGFloat(width), height: CGFloat(height))
+
+        // Background bar
+        if let bgHex = text.backgroundColorHex {
+            let pad: CGFloat = 1.0
+            let vp = makeQuadVertexParams(
+                canvas: canvas,
+                quadOrigin: CGPoint(x: layerRect.minX - pad, y: layerRect.minY - pad),
+                quadSize: CGSize(width: layerRect.width + pad * 2, height: layerRect.height + pad * 2),
+                localOrigin: layerRect.origin,
+                rotCenter: .zero,
+                rotationDegrees: 0,
+                imgOrigin: layerRect.origin,
+                imgSize: layerRect.size,
+                mirrored: false
+            )
+            let fp = MetalSolidRectParams(
+                premulColor: premulColor(bgHex),
+                rectSize: SIMD2<Float>(Float(layerRect.width), Float(layerRect.height)),
+                opacity: 1.0
+            )
+            ops.append(.solidRect(vp, fp))
+        }
+
+        let first = Int(ceil((viewport.minX - origin - textWidth) / cycle))
+        let last = Int(floor((viewport.maxX - origin) / cycle))
+        guard last >= first, last - first < 16_384 else { return true }
+
+        let canvasViewport = CGRect(
+            x: layerRect.minX + viewport.minX,
+            y: layerRect.minY + viewport.minY,
+            width: viewport.width,
+            height: viewport.height
+        )
+        let clipMin = SIMD2<Float>(Float(canvasViewport.minX), Float(canvasViewport.minY))
+        let clipMax = SIMD2<Float>(Float(canvasViewport.maxX), Float(canvasViewport.maxY))
+
+        let tileSize: CGFloat = 1_024
+        for copy in first...last {
+            let x = origin + CGFloat(copy) * cycle
+            let visibleMin = max(0, viewport.minX - x)
+            let visibleMax = min(textWidth, viewport.maxX - x)
+            guard visibleMax > visibleMin else { continue }
+            let firstTile = Int(floor(visibleMin / tileSize))
+            let lastTile = Int(floor((visibleMax - 0.001) / tileSize))
+            for tile in firstTile...max(firstTile, lastTile) {
+                let tileX = CGFloat(tile) * tileSize
+                let tileWidth = Int(min(tileSize, textWidth - tileX).rounded(.up))
+                let key = GeneratedKey(descriptor: entry.descriptor + "|\(tile)|\(baseline)",
+                                       width: tileWidth, height: height)
+                guard let tex = generatedMetal(key: key, shared: ctx.shared, draw: { context, _ in
+                    context.textMatrix = .identity
+                    context.textPosition = CGPoint(x: 1 - tileX, y: baseline)
+                    CTLineDraw(entry.line, context)
+                }) else { continue }
+
+                let imgOrigin = CGPoint(x: layerRect.minX + x + tileX, y: layerRect.minY)
+                let imgSize = CGSize(width: CGFloat(tileWidth), height: CGFloat(height))
+                // Intersect padded quad with canvasViewport so we don't waste fragment shading outside viewport.
+                let qMinX = max(canvasViewport.minX - 1, imgOrigin.x - 1)
+                let qMaxX = min(canvasViewport.maxX + 1, imgOrigin.x + imgSize.width + 1)
+                let qMinY = max(canvasViewport.minY - 1, imgOrigin.y - 1)
+                let qMaxY = min(canvasViewport.maxY + 1, imgOrigin.y + imgSize.height + 1)
+                guard qMaxX > qMinX, qMaxY > qMinY else { continue }
+
+                let vp = makeQuadVertexParams(
+                    canvas: canvas,
+                    quadOrigin: CGPoint(x: qMinX, y: qMinY),
+                    quadSize: CGSize(width: qMaxX - qMinX, height: qMaxY - qMinY),
+                    localOrigin: imgOrigin,
+                    rotCenter: .zero,
+                    rotationDegrees: 0,
+                    imgOrigin: imgOrigin,
+                    imgSize: imgSize,
+                    mirrored: false
+                )
+                let fp = MetalTexturedSimpleParams(
+                    tintPremul: SIMD4<Float>(1, 1, 1, 1),
+                    clipMin: clipMin,
+                    clipMax: clipMax,
+                    flags: 0
+                )
+                ops.append(.texturedSimple(vp, fp, tex, true))
+            }
+        }
+        return true
+    }
+
+    // MARK: Nested scene layer (S06)
+
+    func nestedCoversFullOrigin(_ scene: Scene) -> Bool {
+        if scene.background != nil { return true }
+        return scene.layers.contains { layer in
+            guard layer.isVisible else { return false }
+            return layer.transform.anchor == .topLeft
+                && layer.transform.position.x == 0
+                && layer.transform.position.y == 0
+                && layer.transform.size.width >= 1
+                && layer.transform.size.height >= 1
+                && layer.transform.rotationDegrees == 0
+        }
+    }
+
+    func appendNestedSceneLayer(reference: SceneReferencePayload,
+                                layer: LayerNode,
+                                canvas: CGRect,
+                                frames: SourceFrameLookup,
+                                sourcePayloads: [SourceDefinitionID: LayerPayload],
+                                scenes: [SceneID: Scene],
+                                outerOpacity: Double,
+                                depth: Int,
+                                visited: Set<SceneID>,
+                                into ops: inout [MetalDrawOp],
+                                ctx: inout PlanBuildContext) -> Bool {
+        guard depth < SceneGraph.maxNestingDepth,
+              !visited.contains(reference.sceneID),
+              let nested = scenes[reference.sceneID] else { return true }
+        let pixelWidth = Int((layer.transform.size.width * canvas.width).rounded())
+        let pixelHeight = Int((layer.transform.size.height * canvas.height).rounded())
+        guard pixelWidth > 0, pixelHeight > 0 else { return true }
+
+        // If the nested scene doesn't cover (0,0), CI's createCGImage / extent.minX
+        // shifts its origin; fall back to CI for exact parity on partial-bounds nested scenes.
+        guard nestedCoversFullOrigin(nested) else { return false }
+        if layer.style.hasShadow { return false }
+
+        let path = visited.union([reference.sceneID])
+        let nestedCanvas = CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight)
+        let tex: MTLTexture
+
+        if isStaticContent(nested, scenes: scenes, visited: path) {
+            let fingerprint = nestedFingerprint(nested, scenes: scenes, visited: path)
+            let key = GeneratedKey(descriptor: "nested|\(nested.id)|\(fingerprint)",
+                                   width: pixelWidth, height: pixelHeight)
+            let fontGeneration = titleFonts.registryGeneration()
+            if let cached = nestedMetalCache[key] {
+                tex = cached
+            } else {
+                guard let childPlan = buildScenePlan(
+                    nested,
+                    background: nested.background,
+                    isTopLevel: false,
+                    canvas: nestedCanvas,
+                    frames: frames,
+                    sourcePayloads: sourcePayloads,
+                    scenes: scenes,
+                    layerOpacity: [:],
+                    exitingLayers: [],
+                    depth: depth + 1,
+                    visited: path,
+                    ctx: &ctx
+                ) else { return false }
+                let desc = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: .bgra8Unorm, width: pixelWidth, height: pixelHeight, mipmapped: false)
+                desc.usage = [.renderTarget, .shaderRead]
+                desc.storageMode = .private
+                guard let created = ctx.shared.device.makeTexture(descriptor: desc) else { return false }
+                ctx.prePasses.append(MetalPrePass(target: created, plan: childPlan))
+                if titleFonts.registryGeneration() == fontGeneration {
+                    if nestedMetalCache.count >= generatedCacheLimit {
+                        nestedMetalCache.removeAll(keepingCapacity: true)
+                    }
+                    nestedMetalCache[key] = created
+                }
+                tex = created
+            }
+        } else {
+            guard let childPlan = buildScenePlan(
+                nested,
+                background: nested.background,
+                isTopLevel: false,
+                canvas: nestedCanvas,
+                frames: frames,
+                sourcePayloads: sourcePayloads,
+                scenes: scenes,
+                layerOpacity: [:],
+                exitingLayers: [],
+                depth: depth + 1,
+                visited: path,
+                ctx: &ctx
+            ) else { return false }
+            let desc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .bgra8Unorm, width: pixelWidth, height: pixelHeight, mipmapped: false)
+            desc.usage = [.renderTarget, .shaderRead]
+            desc.storageMode = .private
+            guard let created = ctx.shared.device.makeTexture(descriptor: desc) else { return false }
+            ctx.prePasses.append(MetalPrePass(target: created, plan: childPlan))
+            tex = created
+        }
+
+        let rect = rectInCanvas(for: layer.transform, canvas: canvas,
+                                width: CGFloat(pixelWidth), height: CGFloat(pixelHeight))
+        let cornerRadius = layer.cornerRadiusEffect.map { CGFloat($0) } ?? 0
+
+        return appendStyledTextureDraw(
+            texture: tex,
+            solidPremulColor: nil,
+            rect: rect,
+            imgOrigin: rect.origin,
+            imgSize: rect.size,
+            mirrored: false,
+            clipToRect: false,
+            cornerRadius: cornerRadius,
+            cornerRect: rect,
+            layer: layer,
+            canvas: canvas,
+            outerOpacity: outerOpacity,
+            translationOffset: .zero,
+            shadowContentID: nil,
+            shadowSourceCI: nil,
+            into: &ops,
+            ctx: &ctx
+        )
+    }
+
+    // MARK: Shared styled layer + cached shadow draw builder
+
+    func appendStyledTextureDraw(texture: MTLTexture?,
+                                 solidPremulColor: SIMD4<Float>?,
+                                 rect: CGRect,
+                                 imgOrigin: CGPoint,
+                                 imgSize: CGSize,
+                                 mirrored: Bool,
+                                 clipToRect: Bool,
+                                 cornerRadius: CGFloat,
+                                 cornerRect: CGRect,
+                                 layer: LayerNode,
+                                 canvas: CGRect,
+                                 outerOpacity: Double,
+                                 translationOffset: CGVector,
+                                 shadowContentID: String?,
+                                 shadowSourceCI: (() -> CIImage?)?,
+                                 into ops: inout [MetalDrawOp],
+                                 ctx: inout PlanBuildContext) -> Bool {
+        let style = layer.style
+        let innerOpacity = computeInnerOpacity(layer: layer)
+        let totalOpacity = innerOpacity * outerOpacity
+        let effectiveCornerRadius = cornerRadius > 0
+            ? min(cornerRadius, min(cornerRect.width, cornerRect.height) / 2)
+            : 0
+
+        // 1. Optional baked drop shadow UNDER the layer.
+        if style.hasShadow {
+            guard let contentID = shadowContentID,
+                  let shadow = cachedShadowTexture(
+                      contentID: contentID,
+                      sourceCI: shadowSourceCI,
+                      rect: rect,
+                      cornerRadius: effectiveCornerRadius,
+                      cornerRect: cornerRect,
+                      style: style,
+                      rotationDegrees: layer.transform.rotationDegrees,
+                      canvas: canvas,
+                      shared: ctx.shared
+                  ) else { return false }
+
+            let scale = styleScale(canvas)
+            let shOrigin = CGPoint(
+                x: floor(rect.minX) + shadow.offsetFromFloor.x + CGFloat(style.shadow.offsetX) * scale + translationOffset.dx,
+                y: floor(rect.minY) + shadow.offsetFromFloor.y - CGFloat(style.shadow.offsetY) * scale + translationOffset.dy
+            )
+            let shColor = premulColor(style.shadow.colorHex) * Float(totalOpacity)
+            let pad: CGFloat = 1.0
+            let vp = makeQuadVertexParams(
+                canvas: canvas,
+                quadOrigin: CGPoint(x: shOrigin.x - pad, y: shOrigin.y - pad),
+                quadSize: CGSize(width: shadow.size.width + pad * 2, height: shadow.size.height + pad * 2),
+                localOrigin: shOrigin,
+                rotCenter: .zero,
+                rotationDegrees: 0,
+                imgOrigin: shOrigin,
+                imgSize: shadow.size,
+                mirrored: false
+            )
+            let fp = MetalTexturedSimpleParams(
+                tintPremul: shColor,
+                clipMin: SIMD2<Float>(-1e9, -1e9),
+                clipMax: SIMD2<Float>(1e9, 1e9),
+                flags: 1
+            )
+            ops.append(.texturedSimple(vp, fp, shadow.texture, true))
+        }
+
+        let shiftedRect = rect.offsetBy(dx: translationOffset.dx, dy: translationOffset.dy)
+        let shiftedImgOrigin = CGPoint(x: imgOrigin.x + translationOffset.dx,
+                                       y: imgOrigin.y + translationOffset.dy)
+        let shiftedCornerRect = cornerRect.offsetBy(dx: translationOffset.dx, dy: translationOffset.dy)
+
+        let useMip1: Bool
+        if let tex = texture, imgSize.width > 0, imgSize.height > 0,
+           tex.width % 2 == 0, tex.height % 2 == 0 {
+            let sx = imgSize.width / CGFloat(tex.width)
+            let sy = imgSize.height / CGFloat(tex.height)
+            useMip1 = min(sx, sy) <= 0.5
+        } else {
+            useMip1 = false
+        }
+
+        // 2. Fast simple textured path when no rounded corners, G03 mask, G03 border, or solid-styled color.
+        if let tex = texture,
+           effectiveCornerRadius <= 0,
+           !style.hasMask,
+           !style.hasBorder,
+           !clipToRect {
+            let isExactCanvasMatch = layer.transform.rotationDegrees == 0
+                && shiftedImgOrigin.x == 0 && shiftedImgOrigin.y == 0
+                && imgSize.width == canvas.width && imgSize.height == canvas.height
+            let pad: CGFloat = isExactCanvasMatch ? 0.0 : 1.0
+            let quadOrigin = CGPoint(x: shiftedImgOrigin.x - pad, y: shiftedImgOrigin.y - pad)
+            let quadSize = CGSize(width: imgSize.width + pad * 2, height: imgSize.height + pad * 2)
+            let vp = makeQuadVertexParams(
+                canvas: canvas,
+                quadOrigin: quadOrigin,
+                quadSize: quadSize,
+                localOrigin: shiftedRect.origin,
+                rotCenter: CGPoint(x: shiftedRect.midX, y: shiftedRect.midY),
+                rotationDegrees: layer.transform.rotationDegrees,
+                imgOrigin: shiftedImgOrigin,
+                imgSize: imgSize,
+                mirrored: mirrored
+            )
+            let a = Float(totalOpacity)
+            let fp = MetalTexturedSimpleParams(
+                tintPremul: SIMD4<Float>(a, a, a, a),
+                clipMin: SIMD2<Float>(-1e9, -1e9),
+                clipMax: SIMD2<Float>(1e9, 1e9),
+                flags: useMip1 ? 2 : 0
+            )
+            ops.append(.texturedSimple(vp, fp, tex, true))
+            return true
+        }
+
+        // 3. Full styled path (in-shader rounded corners + G03 mask + G03 border + opacity).
+        var flags: UInt32 = 0
+        if clipToRect { flags |= 1 }
+        if solidPremulColor != nil { flags |= 8 }
+        if useMip1 { flags |= 32 }
+
+        var maskTex = ctx.shared.dummyWhite
+        var maskSize = SIMD2<Float>(Float(shiftedRect.width), Float(shiftedRect.height))
+        if style.hasMask {
+            let scale = styleScale(canvas)
+            let pw = Int(shiftedRect.width.rounded())
+            let ph = Int(shiftedRect.height.rounded())
+            if pw > 0, ph > 0 {
+                let mRadius = min(CGFloat(style.mask.cornerRadius) * scale,
+                                  min(shiftedRect.width, shiftedRect.height) / 2)
+                switch style.mask.shape {
+                case .none, .custom:
+                    break
+                case .rectangle:
+                    maskSize = SIMD2<Float>(Float(pw), Float(ph))
+                    if mRadius > 0 {
+                        let key = GeneratedKey(descriptor: "g03mask|rounded|\(mRadius)", width: pw, height: ph)
+                        guard let mTex = generatedMetal(key: key, shared: ctx.shared, draw: { context, bounds in
+                            context.setFillColor(CGColor(gray: 1, alpha: 1))
+                            context.addPath(CGPath(roundedRect: bounds, cornerWidth: mRadius,
+                                                   cornerHeight: mRadius, transform: nil))
+                            context.fillPath()
+                        }) else { return false }
+                        maskTex = mTex
+                        flags |= 2
+                    } else {
+                        flags |= 16
+                    }
+                case .circle:
+                    maskSize = SIMD2<Float>(Float(pw), Float(ph))
+                    let key = GeneratedKey(descriptor: "g03mask|ellipse", width: pw, height: ph)
+                    guard let mTex = generatedMetal(key: key, shared: ctx.shared, draw: { context, bounds in
+                        context.setFillColor(CGColor(gray: 1, alpha: 1))
+                        context.fillEllipse(in: bounds)
+                    }) else { return false }
+                    maskTex = mTex
+                    flags |= 2
+                }
+            }
+        }
+
+        var borderTex = ctx.shared.dummyTransparent
+        var borderSize = SIMD2<Float>(0, 0)
+        if style.hasBorder {
+            let scale = styleScale(canvas)
+            let pw = Int(shiftedRect.width.rounded())
+            let ph = Int(shiftedRect.height.rounded())
+            let lineWidth = CGFloat(style.border.width) * scale
+            if pw > 0, ph > 0, lineWidth > 0 {
+                let bRadius: CGFloat = style.mask.shape == .rectangle
+                    ? min(CGFloat(style.mask.cornerRadius) * scale,
+                          min(shiftedRect.width, shiftedRect.height) / 2)
+                    : 0
+                let descriptor = "g03border|\(style.mask.shape.rawValue)|\(bRadius)|\(lineWidth)|\(style.border.colorHex)"
+                let key = GeneratedKey(descriptor: descriptor, width: pw, height: ph)
+                guard let bTex = generatedMetal(key: key, shared: ctx.shared, draw: { context, bounds in
+                    let lineRect = bounds.insetBy(dx: lineWidth / 2, dy: lineWidth / 2)
+                    guard lineRect.width > 0, lineRect.height > 0 else { return }
+                    context.setStrokeColor(cgColor(style.border.colorHex))
+                    context.setLineWidth(lineWidth)
+                    if style.mask.shape == .circle {
+                        context.strokeEllipse(in: lineRect)
+                    } else if bRadius > 0 {
+                        context.addPath(CGPath(roundedRect: lineRect, cornerWidth: bRadius,
+                                               cornerHeight: bRadius, transform: nil))
+                        context.strokePath()
+                    } else {
+                        context.stroke(lineRect)
+                    }
+                }) else { return false }
+                borderTex = bTex
+                borderSize = SIMD2<Float>(Float(pw), Float(ph))
+                flags |= 4
+            }
+        }
+
+        // Compute quad covering union of rect, content (when unclipped), and border, padded by 1 px.
+        var minLocalX: CGFloat = 0
+        var minLocalY: CGFloat = 0
+        var maxLocalX: CGFloat = shiftedRect.width
+        var maxLocalY: CGFloat = shiftedRect.height
+        if !clipToRect, solidPremulColor == nil {
+            minLocalX = min(minLocalX, shiftedImgOrigin.x - shiftedRect.minX)
+            minLocalY = min(minLocalY, shiftedImgOrigin.y - shiftedRect.minY)
+            maxLocalX = max(maxLocalX, shiftedImgOrigin.x + imgSize.width - shiftedRect.minX)
+            maxLocalY = max(maxLocalY, shiftedImgOrigin.y + imgSize.height - shiftedRect.minY)
+        }
+        if (flags & 4) != 0 {
+            maxLocalX = max(maxLocalX, CGFloat(borderSize.x))
+            maxLocalY = max(maxLocalY, CGFloat(borderSize.y))
+        }
+        let pad: CGFloat = 1.0
+        minLocalX -= pad
+        minLocalY -= pad
+        maxLocalX += pad
+        maxLocalY += pad
+
+        let quadOrigin = CGPoint(x: shiftedRect.minX + minLocalX, y: shiftedRect.minY + minLocalY)
+        let quadSize = CGSize(width: maxLocalX - minLocalX, height: maxLocalY - minLocalY)
+
+        let vp = makeQuadVertexParams(
+            canvas: canvas,
+            quadOrigin: quadOrigin,
+            quadSize: quadSize,
+            localOrigin: shiftedRect.origin,
+            rotCenter: CGPoint(x: shiftedRect.midX, y: shiftedRect.midY),
+            rotationDegrees: layer.transform.rotationDegrees,
+            imgOrigin: shiftedImgOrigin,
+            imgSize: imgSize,
+            mirrored: mirrored
+        )
+        let fp = MetalTexturedStyledParams(
+            solidPremulColor: solidPremulColor ?? SIMD4<Float>(0, 0, 0, 0),
+            rectSize: SIMD2<Float>(Float(shiftedRect.width), Float(shiftedRect.height)),
+            cornerRectMin: SIMD2<Float>(Float(shiftedCornerRect.minX - shiftedRect.minX),
+                                        Float(shiftedCornerRect.minY - shiftedRect.minY)),
+            cornerRectSize: SIMD2<Float>(Float(shiftedCornerRect.width), Float(shiftedCornerRect.height)),
+            maskSize: maskSize,
+            borderSize: borderSize,
+            cornerRadius: Float(effectiveCornerRadius),
+            opacity: Float(totalOpacity),
+            flags: flags
+        )
+        ops.append(.texturedStyled(vp, fp, texture ?? ctx.shared.dummyWhite, borderTex, maskTex))
+        return true
+    }
+
+    // MARK: Baked shadow cache (exact CIGaussianBlur once on miss, 1 quad/frame after)
+
+    func cachedShadowTexture(contentID: String,
+                             sourceCI: (() -> CIImage?)?,
+                             rect: CGRect,
+                             cornerRadius: CGFloat,
+                             cornerRect: CGRect,
+                             style: LayerStyle,
+                             rotationDegrees: Double,
+                             canvas: CGRect,
+                             shared: DirectMetalShared) -> CachedShadow? {
+        let scale = styleScale(canvas)
+        let blurRadius = CGFloat(style.shadow.radius) * scale
+        let baseX = floor(rect.minX)
+        let baseY = floor(rect.minY)
+        let subX = rect.minX - baseX
+        let subY = rect.minY - baseY
+
+        let key = ShadowCacheKey(
+            contentID: contentID,
+            subX: Int((subX * 1000).rounded()),
+            subY: Int((subY * 1000).rounded()),
+            widthMilli: Int((rect.width * 1000).rounded()),
+            heightMilli: Int((rect.height * 1000).rounded()),
+            cornerRectMinXMilli: Int(((cornerRect.minX - rect.minX) * 1000).rounded()),
+            cornerRectMinYMilli: Int(((cornerRect.minY - rect.minY) * 1000).rounded()),
+            cornerRectWMilli: Int((cornerRect.width * 1000).rounded()),
+            cornerRectHMilli: Int((cornerRect.height * 1000).rounded()),
+            cornerRadiusTenths: Int((cornerRadius * 10).rounded()),
+            mask: style.mask,
+            border: style.border,
+            rotationTenths: Int((rotationDegrees * 10).rounded()),
+            blurRadiusTenths: Int((blurRadius * 10).rounded()),
+            styleScaleMilli: Int((scale * 1000).rounded())
+        )
+        if let hit = shadowCache[key] {
+            return hit
+        }
+
+        let subRect = CGRect(x: subX, y: subY, width: rect.width, height: rect.height)
+        let subCornerRect = CGRect(
+            x: subX + (cornerRect.minX - rect.minX),
+            y: subY + (cornerRect.minY - rect.minY),
+            width: cornerRect.width,
+            height: cornerRect.height
+        )
+
+        var sil: CIImage
+        if let sourceCI {
+            guard let base = sourceCI() else { return nil }
+            sil = base.transformed(by: CGAffineTransform(
+                translationX: subRect.minX - base.extent.minX,
+                y: subRect.minY - base.extent.minY
+            ))
+        } else {
+            sil = CIImage(color: .white).cropped(to: subRect)
+        }
+
+        if cornerRadius > 0 {
+            sil = applyRoundedCorners(sil, radius: cornerRadius, rect: subCornerRect)
+        }
+        if style.hasMask {
+            sil = applyingMask(style.mask, to: sil, rect: subRect, canvas: canvas)
+        }
+        if style.hasBorder {
+            sil = applyingBorder(style.border, maskShape: style.mask, to: sil, rect: subRect, canvas: canvas)
+        }
+        if rotationDegrees != 0 {
+            sil = rotated(sil, degrees: rotationDegrees, around: subRect)
+        }
+
+        let silExtent = sil.extent
+        guard !silExtent.isEmpty, !silExtent.isInfinite else { return nil }
+        var unitAlpha = CIImage(color: .white)
+            .cropped(to: silExtent)
+            .applyingFilter("CIBlendWithAlphaMask", parameters: [
+                kCIInputBackgroundImageKey: CIImage.empty(),
+                kCIInputMaskImageKey: sil
+            ])
+        if blurRadius > 0 {
+            unitAlpha = unitAlpha.applyingFilter("CIGaussianBlur", parameters: ["inputRadius": blurRadius])
+        }
+
+        let paddedBounds = unitAlpha.extent.integral
+        let texW = Int(paddedBounds.width)
+        let texH = Int(paddedBounds.height)
+        guard texW > 0, texH > 0, texW <= 4096, texH <= 4096 else { return nil }
+
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float, width: texW, height: texH, mipmapped: false)
+        desc.usage = [.shaderRead, .shaderWrite]
+        desc.storageMode = .private
+        guard let tex = shared.device.makeTexture(descriptor: desc) else { return nil }
+
+        let dest = CIRenderDestination(mtlTexture: tex, commandBuffer: nil)
+        dest.isFlipped = true
+        dest.colorSpace = workingColorSpace
+        do {
+            let task = try ciContext.startTask(toRender: unitAlpha, from: paddedBounds, to: dest, at: .zero)
+            _ = try task.waitUntilCompleted()
+        } catch {
+            return nil
+        }
+
+        let cached = CachedShadow(
+            texture: tex,
+            offsetFromFloor: paddedBounds.origin,
+            size: paddedBounds.size
+        )
+        if shadowCacheOrder.count >= 32 {
+            shadowCache.removeValue(forKey: shadowCacheOrder.removeFirst())
+        }
+        shadowCache[key] = cached
+        shadowCacheOrder.append(key)
+        return cached
     }
 }

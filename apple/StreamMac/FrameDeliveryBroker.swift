@@ -5,13 +5,60 @@ import CoreVideo
 import StreamCore
 import os.lock
 
+/// Lightweight one-shot completion fence for asynchronously submitted GPU
+/// renders. Waiting blocks until the GPU has finished writing the output
+/// pixel buffer, then clears the retained closure so subsequent accesses
+/// return immediately without touching Metal.
+final class FrameGPUFence: @unchecked Sendable {
+    private let lock: UnsafeMutablePointer<os_unfair_lock_s>
+    private var waiter: (@Sendable () -> Void)?
+
+    init(_ wait: @escaping @Sendable () -> Void) {
+        self.lock = .allocate(capacity: 1)
+        self.lock.initialize(to: os_unfair_lock_s())
+        self.waiter = wait
+    }
+
+    deinit {
+        lock.deinitialize(count: 1)
+        lock.deallocate()
+    }
+
+    func markCompleted() {
+        os_unfair_lock_lock(lock)
+        let old = waiter
+        waiter = nil
+        os_unfair_lock_unlock(lock)
+        _ = old
+    }
+
+    func wait() {
+        os_unfair_lock_lock(lock)
+        let pending = waiter
+        os_unfair_lock_unlock(lock)
+        guard let pending else { return }
+        pending()
+        os_unfair_lock_lock(lock)
+        let old = waiter
+        waiter = nil
+        os_unfair_lock_unlock(lock)
+        _ = old
+    }
+}
+
 /// One composited program frame, stamped on the engine's shared monotonic
 /// media clock. `@unchecked Sendable`: the `CMSampleBuffer` is a retained
 /// CoreFoundation object shared read-only across subscribers, exactly like the
 /// capture pipelines share their buffers.
 struct CompositedFrame: @unchecked Sendable {
+    private let _sampleBuffer: CMSampleBuffer
+    private let gpuFence: FrameGPUFence?
+
     /// Composited BGRA video, timed on the engine clock (see below).
-    let sampleBuffer: CMSampleBuffer
+    var sampleBuffer: CMSampleBuffer {
+        gpuFence?.wait()
+        return _sampleBuffer
+    }
     /// Presentation timestamp from the shared timebase (same value as the
     /// sample buffer's PTS; exposed so sinks needn't unpack the buffer).
     let presentationTime: CMTime
@@ -20,8 +67,21 @@ struct CompositedFrame: @unchecked Sendable {
     /// 1-based tick counter since the engine last (re)started its clock.
     let sequence: Int64
 
+    init(sampleBuffer: CMSampleBuffer,
+         presentationTime: CMTime,
+         frameDuration: CMTime,
+         sequence: Int64,
+         gpuFence: FrameGPUFence? = nil) {
+        self._sampleBuffer = sampleBuffer
+        self.presentationTime = presentationTime
+        self.frameDuration = frameDuration
+        self.sequence = sequence
+        self.gpuFence = gpuFence
+    }
+
     var pixelBuffer: CVPixelBuffer? {
-        CMSampleBufferGetImageBuffer(sampleBuffer)
+        gpuFence?.wait()
+        return CMSampleBufferGetImageBuffer(_sampleBuffer)
     }
 }
 
