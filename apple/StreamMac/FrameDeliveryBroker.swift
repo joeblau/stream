@@ -10,10 +10,12 @@ import os.lock
 /// pixel buffer, then clears the retained closure so subsequent accesses
 /// return immediately without touching Metal.
 final class FrameGPUFence: @unchecked Sendable {
+    let gpuCommandQueue: AnyObject?
     private let lock: UnsafeMutablePointer<os_unfair_lock_s>
     private var waiter: (@Sendable () -> Void)?
 
-    init(_ wait: @escaping @Sendable () -> Void) {
+    init(gpuCommandQueue: AnyObject? = nil, _ wait: @escaping @Sendable () -> Void) {
+        self.gpuCommandQueue = gpuCommandQueue
         self.lock = .allocate(capacity: 1)
         self.lock.initialize(to: os_unfair_lock_s())
         self.waiter = wait
@@ -59,6 +61,12 @@ struct CompositedFrame: @unchecked Sendable {
         gpuFence?.wait()
         return _sampleBuffer
     }
+    /// Unsynchronized sample buffer for GPU-to-GPU FIFO queue chaining inside
+    /// `FrameDeliveryBroker` / `FrameDeliveryConverter`. Callers must either
+    /// chain onto `renderGPUFence?.gpuCommandQueue` or wait on `renderGPUFence`
+    /// before reading pixels.
+    internal var unsynchronizedSampleBuffer: CMSampleBuffer { _sampleBuffer }
+    internal var renderGPUFence: FrameGPUFence? { gpuFence }
     /// Presentation timestamp from the shared timebase (same value as the
     /// sample buffer's PTS; exposed so sinks needn't unpack the buffer).
     let presentationTime: CMTime
@@ -160,27 +168,39 @@ final class EngineSourceResources: @unchecked Sendable {
     }
     private let lock = NSLock()
     private let workspace = UUID()
-    private var slots: [String: Slot] = [:]
+    private var programSlot = Slot()
+    private var secondarySlot = Slot()
+    private var cleanSlot = Slot()
+
+    private func readSlot(canvas: OutputCanvas, clean: Bool) -> Slot {
+        clean ? cleanSlot : (canvas == .program ? programSlot : secondarySlot)
+    }
+
+    private func writeSlot(_ slot: Slot, canvas: OutputCanvas, clean: Bool) {
+        if clean { cleanSlot = slot }
+        else if canvas == .program { programSlot = slot }
+        else { secondarySlot = slot }
+    }
 
     func request(size: CGSize, canvas: OutputCanvas, clean: Bool) throws -> RawVideoResourceRequest {
         guard size.width.isFinite, size.height.isFinite, size.width >= 1, size.height >= 1,
               size.width <= 4096, size.height <= 4096 else { throw RawVideoResourceFailure.invalidRequest }
-        let key = clean ? "clean" : canvas == .program ? "program" : "secondary"
         let descriptor = RawVideoBankDescriptor(width: Int(size.width.rounded()), height: Int(size.height.rounded()), capacity: 4)
         lock.lock(); defer { lock.unlock() }
-        var slot = slots[key] ?? Slot()
+        var slot = readSlot(canvas: canvas, clean: clean)
         if let bank = slot.current, bank.descriptor == descriptor { return bank.reservation.request }
         if let pending = slot.pending, pending.descriptor == descriptor { return pending }
+        let key = clean ? "clean" : canvas == .program ? "program" : "secondary"
         let domain = StableFrameDomainID(workspace: workspace, kind: .rendererSource, outputID: key,
             plane: clean ? .clean : canvas == .program ? .program : .secondary)
         let request = RawVideoResourceRequest(domain: domain, descriptor: descriptor, sessionGeneration: UUID())
-        slot.pending = request; slots[key] = slot
+        slot.pending = request; writeSlot(slot, canvas: canvas, clean: clean)
         return request
     }
     func current(size: CGSize, canvas: OutputCanvas, clean: Bool) -> RawVideoResourceBank? {
-        let key = clean ? "clean" : canvas == .program ? "program" : "secondary"
         lock.lock(); defer { lock.unlock() }
-        guard let bank = slots[key]?.current, CGFloat(bank.descriptor.width) == size.width.rounded(),
+        guard let bank = readSlot(canvas: canvas, clean: clean).current,
+              CGFloat(bank.descriptor.width) == size.width.rounded(),
               CGFloat(bank.descriptor.height) == size.height.rounded() else { return nil }
         return bank
     }
@@ -196,7 +216,7 @@ final class EngineSourceResources: @unchecked Sendable {
         guard bank.reservation.request.domain == expectedDomain else {
             lock.unlock(); throw FrameDeliveryFailure.invalidBank
         }
-        var slot = slots[key] ?? Slot()
+        var slot = readSlot(canvas: canvas, clean: clean)
         if let current = slot.current, current.descriptor == bank.descriptor, let owned = slot.receipt {
             lock.unlock()
             // Keep the already committed exact-geometry allocator. A late
@@ -214,14 +234,16 @@ final class EngineSourceResources: @unchecked Sendable {
         let old = slot.current, oldReceipt = slot.receipt
         slot.current = bank; slot.receipt = adopted
         if slot.pending == bank.reservation.request { slot.pending = nil }
-        slots[key] = slot
+        writeSlot(slot, canvas: canvas, clean: clean)
         lock.unlock()
         if let old, old.id != bank.id { RawVideoResourceCoordinator.shared.retire(bankID: old.id) }
         if let oldReceipt { RawVideoResourceCoordinator.shared.rollback(oldReceipt) }
         return bank
     }
     deinit {
-        for slot in slots.values { if let receipt = slot.receipt { RawVideoResourceCoordinator.shared.rollback(receipt) } }
+        if let receipt = programSlot.receipt { RawVideoResourceCoordinator.shared.rollback(receipt) }
+        if let receipt = secondarySlot.receipt { RawVideoResourceCoordinator.shared.rollback(receipt) }
+        if let receipt = cleanSlot.receipt { RawVideoResourceCoordinator.shared.rollback(receipt) }
     }
 }
 
@@ -242,6 +264,28 @@ final class FrameDeliveryBroker: @unchecked Sendable {
         let id: PublicationID
         let frame: CompositedFrame
     }
+    private struct IntentQueue {
+        private(set) var first: Intent?
+        private var second: Intent?
+        var count: Int {
+            if first == nil { return 0 }
+            return second == nil ? 1 : 2
+        }
+        var isEmpty: Bool { first == nil }
+        mutating func popFirst() -> Intent? {
+            guard let head = first else { return nil }
+            first = second
+            second = nil
+            return head
+        }
+        mutating func append(_ intent: Intent) {
+            if first == nil { first = intent } else { second = intent }
+        }
+        mutating func removeAll() {
+            first = nil
+            second = nil
+        }
+    }
     private final class Registration: @unchecked Sendable {
         let lease: FrameDeliveryLease
         let bank: RawVideoResourceBank
@@ -251,7 +295,7 @@ final class FrameDeliveryBroker: @unchecked Sendable {
         let shouldTransfer: @Sendable () -> Bool
         let cancellation: FrameDeliveryCancellation
         let mailbox: FrameMailbox
-        var intents: [Intent] = []
+        var intents = IntentQueue()
         var retired = false
         var statistics = FrameDeliveryStatistics()
         init(lease: FrameDeliveryLease, bank: RawVideoResourceBank, transfer: FrameDeliveryTransfer,
@@ -321,7 +365,9 @@ final class FrameDeliveryBroker: @unchecked Sendable {
         if let old { retireIntents(old) }
         if old == nil { order.append(token) }
         lock.unlock()
-        for retired in sameDomain + (old.map { [$0] } ?? []) {
+        let retiredList = sameDomain + (old.map { [$0] } ?? [])
+        if !retiredList.isEmpty { converter.flushTextureCache() }
+        for retired in retiredList {
             retired.mailbox.close()
             freeze(retired)
             if retired.bank.id != bank.id { RawVideoResourceCoordinator.shared.retire(bankID: retired.bank.id) }
@@ -345,7 +391,11 @@ final class FrameDeliveryBroker: @unchecked Sendable {
         if registrations.isEmpty { oldRing = ring; ring = [] } else { oldRing = [] }
         lock.unlock()
         retired?.mailbox.close()
-        if let retired { freeze(retired); RawVideoResourceCoordinator.shared.retire(bankID: retired.bank.id) }
+        if let retired {
+            converter.flushTextureCache()
+            freeze(retired)
+            RawVideoResourceCoordinator.shared.retire(bankID: retired.bank.id)
+        }
         withExtendedLifetime(oldRing) {}
         return lease.finalStatistics ?? FrameDeliveryStatistics()
     }
@@ -356,7 +406,7 @@ final class FrameDeliveryBroker: @unchecked Sendable {
         registration.retired = true
         registration.statistics.drops += registration.intents.count
         registration.statistics.retiredIntentDrops += registration.intents.count
-        registration.intents = []
+        registration.intents.removeAll()
     }
     private func freeze(_ registration: Registration) {
         let mailbox = registration.mailbox.statistics()
@@ -388,7 +438,7 @@ final class FrameDeliveryBroker: @unchecked Sendable {
         ring.append(Publication(id: publication, frame: frame))
         for registration in registrations.values {
             if registration.intents.count == registration.capacity {
-                registration.intents.removeFirst(); registration.statistics.drops += 1; registration.statistics.intentDrops += 1
+                _ = registration.intents.popFirst(); registration.statistics.drops += 1; registration.statistics.intentDrops += 1
             }
             registration.intents.append(intent)
         }
@@ -396,7 +446,7 @@ final class FrameDeliveryBroker: @unchecked Sendable {
         if start { scheduled = true }
         lock.unlock()
         withExtendedLifetime(retired) {}
-        if start { worker.async { self.drain() } }
+        if start { worker.async(group: nil, qos: .unspecified, flags: DispatchWorkItemFlags()) { self.drain() } }
     }
 
     func statistics(for lease: FrameDeliveryLease? = nil) -> FrameDeliveryStatistics {
@@ -422,18 +472,66 @@ final class FrameDeliveryBroker: @unchecked Sendable {
         return result
     }
 
-    private func next() -> (Registration, Intent)? {
+    private enum NextWork {
+        case single(Registration, Intent)
+        case copyBatch(PublicationID, [(Registration, Intent)])
+    }
+
+    private func nextWork() -> NextWork? {
         lock.lock(); defer { lock.unlock() }
         guard !order.isEmpty else { scheduled = false; return nil }
+        var anchor: (Registration, Intent)?
         for _ in 0..<order.count {
             cursor %= order.count
             let token = order[cursor]; cursor = (cursor + 1) % order.count
-            if let registration = registrations[token], !registration.intents.isEmpty {
-                return (registration, registration.intents.removeFirst())
+            if let registration = registrations[token], let intent = registration.intents.popFirst() {
+                anchor = (registration, intent)
+                break
             }
         }
-        scheduled = false
-        return nil
+        guard let (first, firstIntent) = anchor else {
+            scheduled = false
+            return nil
+        }
+
+        #if STREAM_NATIVE_VALIDATION
+        if beforeTransfer != nil {
+            return .single(first, firstIntent)
+        }
+        #endif
+
+        // Coalesce `.copyBGRA` registrations whose frontmost intent targets the
+        // same publication and GPU-eligible geometry (at most 1 intent per
+        // registration so strict FIFO order and monotonicity are preserved).
+        if case .copyBGRA = first.transfer, order.count > 1 {
+            let desc = first.bank.descriptor
+            let (rowBytes, rowOverflow) = desc.width.multipliedReportingOverflow(by: 4)
+            let (frameBytes, sizeOverflow) = rowBytes.multipliedReportingOverflow(by: desc.height)
+            if !rowOverflow, !sizeOverflow, frameBytes >= FrameDeliveryConverter.gpuBlitMinBytes {
+                var batch: [(Registration, Intent)] = []
+                let count = order.count
+                for offset in 0..<count {
+                    let token = order[(cursor + offset) % count]
+                    guard token != first.lease.token,
+                          let other = registrations[token],
+                          case .copyBGRA = other.transfer,
+                          other.bank.descriptor.width == desc.width,
+                          other.bank.descriptor.height == desc.height,
+                          let head = other.intents.first,
+                          head.publication == firstIntent.publication,
+                          let popped = other.intents.popFirst() else { continue }
+                    if batch.isEmpty {
+                        batch.reserveCapacity(count)
+                        batch.append((first, firstIntent))
+                    }
+                    batch.append((other, popped))
+                }
+                if !batch.isEmpty {
+                    return .copyBatch(firstIntent.publication, batch)
+                }
+            }
+        }
+        return .single(first, firstIntent)
     }
 
     private func noteDrop(_ registration: Registration, reason: Int) {
@@ -453,25 +551,137 @@ final class FrameDeliveryBroker: @unchecked Sendable {
     }
 
     private func drain() {
-        while let (registration, intent) = next() {
-            // These owned fast eligibility checks have no source payload and
-            // run outside both locks and the closed source-borrowing helper.
-            guard !registration.cancellation.isCancelled, isCurrent(registration.lease) else { noteDrop(registration, reason: 7); continue }
-            guard registration.authorized() else { noteDrop(registration, reason: 3); continue }
-            guard registration.shouldTransfer() else { noteDrop(registration, reason: 6); continue }
-            #if STREAM_NATIVE_VALIDATION
-            lock.lock(); let hook = beforeTransfer; lock.unlock()
-            hook?() // Metadata-only gate: no source borrow or consumer callback.
-            #endif
-            let packet: CompositedFrame? = autoreleasepool {
-                prepare(registration, intent: intent)
-            }
-            // prepare has returned and its ONLY source reference is gone.
-            // No SDK or consumer closure executes on this transfer worker.
-            if let packet, !registration.cancellation.isCancelled, isCurrent(registration.lease), registration.authorized() {
-                registration.mailbox.post(packet)
+        while let work = nextWork() {
+            switch work {
+            case .single(let registration, let intent):
+                // These owned fast eligibility checks have no source payload and
+                // run outside both locks and the closed source-borrowing helper.
+                guard !registration.cancellation.isCancelled, isCurrent(registration.lease) else { noteDrop(registration, reason: 7); continue }
+                guard registration.authorized() else { noteDrop(registration, reason: 3); continue }
+                guard registration.shouldTransfer() else { noteDrop(registration, reason: 6); continue }
+                #if STREAM_NATIVE_VALIDATION
+                lock.lock(); let hook = beforeTransfer; lock.unlock()
+                hook?() // Metadata-only gate: no source borrow or consumer callback.
+                #endif
+                let packet: CompositedFrame? = autoreleasepool {
+                    prepare(registration, intent: intent)
+                }
+                // prepare has returned and its ONLY source reference is gone.
+                // No SDK or consumer closure executes on this transfer worker.
+                if let packet, !registration.cancellation.isCancelled, isCurrent(registration.lease), registration.authorized() {
+                    registration.mailbox.post(packet)
+                }
+            case .copyBatch(let publication, let items):
+                var eligible: [(Registration, Intent)] = []
+                eligible.reserveCapacity(items.count)
+                for (registration, intent) in items {
+                    guard !registration.cancellation.isCancelled, isCurrent(registration.lease) else { noteDrop(registration, reason: 7); continue }
+                    guard registration.authorized() else { noteDrop(registration, reason: 3); continue }
+                    guard registration.shouldTransfer() else { noteDrop(registration, reason: 6); continue }
+                    eligible.append((registration, intent))
+                }
+                guard !eligible.isEmpty else { continue }
+                if eligible.count == 1 {
+                    let (registration, intent) = eligible[0]
+                    let packet: CompositedFrame? = autoreleasepool {
+                        prepare(registration, intent: intent)
+                    }
+                    if let packet, !registration.cancellation.isCancelled, isCurrent(registration.lease), registration.authorized() {
+                        registration.mailbox.post(packet)
+                    }
+                    continue
+                }
+                let delivered: [(Registration, CompositedFrame)] = autoreleasepool {
+                    prepareBatch(publication: publication, items: eligible)
+                }
+                // prepareBatch has returned and its ONLY source reference is gone.
+                for (registration, packet) in delivered {
+                    if !registration.cancellation.isCancelled, isCurrent(registration.lease), registration.authorized() {
+                        registration.mailbox.post(packet)
+                    }
+                }
             }
         }
+    }
+
+    /// Publication-batched source borrow for multiple `.copyBGRA` registrations
+    /// sharing the same head publication. Every eligible recipient allocates its
+    /// own private pixel buffer BEFORE the single source borrow begins.
+    @inline(never)
+    private func prepareBatch(publication: PublicationID,
+                              items: [(Registration, Intent)]) -> [(Registration, CompositedFrame)] {
+        var regs: [Registration] = []
+        var outputs: [CVPixelBuffer] = []
+        regs.reserveCapacity(items.count)
+        outputs.reserveCapacity(items.count)
+        for (registration, _) in items {
+            do {
+                let output = try registration.bank.allocatePixelBuffer()
+                regs.append(registration)
+                outputs.append(output)
+            } catch RawVideoResourceFailure.capacityOccupied {
+                noteDrop(registration, reason: 1)
+            } catch {
+                noteDrop(registration, reason: 5)
+            }
+        }
+        guard !regs.isEmpty else { return [] }
+
+        lock.lock()
+        var borrowedSource: CompositedFrame?
+        for entry in ring where entry.id == publication {
+            borrowedSource = entry.frame
+            break
+        }
+        var retiredIndices: [Int] = []
+        if borrowedSource != nil {
+            for index in 0..<regs.count {
+                let reg = regs[index]
+                if registrations[reg.lease.token]?.lease != reg.lease {
+                    retiredIndices.append(index)
+                }
+            }
+        }
+        lock.unlock()
+
+        guard let source = borrowedSource else {
+            for reg in regs { noteDrop(reg, reason: 0) }
+            return []
+        }
+
+        if !retiredIndices.isEmpty {
+            for idx in retiredIndices { noteDrop(regs[idx], reason: 0) }
+            for idx in retiredIndices.reversed() {
+                regs.remove(at: idx)
+                outputs.remove(at: idx)
+            }
+            guard !regs.isEmpty else { return [] }
+        }
+
+        let samples = converter.prepareCopyBatch(
+            source: source.unsynchronizedSampleBuffer,
+            outputs: outputs,
+            sourceGPUFence: source.renderGPUFence
+        )
+        let sequence = source.sequence
+        var results: [(Registration, CompositedFrame)] = []
+        results.reserveCapacity(regs.count)
+        for index in 0..<regs.count {
+            let registration = regs[index]
+            switch samples[index] {
+            case .success(let sample):
+                let frame = CompositedFrame(
+                    sampleBuffer: sample,
+                    presentationTime: CMSampleBufferGetPresentationTimeStamp(sample),
+                    frameDuration: CMSampleBufferGetDuration(sample),
+                    sequence: sequence
+                )
+                results.append((registration, frame))
+            case .failure:
+                noteDrop(registration, reason: 2)
+            }
+        }
+        return results
     }
 
     /// The only source borrow. Allocation happens first so a full recipient
@@ -489,7 +699,8 @@ final class FrameDeliveryBroker: @unchecked Sendable {
         lock.unlock()
         guard let source else { noteDrop(registration, reason: 0); return nil }
         do {
-            let sample = try converter.prepare(source.sampleBuffer, into: output, transfer: registration.transfer)
+            let sample = try converter.prepare(source.unsynchronizedSampleBuffer, into: output,
+                transfer: registration.transfer, sourceGPUFence: source.renderGPUFence)
             return CompositedFrame(sampleBuffer: sample,
                 presentationTime: CMSampleBufferGetPresentationTimeStamp(sample),
                 frameDuration: CMSampleBufferGetDuration(sample), sequence: source.sequence)
@@ -515,11 +726,49 @@ final class FrameDeliveryBroker: @unchecked Sendable {
 /// This mailbox is private-pixel storage ONLY. Original source frames never
 /// enter it, including while a consumer retains an extracted native object.
 private final class FrameMailbox: @unchecked Sendable {
+    private struct PendingQueue {
+        private var first: CompositedFrame?
+        private var second: CompositedFrame?
+
+        var count: Int {
+            if first == nil { return 0 }
+            return second == nil ? 1 : 2
+        }
+
+        mutating func popFirst() -> CompositedFrame? {
+            guard let head = first else { return nil }
+            first = second
+            second = nil
+            return head
+        }
+
+        mutating func append(_ frame: CompositedFrame) {
+            if first == nil { first = frame } else { second = frame }
+        }
+
+        mutating func removeAll() -> (first: CompositedFrame?, second: CompositedFrame?, count: Int) {
+            let result = (first, second, count)
+            first = nil
+            second = nil
+            return result
+        }
+
+        #if STREAM_NATIVE_VALIDATION
+        var sequences: [Int64] {
+            if let first {
+                if let second { return [first.sequence, second.sequence] }
+                return [first.sequence]
+            }
+            return []
+        }
+        #endif
+    }
+
     private let capacity: Int
     private let sink: FrameDeliverySink
     private let queue: DispatchQueue
     private var lock = os_unfair_lock_s()
-    private var pending: [CompositedFrame] = []
+    private var pending = PendingQueue()
     private var isDraining = false
     private var drops = 0
     private var closed = false
@@ -535,29 +784,29 @@ private final class FrameMailbox: @unchecked Sendable {
         os_unfair_lock_lock(&lock)
         guard !closed else { os_unfair_lock_unlock(&lock); return }
         var retired: CompositedFrame?
-        if pending.count >= capacity { drops += 1; retired = pending.removeFirst() }
+        if pending.count >= capacity { drops += 1; retired = pending.popFirst() }
         pending.append(frame)
         let shouldSchedule = !isDraining
         if shouldSchedule { isDraining = true }
         os_unfair_lock_unlock(&lock)
         withExtendedLifetime(retired) {}
-        if shouldSchedule { queue.async { self.drain() } }
+        if shouldSchedule { queue.async(group: nil, qos: .unspecified, flags: DispatchWorkItemFlags()) { self.drain() } }
     }
     func close() {
         os_unfair_lock_lock(&lock)
         guard !closed else { os_unfair_lock_unlock(&lock); return }
         closed = true
-        let retired = pending; drops += retired.count; pending = []
+        let retired = pending.removeAll()
+        drops += retired.count
         os_unfair_lock_unlock(&lock)
         withExtendedLifetime(retired) {}
     }
     private func drain() {
         while true {
             os_unfair_lock_lock(&lock)
-            guard !closed, !pending.isEmpty else {
+            guard !closed, let frame = pending.popFirst() else {
                 isDraining = false; os_unfair_lock_unlock(&lock); return
             }
-            let frame = pending.removeFirst()
             os_unfair_lock_unlock(&lock)
             sink(frame)
         }
@@ -565,7 +814,7 @@ private final class FrameMailbox: @unchecked Sendable {
     #if STREAM_NATIVE_VALIDATION
     func validationSnapshot() -> CompositionMailboxValidationProbe.Snapshot {
         os_unfair_lock_lock(&lock); defer { os_unfair_lock_unlock(&lock) }
-        return .init(pendingSequences: pending.map(\.sequence), drops: drops, closed: closed)
+        return .init(pendingSequences: pending.sequences, drops: drops, closed: closed)
     }
     func validationBarrier() async {
         await withCheckedContinuation { continuation in queue.async { continuation.resume() } }

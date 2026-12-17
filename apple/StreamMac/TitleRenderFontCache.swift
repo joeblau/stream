@@ -8,17 +8,24 @@ import StreamCore
 final class TitleRenderFontCache {
     struct Selection {
         var font: CTFont
+        var postScriptName: String
         var generation: UInt64
     }
     private struct Key: Hashable {
         var requested: String?
         var size: CGFloat
     }
+    private struct Entry {
+        var font: CTFont
+        var postScriptName: String
+        var lastUsedTick: UInt64
+    }
 
     private let capacity: Int
     private let generation: () -> UInt64
     private let makeFont: (String?, CGFloat) -> CTFont
-    private var fonts: [Key: CTFont] = [:]
+    private var fonts: [Key: Entry] = [:]
+    private var accessTick: UInt64 = 0
     private var cachedGeneration: UInt64?
 
     init(capacity: Int = 64,
@@ -42,18 +49,28 @@ final class TitleRenderFontCache {
             cachedGeneration = current
         }
         let key = Key(requested: requested, size: size)
-        if let font = fonts[key] { return Selection(font: font, generation: current) }
+        accessTick &+= 1
+        if let index = fonts.index(forKey: key) {
+            fonts.values[index].lastUsedTick = accessTick
+            let entry = fonts.values[index]
+            return Selection(font: entry.font, postScriptName: entry.postScriptName, generation: current)
+        }
         let font = makeFont(requested, size)
+        let postScriptName = CTFontCopyPostScriptName(font) as String
         // Registration may change while Core Text builds the cascade. Do not
         // retain that result across the change; next use resolves it afresh.
         guard generation() == current else {
             fonts.removeAll(keepingCapacity: true)
             cachedGeneration = nil
-            return Selection(font: font, generation: current)
+            return Selection(font: font, postScriptName: postScriptName, generation: current)
         }
-        if fonts.count >= capacity { fonts.removeAll(keepingCapacity: true) }
-        fonts[key] = font
-        return Selection(font: font, generation: current)
+        if fonts.count >= capacity {
+            if let oldestKey = fonts.min(by: { $0.value.lastUsedTick < $1.value.lastUsedTick })?.key {
+                fonts.removeValue(forKey: oldestKey)
+            }
+        }
+        fonts[key] = Entry(font: font, postScriptName: postScriptName, lastUsedTick: accessTick)
+        return Selection(font: font, postScriptName: postScriptName, generation: current)
     }
 }
 

@@ -240,6 +240,9 @@ final class SceneRenderer {
         func set(_ name: String, image: CGImage) { lock.withLock { cache[name] = image } }
     }
     private static let brandIcons = BrandIconStore()
+    private nonisolated(unsafe) static let standaloneAllocationLimit: CFDictionary = [
+        kCVPixelBufferPoolAllocationThresholdKey as String: 4
+    ] as CFDictionary
     private var tickerLines: [String: CTLine] = [:]
     private let titleFonts = TitleRenderFontCache()
     private var titleFontGeneration: UInt64?
@@ -755,7 +758,9 @@ final class SceneRenderer {
         guard let sample = makeSampleBuffer(from: outBuffer,
                                             presentationTime: presentationTime,
                                             frameDuration: frameDuration) else { return nil }
-        RecordingChatPaint.attach(paintedChat(canvas: canvas), to: sample)
+        if !chatMasks.isEmpty {
+            RecordingChatPaint.attach(paintedChat(canvas: canvas), to: sample)
+        }
         return CompositedFrame(sampleBuffer: sample,
                                presentationTime: presentationTime,
                                frameDuration: frameDuration,
@@ -1201,7 +1206,7 @@ final class SceneRenderer {
         // The cache descriptor covers everything the raster depends on —
         // resolved text (tokens included), the RESOLVED font, colors,
         // geometry — but never the timing, which animates the placed image.
-        let fontPostScriptName = CTFontCopyPostScriptName(font) as String
+        let fontPostScriptName = selectedFont.postScriptName
         let descriptor = [
             "text2", String(selectedFont.generation), paintedText, fontPostScriptName, String(Double(effectiveFontSize)),
             text.colorHex, text.backgroundColorHex ?? "-", String(Double(scaledPadding)),
@@ -1565,7 +1570,7 @@ final class SceneRenderer {
         let selectedFont = titleFonts.resolve(requested: text.fontName,
                                              size: max(1, CGFloat(text.fontSize) * scale))
         let font = selectedFont.font
-        let descriptor = ["ticker", String(selectedFont.generation), string, CTFontCopyPostScriptName(font) as String,
+        let descriptor = ["ticker", String(selectedFont.generation), string, selectedFont.postScriptName,
                           String(Double(CTFontGetSize(font))), text.colorHex].joined(separator: "|")
         let line: CTLine
         if let cached = tickerLines[descriptor] { line = cached }
@@ -3138,10 +3143,9 @@ private extension SceneRenderer {
             }
         } else {
             guard let pool = ensurePool(width: outWidth, height: outHeight) else { return nil }
-            let allocationLimit = [kCVPixelBufferPoolAllocationThresholdKey as String: 4] as CFDictionary
             var out: CVPixelBuffer?
             let status = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
-                kCFAllocatorDefault, pool, allocationLimit, &out
+                kCFAllocatorDefault, pool, Self.standaloneAllocationLimit, &out
             )
             if status == kCVReturnSuccess, let allocated = out {
                 return allocated
@@ -3150,7 +3154,7 @@ private extension SceneRenderer {
                 drainInFlightFences()
                 out = nil
                 if CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(
-                    kCFAllocatorDefault, pool, allocationLimit, &out
+                    kCFAllocatorDefault, pool, Self.standaloneAllocationLimit, &out
                 ) == kCVReturnSuccess, let allocated = out {
                     return allocated
                 }
@@ -3889,7 +3893,7 @@ private extension SceneRenderer {
         let retainedBox = RetainedCVTextures(allRetained)
 
         let sendableCB = SendableCommandBuffer(commandBuffer)
-        let fence = FrameGPUFence {
+        let fence = FrameGPUFence(gpuCommandQueue: shared.commandQueue) {
             sendableCB.buffer.waitUntilCompleted()
         }
 
@@ -4657,7 +4661,7 @@ private extension SceneRenderer {
             let ph = Int((contentHeight + scaledPadding * 2).rounded(.up))
             guard pw > 0, ph > 0, pw <= 16384, ph <= 16384 else { return true }
 
-            let fontPostScriptName = CTFontCopyPostScriptName(font) as String
+            let fontPostScriptName = selectedFont.postScriptName
             let descriptor = [
                 "text2", String(selectedFont.generation), paintedText, fontPostScriptName, String(Double(effectiveFontSize)),
                 text.colorHex, text.backgroundColorHex ?? "-", String(Double(scaledPadding)),
@@ -4798,7 +4802,7 @@ private extension SceneRenderer {
         } else {
             let selectedFont = titleFonts.resolve(requested: text.fontName, size: scaledFontSize)
             let font = selectedFont.font
-            let descriptor = ["ticker", String(selectedFont.generation), string, CTFontCopyPostScriptName(font) as String,
+            let descriptor = ["ticker", String(selectedFont.generation), string, selectedFont.postScriptName,
                               String(Double(CTFontGetSize(font))), text.colorHex].joined(separator: "|")
             let line: CTLine
             if let cached = tickerLines[descriptor] {

@@ -227,7 +227,7 @@ public enum TitleTemplate {
     /// Resolves every `{token}` in `template` against `names` (keys are
     /// matched lowercased). Unknown or empty-valued tokens stay literal.
     public static func resolve(_ template: String, with names: [String: String]) -> String {
-        guard template.contains("{") else { return template }
+        guard !names.isEmpty, template.utf8.contains(0x7B) else { return template }
         var result = ""
         result.reserveCapacity(template.count)
         var index = template.startIndex
@@ -254,8 +254,9 @@ public enum TitleTemplate {
 
     /// True when the string carries any token-shaped `{...}` at all.
     public static func containsToken(_ template: String) -> Bool {
-        guard let open = template.firstIndex(of: "{") else { return false }
-        return template[open...].contains("}")
+        let utf8 = template.utf8
+        guard let open = utf8.firstIndex(of: 0x7B) else { return false }
+        return utf8[open...].contains(0x7D)
     }
 }
 
@@ -343,34 +344,74 @@ public enum TitleFontFallback {
 /// paths. Pure functions over values — the renderer (StreamMac) feeds its
 /// resolved font in, and the tests exercise the same code on the simulator.
 public enum TextMeasurement {
+    private final class ParagraphStyleTable: @unchecked Sendable {
+        let leftClip: CTParagraphStyle
+        let leftWrap: CTParagraphStyle
+        let leftTruncate: CTParagraphStyle
+        let centerClip: CTParagraphStyle
+        let centerWrap: CTParagraphStyle
+        let centerTruncate: CTParagraphStyle
+        let rightClip: CTParagraphStyle
+        let rightWrap: CTParagraphStyle
+        let rightTruncate: CTParagraphStyle
+
+        init() {
+            leftClip = Self.make(alignment: .left, lineBreakMode: .byClipping)
+            leftWrap = Self.make(alignment: .left, lineBreakMode: .byWordWrapping)
+            leftTruncate = Self.make(alignment: .left, lineBreakMode: .byTruncatingTail)
+            centerClip = Self.make(alignment: .center, lineBreakMode: .byClipping)
+            centerWrap = Self.make(alignment: .center, lineBreakMode: .byWordWrapping)
+            centerTruncate = Self.make(alignment: .center, lineBreakMode: .byTruncatingTail)
+            rightClip = Self.make(alignment: .right, lineBreakMode: .byClipping)
+            rightWrap = Self.make(alignment: .right, lineBreakMode: .byWordWrapping)
+            rightTruncate = Self.make(alignment: .right, lineBreakMode: .byTruncatingTail)
+        }
+
+        private static func make(alignment: CTTextAlignment,
+                                 lineBreakMode: CTLineBreakMode) -> CTParagraphStyle {
+            var ctAlignment = alignment
+            var ctLineBreakMode = lineBreakMode
+            // Settings retain raw pointers until Core Text copies their values.
+            // Keep both pointees alive through setting construction and creation.
+            return withUnsafePointer(to: &ctAlignment) { alignmentPointer in
+                withUnsafePointer(to: &ctLineBreakMode) { lineBreakPointer in
+                    let settings = [
+                        CTParagraphStyleSetting(spec: .alignment,
+                                                valueSize: MemoryLayout<CTTextAlignment>.size,
+                                                value: alignmentPointer),
+                        CTParagraphStyleSetting(spec: .lineBreakMode,
+                                                valueSize: MemoryLayout<CTLineBreakMode>.size,
+                                                value: lineBreakPointer)
+                    ]
+                    return settings.withUnsafeBufferPointer {
+                        CTParagraphStyleCreate($0.baseAddress, $0.count)
+                    }
+                }
+            }
+        }
+    }
+
+    private static let paragraphStyles = ParagraphStyleTable()
+
     /// The paragraph style for a measurement/draw pass: horizontal alignment
     /// plus the line-break mode the wrapping/overflow configuration implies.
     public static func paragraphStyle(alignment: TextHorizontalAlignment,
                                       wraps: Bool,
                                       overflow: TextOverflow) -> CTParagraphStyle {
-        var ctAlignment = alignment.ctAlignment
+        let table = paragraphStyles
         // Truncation applies to the LAST visible line of a wrapped block too
         // (CoreText clips everything past the frame except the final line's
         // ellipsis) — exactly the fixed-box "ellipsis" semantics.
-        var lineBreakMode: CTLineBreakMode = overflow == .ellipsis
-            ? .byTruncatingTail
-            : (wraps ? .byWordWrapping : .byClipping)
-        // Settings retain raw pointers until Core Text copies their values.
-        // Keep both pointees alive through setting construction and creation.
-        return withUnsafePointer(to: &ctAlignment) { alignmentPointer in
-            withUnsafePointer(to: &lineBreakMode) { lineBreakPointer in
-                let settings = [
-                    CTParagraphStyleSetting(spec: .alignment,
-                                            valueSize: MemoryLayout<CTTextAlignment>.size,
-                                            value: alignmentPointer),
-                    CTParagraphStyleSetting(spec: .lineBreakMode,
-                                            valueSize: MemoryLayout<CTLineBreakMode>.size,
-                                            value: lineBreakPointer)
-                ]
-                return settings.withUnsafeBufferPointer {
-                    CTParagraphStyleCreate($0.baseAddress, $0.count)
-                }
-            }
+        switch alignment {
+        case .leading:
+            if overflow == .ellipsis { return table.leftTruncate }
+            return wraps ? table.leftWrap : table.leftClip
+        case .center:
+            if overflow == .ellipsis { return table.centerTruncate }
+            return wraps ? table.centerWrap : table.centerClip
+        case .trailing:
+            if overflow == .ellipsis { return table.rightTruncate }
+            return wraps ? table.rightWrap : table.rightClip
         }
     }
 

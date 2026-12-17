@@ -156,7 +156,7 @@ actor CompositionEngine {
     typealias FrameSink = FrameDeliverySink
 
     private let renderer = SceneRenderer()
-    private let secondaryRenderer = SceneRenderer()
+    private lazy var secondaryRenderer = SceneRenderer()
     private lazy var cleanRenderer = SceneRenderer()
     private var secondaryCanvasSize = CGSize(width: 720, height: 1280)
     private let screenProvider: @Sendable () -> CVPixelBuffer?
@@ -917,8 +917,8 @@ actor CompositionEngine {
     private func renderClean(scene: Scene, override: Bool, overlayContext: OverlayContext,
                              sourcePayloads: [SourceDefinitionID: LayerPayload], scenes: [SceneID: Scene],
                              pts: CMTime, duration: CMTime) {
-        let consumers = cleanSubscribers.filter { cleanRenderPermits[$0.key]?() == true }.values
-        guard !consumers.isEmpty else { return }
+        guard !cleanSubscribers.isEmpty,
+              cleanSubscribers.keys.contains(where: { cleanRenderPermits[$0]?() == true }) else { return }
         do { try ensureSourceBank(canvas: .program, clean: true) } catch { return }
         var overlays = overlayContext; overlays.overlays = []
         let frame: CompositedFrame?

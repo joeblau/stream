@@ -1593,22 +1593,66 @@ struct OverlayContext: Hashable, Sendable {
 /// read as opaque white (the payloads' own defaults), never crash.
 enum HexColor {
     static func components(_ hex: String) -> (red: Double, green: Double, blue: Double, alpha: Double) {
-        var string = hex.trimmingCharacters(in: .whitespacesAndNewlines)
-        if string.hasPrefix("#") { string.removeFirst() }
-        var value: UInt64 = 0
-        guard Scanner(string: string).scanHexInt64(&value) else { return (1, 1, 1, 1) }
-        switch string.count {
-        case 6:
+        let utf8 = hex.utf8
+        var start = utf8.startIndex
+        var end = utf8.endIndex
+        while start < end {
+            let b = utf8[start]
+            if b == 0x20 || (b >= 0x09 && b <= 0x0D) {
+                start = utf8.index(after: start)
+            } else {
+                break
+            }
+        }
+        while end > start {
+            let prev = utf8.index(before: end)
+            let b = utf8[prev]
+            if b == 0x20 || (b >= 0x09 && b <= 0x0D) {
+                end = prev
+            } else {
+                break
+            }
+        }
+        if start < end, utf8[start] >= 0x80 || utf8[utf8.index(before: end)] >= 0x80 {
+            let trimmed = hex.trimmingCharacters(in: .whitespacesAndNewlines)
+            return parseHexUTF8(trimmed.utf8)
+        }
+        return parseHexUTF8(utf8[start..<end])
+    }
+
+    private static func parseHexUTF8<S: Collection>(_ bytes: S) -> (red: Double, green: Double, blue: Double, alpha: Double) where S.Element == UInt8 {
+        var index = bytes.startIndex
+        let end = bytes.endIndex
+        if index < end, bytes[index] == 0x23 { // '#'
+            index = bytes.index(after: index)
+        }
+        let count = bytes.distance(from: index, to: end)
+        guard count == 6 || count == 8 else { return (1, 1, 1, 1) }
+        var value: UInt32 = 0
+        while index < end {
+            let b = bytes[index]
+            let nibble: UInt32
+            if b >= 0x30 && b <= 0x39 {
+                nibble = UInt32(b &- 0x30)
+            } else if b >= 0x41 && b <= 0x46 {
+                nibble = UInt32(b &- 0x37)
+            } else if b >= 0x61 && b <= 0x66 {
+                nibble = UInt32(b &- 0x57)
+            } else {
+                return (1, 1, 1, 1)
+            }
+            value = (value << 4) | nibble
+            index = bytes.index(after: index)
+        }
+        if count == 6 {
             return (Double((value >> 16) & 0xFF) / 255,
                     Double((value >> 8) & 0xFF) / 255,
                     Double(value & 0xFF) / 255, 1)
-        case 8:
+        } else {
             return (Double((value >> 24) & 0xFF) / 255,
                     Double((value >> 16) & 0xFF) / 255,
                     Double((value >> 8) & 0xFF) / 255,
                     Double(value & 0xFF) / 255)
-        default:
-            return (1, 1, 1, 1)
         }
     }
 

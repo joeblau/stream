@@ -27,30 +27,34 @@ final class RawVideoResourceBank: @unchecked Sendable {
     }
     var validationHasPool: Bool { condition.lock(); defer { condition.unlock() }; return pool != nil }
     #endif
+    private let auxAttributes: CFDictionary
     private let expose: @Sendable (RawVideoResourceReservation) -> Bool
     fileprivate init(reservation: RawVideoResourceReservation, pool: CVPixelBufferPool,
                      expose: @escaping @Sendable (RawVideoResourceReservation) -> Bool) {
         self.reservation = reservation; self.pool = pool; self.expose = expose
+        self.auxAttributes = [kCVPixelBufferPoolAllocationThresholdKey as String: reservation.allocationThreshold] as CFDictionary
     }
     func allocatePixelBuffer() throws -> CVPixelBuffer {
         condition.lock()
-        guard !closed, pool != nil else { condition.unlock(); throw RawVideoResourceFailure.unknownReservation }
+        guard !closed, let activePool = pool else { condition.unlock(); throw RawVideoResourceFailure.unknownReservation }
         allocations += 1
-        var selectedPool = pool
+        let alreadyExposed = exposed
+        var selectedPool: CVPixelBufferPool? = activePool
         condition.unlock()
-        var result = Result { try allocate(from: selectedPool!) }
+        var result = Result { try allocate(from: selectedPool!, alreadyExposed: alreadyExposed) }
         // Drop the temporary native pool owner BEFORE publishing allocation
         // completion. closeAndDetach never runs with the coordinator lock held.
         selectedPool = nil
         condition.lock()
         if closed { result = .failure(RawVideoResourceFailure.unknownReservation) }
-        allocations -= 1; condition.broadcast(); condition.unlock()
+        allocations -= 1
+        if closed && allocations == 0 { condition.broadcast() }
+        condition.unlock()
         return try result.get()
     }
-    private func allocate(from pool: CVPixelBufferPool) throws -> CVPixelBuffer {
+    private func allocate(from pool: CVPixelBufferPool, alreadyExposed: Bool) throws -> CVPixelBuffer {
         var image: CVPixelBuffer?
-        let attributes = [kCVPixelBufferPoolAllocationThresholdKey as String: allocationThreshold] as CFDictionary
-        let result = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, pool, attributes, &image)
+        let result = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, pool, auxAttributes, &image)
         guard result == kCVReturnSuccess, let image else {
             throw result == kCVReturnWouldExceedAllocationThreshold ? RawVideoResourceFailure.capacityOccupied : .allocationFailed
         }
@@ -65,7 +69,6 @@ final class RawVideoResourceBank: @unchecked Sendable {
             let measurement = try RawVideoResourceCoordinator.measure(image, descriptor: descriptor)
             guard measurement.backing <= bytesPerBuffer, measurement.queueCost == queueCostBytes else { throw RawVideoResourceFailure.invalidMeasurement }
         }
-        condition.lock(); let alreadyExposed = exposed; condition.unlock()
         if !alreadyExposed {
             #if STREAM_NATIVE_VALIDATION
             condition.lock(); let hook = beforeExpose; condition.unlock()
