@@ -18,8 +18,19 @@ enum FrameDeliveryTransferError: Error {
 /// synchronously before returning, releasing every `CVMetalTexture` inside the
 /// call so zero `CVPixelBuffer` borrows outlive the transfer.
 private final class MetalPixelBlitter: @unchecked Sendable {
+    private struct SendableCFDictionary: @unchecked Sendable {
+        let value: CFDictionary
+    }
+
     static let shared = MetalPixelBlitter()
     static let minBlitBytes = 131_072 // 128 KiB: keep tiny test frames on CPU
+
+    private static let shaderReadTextureAttrs = SendableCFDictionary(
+        value: [kCVMetalTextureUsage as String: MTLTextureUsage.shaderRead.rawValue] as CFDictionary
+    )
+    private static let renderTargetTextureAttrs = SendableCFDictionary(
+        value: [kCVMetalTextureUsage as String: (MTLTextureUsage.renderTarget.rawValue | MTLTextureUsage.shaderRead.rawValue)] as CFDictionary
+    )
 
     private let device: MTLDevice?
     private let commandQueue: MTLCommandQueue?
@@ -119,11 +130,11 @@ private final class MetalPixelBlitter: @unchecked Sendable {
         if textureCache == nil { textureCache = Self.makeTextureCache(device: device) }
         if let cache = textureCache {
             let sRes = CVMetalTextureCacheCreateTextureFromImage(
-                nil, cache, input, nil, .bgra8Unorm, width, height, 0, &srcCVTexOpt
+                nil, cache, input, Self.shaderReadTextureAttrs.value, .bgra8Unorm, width, height, 0, &srcCVTexOpt
             )
             if sRes == kCVReturnSuccess {
                 _ = CVMetalTextureCacheCreateTextureFromImage(
-                    nil, cache, output, nil, .bgra8Unorm, width, height, 0, &dstCVTexOpt
+                    nil, cache, output, Self.renderTargetTextureAttrs.value, .bgra8Unorm, width, height, 0, &dstCVTexOpt
                 )
             }
             blitCount &+= 1
@@ -192,14 +203,16 @@ private final class MetalPixelBlitter: @unchecked Sendable {
         os_unfair_lock_lock(lock)
         if textureCache == nil { textureCache = Self.makeTextureCache(device: device) }
         if let cache = textureCache {
+            let srcAttrs = Self.shaderReadTextureAttrs.value
+            let dstAttrs = Self.renderTargetTextureAttrs.value
             if CVMetalTextureCacheCreateTextureFromImage(
-                nil, cache, input, nil, .bgra8Unorm, width, height, 0, &srcCVTexOpt
+                nil, cache, input, srcAttrs, .bgra8Unorm, width, height, 0, &srcCVTexOpt
             ) == kCVReturnSuccess,
                CVMetalTextureCacheCreateTextureFromImage(
-                nil, cache, output0, nil, .bgra8Unorm, width, height, 0, &dstCVTex0Opt
+                nil, cache, output0, dstAttrs, .bgra8Unorm, width, height, 0, &dstCVTex0Opt
             ) == kCVReturnSuccess {
                 _ = CVMetalTextureCacheCreateTextureFromImage(
-                    nil, cache, output1, nil, .bgra8Unorm, width, height, 0, &dstCVTex1Opt
+                    nil, cache, output1, dstAttrs, .bgra8Unorm, width, height, 0, &dstCVTex1Opt
                 )
             }
             blitCount &+= 1
@@ -292,14 +305,16 @@ private final class MetalPixelBlitter: @unchecked Sendable {
         os_unfair_lock_lock(lock)
         if textureCache == nil { textureCache = Self.makeTextureCache(device: device) }
         if let cache = textureCache {
+            let srcAttrs = Self.shaderReadTextureAttrs.value
+            let dstAttrs = Self.renderTargetTextureAttrs.value
             if CVMetalTextureCacheCreateTextureFromImage(
-                nil, cache, input, nil, .bgra8Unorm, width, height, 0, &srcCVTexOpt
+                nil, cache, input, srcAttrs, .bgra8Unorm, width, height, 0, &srcCVTexOpt
             ) == kCVReturnSuccess, srcCVTexOpt != nil {
                 wrappedAll = true
                 for output in outputs {
                     var dstTexOpt: CVMetalTexture?
                     guard CVMetalTextureCacheCreateTextureFromImage(
-                        nil, cache, output, nil, .bgra8Unorm, width, height, 0, &dstTexOpt
+                        nil, cache, output, dstAttrs, .bgra8Unorm, width, height, 0, &dstTexOpt
                     ) == kCVReturnSuccess, let dstTex = dstTexOpt else {
                         wrappedAll = false
                         break
@@ -345,6 +360,82 @@ private final class MetalPixelBlitter: @unchecked Sendable {
             cb.waitUntilCompleted()
         }
         return cb.status == .completed
+    }
+
+    /// Validates and wraps up to 3 destination IOSurface-backed BGRA buffers
+    /// as Metal render targets (without `.shaderWrite`) via the shared locked
+    /// `CVMetalTextureCache`, which is automatically flushed on bank retirement.
+    func wrapRenderTargets(_ outputs: [CVPixelBuffer],
+                           width: Int,
+                           height: Int,
+                           sourceBuffer: CVPixelBuffer,
+                           sourceSurfaceID: IOSurfaceID,
+                           deviceRegistryID: UInt64) -> (cvTextures: [CVMetalTexture], textures: [MTLTexture])? {
+        guard !outputs.isEmpty, outputs.count <= 3,
+              let device, device.registryID == deviceRegistryID else {
+            return nil
+        }
+        let activeRowBytes = width * 4
+        var surfaceID0: IOSurfaceID = 0
+        var surfaceID1: IOSurfaceID = 0
+        for i in 0..<outputs.count {
+            let output = outputs[i]
+            guard output !== sourceBuffer,
+                  CVPixelBufferGetPixelFormatType(output) == kCVPixelFormatType_32BGRA,
+                  !CVPixelBufferIsPlanar(output),
+                  CVPixelBufferGetWidth(output) == width,
+                  CVPixelBufferGetHeight(output) == height,
+                  CVPixelBufferGetBytesPerRow(output) == activeRowBytes,
+                  let dstSurf = CVPixelBufferGetIOSurface(output)?.takeUnretainedValue(),
+                  IOSurfaceGetBytesPerRow(dstSurf) == activeRowBytes else {
+                return nil
+            }
+            let dstID = IOSurfaceGetID(dstSurf)
+            guard dstID != sourceSurfaceID else { return nil }
+            if i == 0 {
+                surfaceID0 = dstID
+            } else if i == 1 {
+                guard dstID != surfaceID0 else { return nil }
+                surfaceID1 = dstID
+            } else {
+                guard dstID != surfaceID0, dstID != surfaceID1 else { return nil }
+            }
+        }
+
+        var dstCVTexs: [CVMetalTexture] = []
+        dstCVTexs.reserveCapacity(outputs.count)
+        var wrappedAll = false
+
+        os_unfair_lock_lock(lock)
+        if textureCache == nil { textureCache = Self.makeTextureCache(device: device) }
+        if let cache = textureCache {
+            wrappedAll = true
+            let attrs = Self.renderTargetTextureAttrs.value
+            for output in outputs {
+                var dstTexOpt: CVMetalTexture?
+                guard CVMetalTextureCacheCreateTextureFromImage(
+                    nil, cache, output, attrs, .bgra8Unorm, width, height, 0, &dstTexOpt
+                ) == kCVReturnSuccess, let dstTex = dstTexOpt else {
+                    wrappedAll = false
+                    break
+                }
+                dstCVTexs.append(dstTex)
+            }
+            blitCount &+= 1
+            if (blitCount & 0xFF) == 0 {
+                CVMetalTextureCacheFlush(cache, 0)
+            }
+        }
+        os_unfair_lock_unlock(lock)
+
+        guard wrappedAll else { return nil }
+        var dstTexs: [MTLTexture] = []
+        dstTexs.reserveCapacity(dstCVTexs.count)
+        for cvTex in dstCVTexs {
+            guard let tex = CVMetalTextureGetTexture(cvTex) else { return nil }
+            dstTexs.append(tex)
+        }
+        return (dstCVTexs, dstTexs)
     }
 }
 
@@ -417,6 +508,27 @@ final class FrameDeliveryConverter: @unchecked Sendable {
         MetalPixelBlitter.shared.flush()
     }
 
+    /// Wraps up to 3 eligible destination BGRA IOSurface buffers as Metal
+    /// render-target textures using the broker converter's shared locked
+    /// `CVMetalTextureCache` (flushed automatically when banks retire).
+    static func wrapDeferredRenderTargets(
+        _ outputs: [CVPixelBuffer],
+        width: Int,
+        height: Int,
+        sourceBuffer: CVPixelBuffer,
+        sourceSurfaceID: IOSurfaceID,
+        deviceRegistryID: UInt64
+    ) -> (cvTextures: [CVMetalTexture], textures: [MTLTexture])? {
+        MetalPixelBlitter.shared.wrapRenderTargets(
+            outputs,
+            width: width,
+            height: height,
+            sourceBuffer: sourceBuffer,
+            sourceSurfaceID: sourceSurfaceID,
+            deviceRegistryID: deviceRegistryID
+        )
+    }
+
     static func copy(source: CMSampleBuffer, into bank: RawVideoResourceBank) throws -> CMSampleBuffer {
         let output = try bank.allocatePixelBuffer()
         return try sharedCopyOnly.prepare(source, into: output, transfer: .copyBGRA)
@@ -424,6 +536,12 @@ final class FrameDeliveryConverter: @unchecked Sendable {
 
     private static func resolveChainedQueue(for sourceGPUFence: FrameGPUFence?) -> MTLCommandQueue? {
         guard let sourceGPUFence else { return nil }
+        if sourceGPUFence.isDeferred {
+            // A deferred fence has not submitted its render CB yet unless
+            // already completed; complete it before reading from `input`.
+            sourceGPUFence.wait()
+            return nil
+        }
         if let renderQueue = sourceGPUFence.gpuCommandQueue as? MTLCommandQueue,
            MetalPixelBlitter.shared.canUseCommandQueue(renderQueue) {
             return renderQueue
@@ -456,14 +574,9 @@ final class FrameDeliveryConverter: @unchecked Sendable {
                   CVPixelBufferGetHeight(input) == CVPixelBufferGetHeight(output) else {
                 throw FrameDeliveryTransferError.invalidGeometry
             }
-            let chainedQueue = Self.resolveChainedQueue(for: sourceGPUFence)
             var metadataSnapshot: ColorMetadataSnapshot?
             var metadataError: Error?
-            let gpuBlitted = MetalPixelBlitter.shared.blitCopy(
-                from: input,
-                into: output,
-                preferredCommandQueue: chainedQueue
-            ) {
+            let runDuringWait = {
                 do {
                     let snap = try Self.extractColorMetadata(from: input)
                     Self.applyColorMetadata(snap, to: output)
@@ -473,16 +586,23 @@ final class FrameDeliveryConverter: @unchecked Sendable {
                 }
                 chatPaint = RecordingChatPaint.read(source)
             }
-            if gpuBlitted {
-                sourceGPUFence?.markCompleted()
-            } else {
-                sourceGPUFence?.wait()
-                try Self.copyPixelsCPU(input, into: output)
-                if metadataSnapshot == nil && metadataError == nil {
-                    let snap = try Self.extractColorMetadata(from: input)
-                    Self.applyColorMetadata(snap, to: output)
-                    metadataSnapshot = snap
-                    chatPaint = RecordingChatPaint.read(source)
+            let deferredDone = sourceGPUFence?.tryExecuteCopy(into: output, duringWait: runDuringWait) ?? false
+            if !deferredDone {
+                let chainedQueue = Self.resolveChainedQueue(for: sourceGPUFence)
+                let gpuBlitted = MetalPixelBlitter.shared.blitCopy(
+                    from: input,
+                    into: output,
+                    preferredCommandQueue: chainedQueue,
+                    duringWait: runDuringWait
+                )
+                if gpuBlitted {
+                    sourceGPUFence?.markCompleted()
+                } else {
+                    sourceGPUFence?.wait()
+                    try Self.copyPixelsCPU(input, into: output)
+                    if metadataSnapshot == nil && metadataError == nil {
+                        runDuringWait()
+                    }
                 }
             }
             if let metadataError { throw metadataError }
@@ -590,16 +710,11 @@ final class FrameDeliveryConverter: @unchecked Sendable {
             return results.map { $0 ?? .failure(FrameDeliveryTransferError.copyFailed) }
         }
 
-        let chainedQueue = Self.resolveChainedQueue(for: sourceGPUFence)
         var metadataSnapshot: ColorMetadataSnapshot?
         var metadataError: Error?
         var chatPaint: [RecordingChatPaint] = []
 
-        let gpuBlitted = MetalPixelBlitter.shared.blitCopy(
-            from: input,
-            into: validOutputs,
-            preferredCommandQueue: chainedQueue
-        ) {
+        let runDuringWait = {
             do {
                 let snap = try Self.extractColorMetadata(from: input)
                 for output in validOutputs {
@@ -612,28 +727,39 @@ final class FrameDeliveryConverter: @unchecked Sendable {
             chatPaint = RecordingChatPaint.read(source)
         }
 
-        if gpuBlitted {
-            sourceGPUFence?.markCompleted()
-        } else {
-            sourceGPUFence?.wait()
-            for i in 0..<validOutputs.count {
-                do {
-                    try Self.copyPixelsCPU(input, into: validOutputs[i])
-                } catch {
-                    results[validIndices[i]] = .failure(error)
-                }
-            }
-            if metadataSnapshot == nil && metadataError == nil {
-                do {
-                    let snap = try Self.extractColorMetadata(from: input)
-                    for i in 0..<validOutputs.count where results[validIndices[i]] == nil {
-                        Self.applyColorMetadata(snap, to: validOutputs[i])
+        let deferredDone = sourceGPUFence?.tryExecuteCopy(into: validOutputs, duringWait: runDuringWait) ?? false
+        if !deferredDone {
+            let chainedQueue = Self.resolveChainedQueue(for: sourceGPUFence)
+            let gpuBlitted = MetalPixelBlitter.shared.blitCopy(
+                from: input,
+                into: validOutputs,
+                preferredCommandQueue: chainedQueue,
+                duringWait: runDuringWait
+            )
+
+            if gpuBlitted {
+                sourceGPUFence?.markCompleted()
+            } else {
+                sourceGPUFence?.wait()
+                for i in 0..<validOutputs.count {
+                    do {
+                        try Self.copyPixelsCPU(input, into: validOutputs[i])
+                    } catch {
+                        results[validIndices[i]] = .failure(error)
                     }
-                    metadataSnapshot = snap
-                } catch {
-                    metadataError = error
                 }
-                chatPaint = RecordingChatPaint.read(source)
+                if metadataSnapshot == nil && metadataError == nil {
+                    do {
+                        let snap = try Self.extractColorMetadata(from: input)
+                        for i in 0..<validOutputs.count where results[validIndices[i]] == nil {
+                            Self.applyColorMetadata(snap, to: validOutputs[i])
+                        }
+                        metadataSnapshot = snap
+                    } catch {
+                        metadataError = error
+                    }
+                    chatPaint = RecordingChatPaint.read(source)
+                }
             }
         }
 
@@ -852,7 +978,8 @@ final class FrameDeliveryConverter: @unchecked Sendable {
         // on every frame for every subscriber.
         var remaining = 65_536
         func cloneAttachment(_ key: CFString) throws -> CFTypeRef? {
-            guard let raw = CVBufferCopyAttachment(input, key, nil) else { return nil }
+            guard CVBufferHasAttachment(input, key),
+                  let raw = CVBufferCopyAttachment(input, key, nil) else { return nil }
             guard let copied = cloneBoundedPropertyValue(raw, depth: 0, remaining: &remaining) else {
                 throw FrameDeliveryTransferError.unsupportedFormat
             }
@@ -869,7 +996,8 @@ final class FrameDeliveryConverter: @unchecked Sendable {
 
         let colorSpace: CGColorSpace?
         let colorSpaceName: String?
-        if let raw = CVBufferCopyAttachment(input, kCVImageBufferCGColorSpaceKey, nil) {
+        if CVBufferHasAttachment(input, kCVImageBufferCGColorSpaceKey),
+           let raw = CVBufferCopyAttachment(input, kCVImageBufferCGColorSpaceKey, nil) {
             guard CFGetTypeID(raw) == CGColorSpace.typeID else { throw FrameDeliveryTransferError.unsupportedFormat }
             let color = unsafeDowncast(raw, to: CGColorSpace.self)
             guard color.model == .rgb else { throw FrameDeliveryTransferError.unsupportedFormat }
@@ -908,9 +1036,17 @@ final class FrameDeliveryConverter: @unchecked Sendable {
     private static func applyColorMetadata(_ snapshot: ColorMetadataSnapshot, to output: CVPixelBuffer) {
         @inline(__always)
         func apply(_ value: CFTypeRef?, for key: CFString) {
-            CVBufferRemoveAttachment(output, key)
             if let value {
+                var mode = CVAttachmentMode.shouldNotPropagate
+                if let existing = CVBufferCopyAttachment(output, key, &mode),
+                   mode == .shouldPropagate,
+                   CFEqual(existing, value) {
+                    return
+                }
+                CVBufferRemoveAttachment(output, key)
                 CVBufferSetAttachment(output, key, value, .shouldPropagate)
+            } else if CVBufferHasAttachment(output, key) {
+                CVBufferRemoveAttachment(output, key)
             }
         }
         apply(snapshot.primaries, for: kCVImageBufferColorPrimariesKey)

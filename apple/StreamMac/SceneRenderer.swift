@@ -3,6 +3,7 @@ import CoreImage
 import CoreMedia
 import CoreText
 import CoreVideo
+import IOSurface
 import Metal
 import StreamCore
 import os.lock
@@ -288,7 +289,7 @@ final class SceneRenderer {
     private var cvMetalTextureCache: CVMetalTextureCache?
     private var metalFrameCounter = 0
     private var inFlightFences: [FrameGPUFence] = []
-    private var pendingSampledCBs: [SampledCommandBuffer] = []
+    private var pendingSampledFences: [FrameGPUFence] = []
     private var premulColorCache: [String: SIMD4<Float>] = [:]
     private var shapeColorCache: [String: SIMD4<Float>] = [:]
     private var nestedMetalCache: [GeneratedKey: MTLTexture] = [:]
@@ -298,10 +299,11 @@ final class SceneRenderer {
     private var shadowCacheOrder: [ShadowCacheKey] = []
     private var imageTextureCache: [ObjectIdentifier: CachedImageTexture] = [:]
     private var cpuBufferTextureCache: [ObjectIdentifier: CachedCPUBufferTexture] = [:]
-    private var transitionTexA: MTLTexture?
-    private var transitionTexB: MTLTexture?
-    private var transitionTexWidth = 0
-    private var transitionTexHeight = 0
+    private var transitionTexPairs: [(MTLTexture, MTLTexture)?] = [nil, nil]
+    private var transitionTexWidths: [Int] = [0, 0]
+    private var transitionTexHeights: [Int] = [0, 0]
+    private var transitionSlotFences: [FrameGPUFence?] = [nil, nil]
+    private var nextTransitionSlot = 0
 
     deinit {
         drainInFlightFences()
@@ -2539,52 +2541,26 @@ private extension SceneRenderer {
         }
     }
 
-    final class SampledCommandBuffer: @unchecked Sendable {
-        private let lock: UnsafeMutablePointer<os_unfair_lock_s>
-        private var recorded = false
-        let commandBuffer: MTLCommandBuffer
-        private let metricsBox: MetricsBox
-
-        init(commandBuffer: MTLCommandBuffer, metricsBox: MetricsBox) {
-            self.lock = .allocate(capacity: 1)
-            self.lock.initialize(to: os_unfair_lock_s())
-            self.commandBuffer = commandBuffer
-            self.metricsBox = metricsBox
-        }
-
-        deinit {
-            lock.deinitialize(count: 1)
-            lock.deallocate()
-        }
-
-        func recordIfNeeded(from cb: MTLCommandBuffer) {
-            os_unfair_lock_lock(lock)
-            if recorded {
-                os_unfair_lock_unlock(lock)
-                return
-            }
-            recorded = true
-            os_unfair_lock_unlock(lock)
-            let dt = cb.gpuEndTime - cb.gpuStartTime
-            metricsBox.record(seconds: dt)
-        }
-
-        var isRecorded: Bool {
-            os_unfair_lock_lock(lock)
-            defer { os_unfair_lock_unlock(lock) }
-            return recorded
-        }
-
-        func waitAndRecord() {
-            if isRecorded { return }
-            commandBuffer.waitUntilCompleted()
-            recordIfNeeded(from: commandBuffer)
-        }
+    private struct SendableCFDictionary: @unchecked Sendable {
+        let value: CFDictionary
     }
 
-    final class SendableCommandBuffer: @unchecked Sendable {
-        let buffer: MTLCommandBuffer
-        init(_ buffer: MTLCommandBuffer) { self.buffer = buffer }
+    private static let shaderReadTextureAttrs = SendableCFDictionary(
+        value: [kCVMetalTextureUsage as String: MTLTextureUsage.shaderRead.rawValue] as CFDictionary
+    )
+
+    private static let renderTargetTextureAttrs = SendableCFDictionary(
+        value: [kCVMetalTextureUsage as String: (MTLTextureUsage.renderTarget.rawValue | MTLTextureUsage.shaderRead.rawValue)] as CFDictionary
+    )
+
+    final class SendablePixelBuffer: @unchecked Sendable {
+        let buffer: CVPixelBuffer
+        init(_ buffer: CVPixelBuffer) { self.buffer = buffer }
+    }
+
+    final class SendableMTLTexture: @unchecked Sendable {
+        let texture: MTLTexture
+        init(_ texture: MTLTexture) { self.texture = texture }
     }
 
     final class RetainedCVTextures: @unchecked Sendable {
@@ -2597,18 +2573,37 @@ private extension SceneRenderer {
     final class DirectMetalShared: @unchecked Sendable {
         static let shared: DirectMetalShared? = DirectMetalShared()
 
+        struct PipelineSet: @unchecked Sendable {
+            let solidRectBlend: MTLRenderPipelineState
+            let gradientOpaque: MTLRenderPipelineState
+            let gradientBlend: MTLRenderPipelineState
+            let texturedOpaque: MTLRenderPipelineState
+            let texturedSimpleOpaque: MTLRenderPipelineState
+            let texturedSimpleBlend: MTLRenderPipelineState
+            let texturedStyledBlend: MTLRenderPipelineState
+            let transitionOpaque: MTLRenderPipelineState
+            let tileFanout: MTLRenderPipelineState?
+        }
+
         let device: MTLDevice
         let commandQueue: MTLCommandQueue
         let linearClampZero: MTLSamplerState
         let dummyTransparent: MTLTexture
         let dummyWhite: MTLTexture
-        let psoSolidRectBlend: MTLRenderPipelineState
-        let psoGradientOpaque: MTLRenderPipelineState
-        let psoGradientBlend: MTLRenderPipelineState
-        let psoTexturedSimpleOpaque: MTLRenderPipelineState
-        let psoTexturedSimpleBlend: MTLRenderPipelineState
-        let psoTexturedStyledBlend: MTLRenderPipelineState
-        let psoTransitionOpaque: MTLRenderPipelineState
+        let supportsMRTFanout: Bool
+        let singleTargetPipelines: PipelineSet
+
+        private let vertQuad: MTLFunction
+        private let vertFullscreenTri: MTLFunction
+        private let fragSolidRect: MTLFunction
+        private let fragGradient: MTLFunction
+        private let fragTexturedOpaque: MTLFunction
+        private let fragTexturedSimple: MTLFunction
+        private let fragTexturedStyled: MTLFunction
+        private let fragTransition: MTLFunction
+        private let fragTileFanout: [MTLFunction?]
+        private let psoLock: UnsafeMutablePointer<os_unfair_lock_s>
+        private var mrtPipelines: [PipelineSet?]
 
         private static let shaderSource: String = """
         #include <metal_stdlib>
@@ -2699,6 +2694,46 @@ private extension SceneRenderer {
             half4 c0 = mix(c00, c10, half(w.x));
             half4 c1 = mix(c01, c11, half(w.x));
             return mix(c0, c1, half(w.y));
+        }
+
+        struct FanoutVertOut {
+            float4 position [[position]];
+        };
+
+        vertex FanoutVertOut vert_fullscreen_tri(uint vid [[vertex_id]]) {
+            float2 pos = float2((vid == 1u) ? 3.0f : -1.0f, (vid == 2u) ? 3.0f : -1.0f);
+            FanoutVertOut out;
+            out.position = float4(pos, 0.0f, 1.0f);
+            return out;
+        }
+
+        fragment half4 frag_textured_opaque(QuadOut in [[stage_in]],
+                                            texture2d<half> tex [[texture(0)]],
+                                            sampler s [[sampler(0)]]) {
+            return tex.sample(s, in.uv);
+        }
+
+        struct Fanout1Out {
+            float4 c1 [[color(1)]];
+        };
+        struct Fanout2Out {
+            float4 c1 [[color(1)]];
+            float4 c2 [[color(2)]];
+        };
+        struct Fanout3Out {
+            float4 c1 [[color(1)]];
+            float4 c2 [[color(2)]];
+            float4 c3 [[color(3)]];
+        };
+
+        fragment Fanout1Out frag_tile_fanout1(float4 src [[color(0)]]) {
+            return { src };
+        }
+        fragment Fanout2Out frag_tile_fanout2(float4 src [[color(0)]]) {
+            return { src, src };
+        }
+        fragment Fanout3Out frag_tile_fanout3(float4 src [[color(0)]]) {
+            return { src, src, src };
         }
 
         struct TexturedSimpleParams {
@@ -2854,12 +2889,18 @@ private extension SceneRenderer {
                   let queue = device.makeCommandQueue(),
                   let library = try? device.makeLibrary(source: Self.shaderSource, options: nil),
                   let vert = library.makeFunction(name: "vert_quad"),
+                  let vertTri = library.makeFunction(name: "vert_fullscreen_tri"),
                   let fSolid = library.makeFunction(name: "frag_solid_rect"),
                   let fGrad = library.makeFunction(name: "frag_gradient"),
+                  let fOpaque = library.makeFunction(name: "frag_textured_opaque"),
                   let fSimple = library.makeFunction(name: "frag_textured_simple"),
                   let fStyled = library.makeFunction(name: "frag_textured_styled"),
                   let fTrans = library.makeFunction(name: "frag_transition")
             else { return nil }
+
+            let fFanout1 = library.makeFunction(name: "frag_tile_fanout1")
+            let fFanout2 = library.makeFunction(name: "frag_tile_fanout2")
+            let fFanout3 = library.makeFunction(name: "frag_tile_fanout3")
 
             let samplerDesc = MTLSamplerDescriptor()
             samplerDesc.minFilter = .linear
@@ -2884,47 +2925,173 @@ private extension SceneRenderer {
                 return tex
             }
 
-            func makePSO(frag: MTLFunction, blend: Bool) -> MTLRenderPipelineState? {
-                let desc = MTLRenderPipelineDescriptor()
-                desc.vertexFunction = vert
-                desc.fragmentFunction = frag
-                let att = desc.colorAttachments[0]!
-                att.pixelFormat = .bgra8Unorm
-                att.isBlendingEnabled = blend
-                if blend {
-                    att.rgbBlendOperation = .add
-                    att.alphaBlendOperation = .add
-                    att.sourceRGBBlendFactor = .one
-                    att.destinationRGBBlendFactor = .oneMinusSourceAlpha
-                    att.sourceAlphaBlendFactor = .one
-                    att.destinationAlphaBlendFactor = .oneMinusSourceAlpha
-                }
-                return try? device.makeRenderPipelineState(descriptor: desc)
-            }
-
             guard let dummyTransparent = makeDummy(rgba: [0, 0, 0, 0]),
-                  let dummyWhite = makeDummy(rgba: [255, 255, 255, 255]),
-                  let psoSolidRectBlend = makePSO(frag: fSolid, blend: true),
-                  let psoGradientOpaque = makePSO(frag: fGrad, blend: false),
-                  let psoGradientBlend = makePSO(frag: fGrad, blend: true),
-                  let psoTexturedSimpleOpaque = makePSO(frag: fSimple, blend: false),
-                  let psoTexturedSimpleBlend = makePSO(frag: fSimple, blend: true),
-                  let psoTexturedStyledBlend = makePSO(frag: fStyled, blend: true),
-                  let psoTransitionOpaque = makePSO(frag: fTrans, blend: false)
+                  let dummyWhite = makeDummy(rgba: [255, 255, 255, 255])
             else { return nil }
+
+            let fanoutFunctions: [MTLFunction?] = [nil, fFanout1, fFanout2, fFanout3]
+            guard let singleSet = Self.buildPipelineSet(
+                device: device,
+                targetCount: 1,
+                vertQuad: vert,
+                vertFullscreenTri: vertTri,
+                fragSolidRect: fSolid,
+                fragGradient: fGrad,
+                fragTexturedOpaque: fOpaque,
+                fragTexturedSimple: fSimple,
+                fragTexturedStyled: fStyled,
+                fragTransition: fTrans,
+                fragTileFanout: fanoutFunctions
+            ) else { return nil }
 
             self.device = device
             self.commandQueue = queue
             self.linearClampZero = sampler
             self.dummyTransparent = dummyTransparent
             self.dummyWhite = dummyWhite
-            self.psoSolidRectBlend = psoSolidRectBlend
-            self.psoGradientOpaque = psoGradientOpaque
-            self.psoGradientBlend = psoGradientBlend
-            self.psoTexturedSimpleOpaque = psoTexturedSimpleOpaque
-            self.psoTexturedSimpleBlend = psoTexturedSimpleBlend
-            self.psoTexturedStyledBlend = psoTexturedStyledBlend
-            self.psoTransitionOpaque = psoTransitionOpaque
+            self.supportsMRTFanout = device.supportsFamily(.apple4)
+                && fFanout1 != nil && fFanout2 != nil && fFanout3 != nil
+            self.singleTargetPipelines = singleSet
+            self.vertQuad = vert
+            self.vertFullscreenTri = vertTri
+            self.fragSolidRect = fSolid
+            self.fragGradient = fGrad
+            self.fragTexturedOpaque = fOpaque
+            self.fragTexturedSimple = fSimple
+            self.fragTexturedStyled = fStyled
+            self.fragTransition = fTrans
+            self.fragTileFanout = fanoutFunctions
+            self.psoLock = .allocate(capacity: 1)
+            self.psoLock.initialize(to: os_unfair_lock_s())
+            self.mrtPipelines = [singleSet, nil, nil, nil]
+        }
+
+        deinit {
+            psoLock.deinitialize(count: 1)
+            psoLock.deallocate()
+        }
+
+        func pipelineSet(for targetCount: Int) -> PipelineSet? {
+            if targetCount == 1 { return singleTargetPipelines }
+            guard supportsMRTFanout, (2...4).contains(targetCount) else { return nil }
+            let idx = targetCount - 1
+            os_unfair_lock_lock(psoLock)
+            if let existing = mrtPipelines[idx] {
+                os_unfair_lock_unlock(psoLock)
+                return existing
+            }
+            os_unfair_lock_unlock(psoLock)
+
+            guard let built = Self.buildPipelineSet(
+                device: device,
+                targetCount: targetCount,
+                vertQuad: vertQuad,
+                vertFullscreenTri: vertFullscreenTri,
+                fragSolidRect: fragSolidRect,
+                fragGradient: fragGradient,
+                fragTexturedOpaque: fragTexturedOpaque,
+                fragTexturedSimple: fragTexturedSimple,
+                fragTexturedStyled: fragTexturedStyled,
+                fragTransition: fragTransition,
+                fragTileFanout: fragTileFanout
+            ) else { return nil }
+
+            os_unfair_lock_lock(psoLock)
+            if let existing = mrtPipelines[idx] {
+                os_unfair_lock_unlock(psoLock)
+                return existing
+            }
+            mrtPipelines[idx] = built
+            os_unfair_lock_unlock(psoLock)
+            return built
+        }
+
+        private static func buildPipelineSet(
+            device: MTLDevice,
+            targetCount: Int,
+            vertQuad: MTLFunction,
+            vertFullscreenTri: MTLFunction,
+            fragSolidRect: MTLFunction,
+            fragGradient: MTLFunction,
+            fragTexturedOpaque: MTLFunction,
+            fragTexturedSimple: MTLFunction,
+            fragTexturedStyled: MTLFunction,
+            fragTransition: MTLFunction,
+            fragTileFanout: [MTLFunction?]
+        ) -> PipelineSet? {
+            func makeLayerPSO(frag: MTLFunction, blend: Bool) -> MTLRenderPipelineState? {
+                let desc = MTLRenderPipelineDescriptor()
+                desc.vertexFunction = vertQuad
+                desc.fragmentFunction = frag
+                let att0 = desc.colorAttachments[0]!
+                att0.pixelFormat = .bgra8Unorm
+                att0.writeMask = .all
+                att0.isBlendingEnabled = blend
+                if blend {
+                    att0.rgbBlendOperation = .add
+                    att0.alphaBlendOperation = .add
+                    att0.sourceRGBBlendFactor = .one
+                    att0.destinationRGBBlendFactor = .oneMinusSourceAlpha
+                    att0.sourceAlphaBlendFactor = .one
+                    att0.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+                }
+                if targetCount > 1 {
+                    for idx in 1..<targetCount {
+                        let att = desc.colorAttachments[idx]!
+                        att.pixelFormat = .bgra8Unorm
+                        att.writeMask = []
+                        att.isBlendingEnabled = false
+                    }
+                }
+                return try? device.makeRenderPipelineState(descriptor: desc)
+            }
+
+            let fanoutPSO: MTLRenderPipelineState?
+            if targetCount > 1 {
+                let extraTargets = targetCount - 1
+                guard let fanoutFrag = fragTileFanout[extraTargets] else { return nil }
+                let desc = MTLRenderPipelineDescriptor()
+                desc.vertexFunction = vertFullscreenTri
+                desc.fragmentFunction = fanoutFrag
+                let att0 = desc.colorAttachments[0]!
+                att0.pixelFormat = .bgra8Unorm
+                att0.writeMask = []
+                att0.isBlendingEnabled = false
+                for idx in 1...extraTargets {
+                    let att = desc.colorAttachments[idx]!
+                    att.pixelFormat = .bgra8Unorm
+                    att.writeMask = .all
+                    att.isBlendingEnabled = false
+                }
+                guard let compiled = try? device.makeRenderPipelineState(descriptor: desc) else {
+                    return nil
+                }
+                fanoutPSO = compiled
+            } else {
+                fanoutPSO = nil
+            }
+
+            guard let solidRectBlend = makeLayerPSO(frag: fragSolidRect, blend: true),
+                  let gradientOpaque = makeLayerPSO(frag: fragGradient, blend: false),
+                  let gradientBlend = makeLayerPSO(frag: fragGradient, blend: true),
+                  let texturedOpaque = makeLayerPSO(frag: fragTexturedOpaque, blend: false),
+                  let texturedSimpleOpaque = makeLayerPSO(frag: fragTexturedSimple, blend: false),
+                  let texturedSimpleBlend = makeLayerPSO(frag: fragTexturedSimple, blend: true),
+                  let texturedStyledBlend = makeLayerPSO(frag: fragTexturedStyled, blend: true),
+                  let transitionOpaque = makeLayerPSO(frag: fragTransition, blend: false)
+            else { return nil }
+
+            return PipelineSet(
+                solidRectBlend: solidRectBlend,
+                gradientOpaque: gradientOpaque,
+                gradientBlend: gradientBlend,
+                texturedOpaque: texturedOpaque,
+                texturedSimpleOpaque: texturedSimpleOpaque,
+                texturedSimpleBlend: texturedSimpleBlend,
+                texturedStyledBlend: texturedStyledBlend,
+                transitionOpaque: transitionOpaque,
+                tileFanout: fanoutPSO
+            )
         }
     }
 
@@ -3084,21 +3251,35 @@ private extension SceneRenderer {
 
     // MARK: Draw ops & pass plan
 
-    enum MetalDrawOp {
+    enum MetalDrawOp: @unchecked Sendable {
         case solidRect(MetalQuadVertexParams, MetalSolidRectParams)
         case gradient(MetalQuadVertexParams, MetalGradientParams, Bool)
+        case texturedOpaque(MetalQuadVertexParams, MTLTexture)
         case texturedSimple(MetalQuadVertexParams, MetalTexturedSimpleParams, MTLTexture, Bool)
         case texturedStyled(MetalQuadVertexParams, MetalTexturedStyledParams, MTLTexture, MTLTexture, MTLTexture)
     }
 
-    struct MetalPrePass {
+    struct MetalPrePass: @unchecked Sendable {
         let target: MTLTexture
         let plan: MetalPassPlan
     }
 
-    struct MetalPassPlan {
+    struct MetalPassPlan: @unchecked Sendable {
         var clearColor: MTLClearColor?
         var ops: [MetalDrawOp] = []
+    }
+
+    enum MetalFinalPass: @unchecked Sendable {
+        case standard(MetalPassPlan)
+        case transition(
+            fromPlan: MetalPassPlan,
+            toPlan: MetalPassPlan,
+            texA: MTLTexture,
+            texB: MTLTexture,
+            fullVP: MetalQuadVertexParams,
+            transParams: MetalTransitionParams,
+            overlayOps: [MetalDrawOp]
+        )
     }
 
     struct PlanBuildContext {
@@ -3118,14 +3299,18 @@ private extension SceneRenderer {
         while !inFlightFences.isEmpty {
             inFlightFences.removeFirst().wait()
         }
+        for i in 0..<transitionSlotFences.count {
+            transitionSlotFences[i]?.wait()
+            transitionSlotFences[i] = nil
+        }
     }
 
     func drainPendingMetricSamples() {
-        guard !pendingSampledCBs.isEmpty else { return }
-        for sample in pendingSampledCBs {
-            sample.waitAndRecord()
+        guard !pendingSampledFences.isEmpty else { return }
+        for fence in pendingSampledFences {
+            fence.wait()
         }
-        pendingSampledCBs.removeAll(keepingCapacity: true)
+        pendingSampledFences.removeAll(keepingCapacity: true)
     }
 
     func allocateOutputBuffer(width outWidth: Int, height outHeight: Int) -> CVPixelBuffer? {
@@ -3204,7 +3389,7 @@ private extension SceneRenderer {
         if CVPixelBufferGetIOSurface(pixelBuffer) != nil, let cache = cvMetalTextureCache {
             var cvTex: CVMetalTexture?
             let status = CVMetalTextureCacheCreateTextureFromImage(
-                kCFAllocatorDefault, cache, pixelBuffer, nil,
+                kCFAllocatorDefault, cache, pixelBuffer, Self.shaderReadTextureAttrs.value,
                 .bgra8Unorm, width, height, 0, &cvTex)
             guard status == kCVReturnSuccess, let cvTex,
                   let tex = CVMetalTextureGetTexture(cvTex) else { return nil }
@@ -3495,13 +3680,10 @@ private extension SceneRenderer {
             presentationTime: presentationTime,
             frameDuration: frameDuration,
             sequence: sequence,
-            retainedCVTextures: ctx.retainedCVTextures
-        ) { commandBuffer, outTex in
-            for pre in ctx.prePasses {
-                self.encodePass(pre.plan, into: pre.target, commandBuffer: commandBuffer, shared: shared)
-            }
-            self.encodePass(mainPlan, into: outTex, commandBuffer: commandBuffer, shared: shared)
-        }
+            retainedCVTextures: ctx.retainedCVTextures,
+            prePasses: ctx.prePasses,
+            finalPass: .standard(mainPlan)
+        )
     }
 
     func tryRenderTransitionDirectMetal(from: Scene,
@@ -3582,13 +3764,10 @@ private extension SceneRenderer {
                 presentationTime: presentationTime,
                 frameDuration: frameDuration,
                 sequence: sequence,
-                retainedCVTextures: ctx.retainedCVTextures
-            ) { commandBuffer, outTex in
-                for pre in ctx.prePasses {
-                    self.encodePass(pre.plan, into: pre.target, commandBuffer: commandBuffer, shared: shared)
-                }
-                self.encodePass(directPlan, into: outTex, commandBuffer: commandBuffer, shared: shared)
-            }
+                retainedCVTextures: ctx.retainedCVTextures,
+                prePasses: ctx.prePasses,
+                finalPass: .standard(directPlan)
+            )
         }
 
         // Single-pass slide: render fromPlan, then shifted toPlan, then overlays all in 1 render pass!
@@ -3612,13 +3791,10 @@ private extension SceneRenderer {
                 presentationTime: presentationTime,
                 frameDuration: frameDuration,
                 sequence: sequence,
-                retainedCVTextures: ctx.retainedCVTextures
-            ) { commandBuffer, outTex in
-                for pre in ctx.prePasses {
-                    self.encodePass(pre.plan, into: pre.target, commandBuffer: commandBuffer, shared: shared)
-                }
-                self.encodePass(combinedPlan, into: outTex, commandBuffer: commandBuffer, shared: shared)
-            }
+                retainedCVTextures: ctx.retainedCVTextures,
+                prePasses: ctx.prePasses,
+                finalPass: .standard(combinedPlan)
+            )
         }
 
         // Two-pass wipe: render toPlan -> texB, then fromPlan + soft-clipped wipe quad + overlays -> outTex (zero texA!).
@@ -3634,15 +3810,12 @@ private extension SceneRenderer {
                     presentationTime: presentationTime,
                     frameDuration: frameDuration,
                     sequence: sequence,
-                    retainedCVTextures: ctx.retainedCVTextures
-                ) { commandBuffer, outTex in
-                    for pre in ctx.prePasses {
-                        self.encodePass(pre.plan, into: pre.target, commandBuffer: commandBuffer, shared: shared)
-                    }
-                    self.encodePass(directPlan, into: outTex, commandBuffer: commandBuffer, shared: shared)
-                }
+                    retainedCVTextures: ctx.retainedCVTextures,
+                    prePasses: ctx.prePasses,
+                    finalPass: .standard(directPlan)
+                )
             }
-            guard let (_, texB) = ensureTransitionTextures(width: outWidth, height: outHeight, shared: shared) else {
+            guard let (slot, _, texB) = acquireTransitionTextures(width: outWidth, height: outHeight, shared: shared) else {
                 return nil
             }
             let w = canvas.width, h = canvas.height, p = CGFloat(progress)
@@ -3680,6 +3853,8 @@ private extension SceneRenderer {
                 combinedPlan.ops.append(.texturedSimple(vp, fp, texB, true))
             }
             combinedPlan.ops.append(contentsOf: overlayOps)
+            var allPrePasses = ctx.prePasses
+            allPrePasses.append(MetalPrePass(target: texB, plan: toPlan))
             commitTimingState(ctx)
             return submitDirectMetal(
                 shared: shared,
@@ -3688,17 +3863,14 @@ private extension SceneRenderer {
                 presentationTime: presentationTime,
                 frameDuration: frameDuration,
                 sequence: sequence,
-                retainedCVTextures: ctx.retainedCVTextures
-            ) { commandBuffer, outTex in
-                for pre in ctx.prePasses {
-                    self.encodePass(pre.plan, into: pre.target, commandBuffer: commandBuffer, shared: shared)
-                }
-                self.encodePass(toPlan, into: texB, commandBuffer: commandBuffer, shared: shared)
-                self.encodePass(combinedPlan, into: outTex, commandBuffer: commandBuffer, shared: shared)
-            }
+                retainedCVTextures: ctx.retainedCVTextures,
+                prePasses: allPrePasses,
+                finalPass: .standard(combinedPlan),
+                transitionSlot: slot
+            )
         }
 
-        guard let (texA, texB) = ensureTransitionTextures(width: outWidth, height: outHeight, shared: shared) else {
+        guard let (slot, texA, texB) = acquireTransitionTextures(width: outWidth, height: outHeight, shared: shared) else {
             return nil
         }
 
@@ -3714,35 +3886,19 @@ private extension SceneRenderer {
             presentationTime: presentationTime,
             frameDuration: frameDuration,
             sequence: sequence,
-            retainedCVTextures: ctx.retainedCVTextures
-        ) { commandBuffer, outTex in
-            for pre in ctx.prePasses {
-                self.encodePass(pre.plan, into: pre.target, commandBuffer: commandBuffer, shared: shared)
-            }
-            self.encodePass(fromPlan, into: texA, commandBuffer: commandBuffer, shared: shared)
-            self.encodePass(toPlan, into: texB, commandBuffer: commandBuffer, shared: shared)
-
-            let rpd = MTLRenderPassDescriptor()
-            let att = rpd.colorAttachments[0]!
-            att.texture = outTex
-            att.loadAction = .dontCare
-            att.storeAction = .store
-            guard let enc = commandBuffer.makeRenderCommandEncoder(descriptor: rpd) else { return }
-            enc.setFragmentSamplerState(shared.linearClampZero, index: 0)
-            enc.setRenderPipelineState(shared.psoTransitionOpaque)
-            var vp = fullVP
-            var fp = transParams
-            enc.setVertexBytes(&vp, length: MemoryLayout<MetalQuadVertexParams>.stride, index: 0)
-            enc.setFragmentBytes(&fp, length: MemoryLayout<MetalTransitionParams>.stride, index: 0)
-            enc.setFragmentTexture(texA, index: 0)
-            enc.setFragmentTexture(texB, index: 1)
-            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-
-            if !overlayOps.isEmpty {
-                self.encodeOps(overlayOps, encoder: enc, shared: shared, currentPipeline: shared.psoTransitionOpaque)
-            }
-            enc.endEncoding()
-        }
+            retainedCVTextures: ctx.retainedCVTextures,
+            prePasses: ctx.prePasses,
+            finalPass: .transition(
+                fromPlan: fromPlan,
+                toPlan: toPlan,
+                texA: texA,
+                texB: texB,
+                fullVP: fullVP,
+                transParams: transParams,
+                overlayOps: overlayOps
+            ),
+            transitionSlot: slot
+        )
     }
 
     func shiftVertexParams(_ vp: MetalQuadVertexParams, by delta: SIMD2<Float>) -> MetalQuadVertexParams {
@@ -3781,6 +3937,14 @@ private extension SceneRenderer {
                 ops.append(.solidRect(shiftVertexParams(vp, by: delta), fp))
             case .gradient(let vp, let fp, _):
                 ops.append(.gradient(shiftVertexParams(vp, by: delta), fp, true))
+            case .texturedOpaque(let vp, let tex):
+                let fp = MetalTexturedSimpleParams(
+                    tintPremul: SIMD4<Float>(1, 1, 1, 1),
+                    clipMin: SIMD2<Float>(-1e9, -1e9),
+                    clipMax: SIMD2<Float>(1e9, 1e9),
+                    flags: 0
+                )
+                ops.append(.texturedSimple(shiftVertexParams(vp, by: delta), fp, tex, true))
             case .texturedSimple(let vp, var fp, let tex, _):
                 if fp.clipMin.x > -1e8 { fp.clipMin += delta }
                 if fp.clipMax.x < 1e8 { fp.clipMax += delta }
@@ -3842,10 +4006,19 @@ private extension SceneRenderer {
         )
     }
 
-    func ensureTransitionTextures(width: Int, height: Int, shared: DirectMetalShared) -> (MTLTexture, MTLTexture)? {
-        if let a = transitionTexA, let b = transitionTexB,
-           transitionTexWidth == width, transitionTexHeight == height {
-            return (a, b)
+    func acquireTransitionTextures(width: Int, height: Int, shared: DirectMetalShared) -> (slot: Int, texA: MTLTexture, texB: MTLTexture)? {
+        let slot = nextTransitionSlot
+        nextTransitionSlot ^= 1
+        // Guarantee any prior deferred render using this transition slot has
+        // finished before we queue a new render referencing the same textures.
+        if let prevFence = transitionSlotFences[slot] {
+            prevFence.wait()
+            transitionSlotFences[slot] = nil
+        }
+        if let (a, b) = transitionTexPairs[slot],
+           transitionTexWidths[slot] == width,
+           transitionTexHeights[slot] == height {
+            return (slot, a, b)
         }
         let desc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
@@ -3853,11 +4026,10 @@ private extension SceneRenderer {
         desc.storageMode = .private
         guard let a = shared.device.makeTexture(descriptor: desc),
               let b = shared.device.makeTexture(descriptor: desc) else { return nil }
-        transitionTexA = a
-        transitionTexB = b
-        transitionTexWidth = width
-        transitionTexHeight = height
-        return (a, b)
+        transitionTexPairs[slot] = (a, b)
+        transitionTexWidths[slot] = width
+        transitionTexHeights[slot] = height
+        return (slot, a, b)
     }
 
     func submitDirectMetal(shared: DirectMetalShared,
@@ -3867,8 +4039,10 @@ private extension SceneRenderer {
                            frameDuration: CMTime,
                            sequence: Int64,
                            retainedCVTextures: [CVMetalTexture],
-                           encode: (MTLCommandBuffer, MTLTexture) -> Void) -> CompositedFrame? {
-        // Cap in-flight GPU submissions to 2 so pool capacity (4) stays healthy.
+                           prePasses: [MetalPrePass],
+                           finalPass: MetalFinalPass,
+                           transitionSlot: Int? = nil) -> CompositedFrame? {
+        // Cap in-flight deferred/active frames to 2 so source pool capacity (4) stays healthy.
         while inFlightFences.count >= 2 {
             inFlightFences.removeFirst().wait()
         }
@@ -3878,46 +4052,93 @@ private extension SceneRenderer {
 
         var outCVTex: CVMetalTexture?
         let status = CVMetalTextureCacheCreateTextureFromImage(
-            kCFAllocatorDefault, cache, outBuffer, nil,
+            kCFAllocatorDefault, cache, outBuffer, Self.renderTargetTextureAttrs.value,
             .bgra8Unorm, outWidth, outHeight, 0, &outCVTex)
         guard status == kCVReturnSuccess, let outCVTex,
               let outTex = CVMetalTextureGetTexture(outCVTex) else { return nil }
 
-        CVBufferSetAttachment(outBuffer, kCVImageBufferCGColorSpaceKey, workingColorSpace, .shouldPropagate)
-
-        guard let commandBuffer = shared.commandQueue.makeCommandBuffer() else { return nil }
-        encode(commandBuffer, outTex)
+        // Leave kCVImageBufferCGColorSpaceKey unset (matching baseline CIContext
+        // with .workingColorSpace: NSNull()) to avoid per-frame IOSurface Mach traps.
 
         var allRetained = retainedCVTextures
         allRetained.append(outCVTex)
         let retainedBox = RetainedCVTextures(allRetained)
 
-        let sendableCB = SendableCommandBuffer(commandBuffer)
-        let fence = FrameGPUFence(gpuCommandQueue: shared.commandQueue) {
-            sendableCB.buffer.waitUntilCompleted()
-        }
-
         completedRenderCount += 1
-        let sampleToken: SampledCommandBuffer?
-        if metricsBox.backend != "unavailable", completedRenderCount % 30 == 1 {
-            let token = SampledCommandBuffer(commandBuffer: commandBuffer, metricsBox: metricsBox)
-            pendingSampledCBs.append(token)
-            if pendingSampledCBs.count > 8 {
-                pendingSampledCBs.removeAll { $0.isRecorded }
-            }
-            sampleToken = token
+        let shouldSampleMetrics = metricsBox.backend != "unavailable" && (completedRenderCount % 30 == 1)
+        let metricsBoxRef = metricsBox
+
+        let activeRowBytes = outWidth * 4
+        let sourceSurfaceID: IOSurfaceID?
+        if let outSurf = CVPixelBufferGetIOSurface(outBuffer)?.takeUnretainedValue(),
+           CVPixelBufferGetBytesPerRow(outBuffer) == activeRowBytes,
+           IOSurfaceGetBytesPerRow(outSurf) == activeRowBytes {
+            sourceSurfaceID = IOSurfaceGetID(outSurf)
         } else {
-            sampleToken = nil
+            sourceSurfaceID = nil
         }
 
-        commandBuffer.addCompletedHandler { completedCB in
-            fence.markCompleted()
-            sampleToken?.recordIfNeeded(from: completedCB)
-            _ = retainedBox
+        let sendableOutBuffer = SendablePixelBuffer(outBuffer)
+        let sendableOutTex = SendableMTLTexture(outTex)
+        let deviceRegistryID = shared.device.registryID
+
+        let deferredCopyClosure: (@Sendable (_ outputs: [CVPixelBuffer], _ duringWait: () -> Void) -> Bool)?
+        if shared.supportsMRTFanout, let sourceSurfaceID {
+            deferredCopyClosure = { outputs, duringWait in
+                guard let wrapped = FrameDeliveryConverter.wrapDeferredRenderTargets(
+                    outputs,
+                    width: outWidth,
+                    height: outHeight,
+                    sourceBuffer: sendableOutBuffer.buffer,
+                    sourceSurfaceID: sourceSurfaceID,
+                    deviceRegistryID: deviceRegistryID
+                ) else {
+                    return false
+                }
+                return withExtendedLifetime((retainedBox, sendableOutTex, wrapped.cvTextures, wrapped.textures, prePasses, finalPass)) {
+                    Self.executeMetalFrame(
+                        shared: shared,
+                        prePasses: prePasses,
+                        finalPass: finalPass,
+                        outTex: sendableOutTex.texture,
+                        extraTargets: wrapped.textures,
+                        duringWait: duringWait,
+                        shouldSampleMetrics: shouldSampleMetrics,
+                        metricsBox: metricsBoxRef
+                    )
+                }
+            }
+        } else {
+            deferredCopyClosure = nil
         }
 
-        commandBuffer.commit()
+        let fence = FrameGPUFence(
+            gpuCommandQueue: shared.commandQueue,
+            deferredMaxTargets: deferredCopyClosure != nil ? 3 : 0,
+            deferredCopy: deferredCopyClosure
+        ) {
+            _ = withExtendedLifetime((retainedBox, sendableOutTex, prePasses, finalPass)) {
+                Self.executeMetalFrame(
+                    shared: shared,
+                    prePasses: prePasses,
+                    finalPass: finalPass,
+                    outTex: sendableOutTex.texture,
+                    extraTargets: [],
+                    duringWait: {},
+                    shouldSampleMetrics: shouldSampleMetrics,
+                    metricsBox: metricsBoxRef
+                )
+            }
+        }
+
         inFlightFences.append(fence)
+        if shouldSampleMetrics {
+            pendingSampledFences.removeAll { $0.isCompleted }
+            pendingSampledFences.append(fence)
+        }
+        if let slot = transitionSlot {
+            transitionSlotFences[slot] = fence
+        }
 
         metalFrameCounter += 1
         if metalFrameCounter % 120 == 0 {
@@ -3942,44 +4163,156 @@ private extension SceneRenderer {
 
     // MARK: Pass encoding
 
-    func encodePass(_ plan: MetalPassPlan,
-                    into target: MTLTexture,
-                    commandBuffer: MTLCommandBuffer,
-                    shared: DirectMetalShared) {
-        let rpd = MTLRenderPassDescriptor()
-        let att = rpd.colorAttachments[0]!
-        att.texture = target
-        if let clear = plan.clearColor {
-            att.loadAction = .clear
-            att.clearColor = clear
-        } else {
-            att.loadAction = .dontCare
+    private static func executeMetalFrame(
+        shared: DirectMetalShared,
+        prePasses: [MetalPrePass],
+        finalPass: MetalFinalPass,
+        outTex: MTLTexture,
+        extraTargets: [MTLTexture],
+        duringWait: () -> Void,
+        shouldSampleMetrics: Bool,
+        metricsBox: MetricsBox
+    ) -> Bool {
+        let totalTargets = 1 + extraTargets.count
+        guard let psoSet = shared.pipelineSet(for: totalTargets),
+              let commandBuffer = shared.commandQueue.makeCommandBufferWithUnretainedReferences()
+                ?? shared.commandQueue.makeCommandBuffer() else {
+            return false
         }
-        att.storeAction = .store
+
+        for pre in prePasses {
+            encodePass(pre.plan, into: pre.target, extraTargets: [],
+                       psoSet: shared.singleTargetPipelines,
+                       commandBuffer: commandBuffer, shared: shared)
+        }
+
+        switch finalPass {
+        case .standard(let plan):
+            encodePass(plan, into: outTex, extraTargets: extraTargets,
+                       psoSet: psoSet, commandBuffer: commandBuffer, shared: shared)
+        case .transition(let fromPlan, let toPlan, let texA, let texB, let fullVP, let transParams, let overlayOps):
+            encodePass(fromPlan, into: texA, extraTargets: [],
+                       psoSet: shared.singleTargetPipelines,
+                       commandBuffer: commandBuffer, shared: shared)
+            encodePass(toPlan, into: texB, extraTargets: [],
+                       psoSet: shared.singleTargetPipelines,
+                       commandBuffer: commandBuffer, shared: shared)
+            encodeTransitionPass(
+                texA: texA, texB: texB, fullVP: fullVP, transParams: transParams, overlayOps: overlayOps,
+                into: outTex, extraTargets: extraTargets, psoSet: psoSet,
+                commandBuffer: commandBuffer, shared: shared
+            )
+        }
+
+        commandBuffer.commit()
+        duringWait()
+        commandBuffer.waitUntilCompleted()
+
+        if shouldSampleMetrics {
+            let dt = commandBuffer.gpuEndTime - commandBuffer.gpuStartTime
+            metricsBox.record(seconds: dt)
+        }
+
+        return commandBuffer.status == .completed
+    }
+
+    private static func encodePass(_ plan: MetalPassPlan,
+                                   into target: MTLTexture,
+                                   extraTargets: [MTLTexture],
+                                   psoSet: DirectMetalShared.PipelineSet,
+                                   commandBuffer: MTLCommandBuffer,
+                                   shared: DirectMetalShared) {
+        let rpd = MTLRenderPassDescriptor()
+        let att0 = rpd.colorAttachments[0]!
+        att0.texture = target
+        if let clear = plan.clearColor {
+            att0.loadAction = .clear
+            att0.clearColor = clear
+        } else {
+            att0.loadAction = .dontCare
+        }
+        att0.storeAction = .store
+
+        for i in 0..<extraTargets.count {
+            let att = rpd.colorAttachments[i + 1]!
+            att.texture = extraTargets[i]
+            att.loadAction = .dontCare
+            att.storeAction = .store
+        }
+
         guard let enc = commandBuffer.makeRenderCommandEncoder(descriptor: rpd) else { return }
         enc.setFragmentSamplerState(shared.linearClampZero, index: 0)
-        encodeOps(plan.ops, encoder: enc, shared: shared, currentPipeline: nil)
+        encodeOps(plan.ops, encoder: enc, psoSet: psoSet, currentPipeline: nil)
+
+        if !extraTargets.isEmpty, let fanoutPSO = psoSet.tileFanout {
+            enc.setRenderPipelineState(fanoutPSO)
+            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        }
         enc.endEncoding()
     }
 
-    func encodeOps(_ ops: [MetalDrawOp],
-                   encoder enc: MTLRenderCommandEncoder,
-                   shared: DirectMetalShared,
-                   currentPipeline initialPipeline: MTLRenderPipelineState?) {
+    private static func encodeTransitionPass(texA: MTLTexture,
+                                             texB: MTLTexture,
+                                             fullVP: MetalQuadVertexParams,
+                                             transParams: MetalTransitionParams,
+                                             overlayOps: [MetalDrawOp],
+                                             into target: MTLTexture,
+                                             extraTargets: [MTLTexture],
+                                             psoSet: DirectMetalShared.PipelineSet,
+                                             commandBuffer: MTLCommandBuffer,
+                                             shared: DirectMetalShared) {
+        let rpd = MTLRenderPassDescriptor()
+        let att0 = rpd.colorAttachments[0]!
+        att0.texture = target
+        att0.loadAction = .dontCare
+        att0.storeAction = .store
+
+        for i in 0..<extraTargets.count {
+            let att = rpd.colorAttachments[i + 1]!
+            att.texture = extraTargets[i]
+            att.loadAction = .dontCare
+            att.storeAction = .store
+        }
+
+        guard let enc = commandBuffer.makeRenderCommandEncoder(descriptor: rpd) else { return }
+        enc.setFragmentSamplerState(shared.linearClampZero, index: 0)
+        enc.setRenderPipelineState(psoSet.transitionOpaque)
+        var vp = fullVP
+        var fp = transParams
+        enc.setVertexBytes(&vp, length: MemoryLayout<MetalQuadVertexParams>.stride, index: 0)
+        enc.setFragmentBytes(&fp, length: MemoryLayout<MetalTransitionParams>.stride, index: 0)
+        enc.setFragmentTexture(texA, index: 0)
+        enc.setFragmentTexture(texB, index: 1)
+        enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+
+        if !overlayOps.isEmpty {
+            encodeOps(overlayOps, encoder: enc, psoSet: psoSet, currentPipeline: psoSet.transitionOpaque)
+        }
+        if !extraTargets.isEmpty, let fanoutPSO = psoSet.tileFanout {
+            enc.setRenderPipelineState(fanoutPSO)
+            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        }
+        enc.endEncoding()
+    }
+
+    private static func encodeOps(_ ops: [MetalDrawOp],
+                                  encoder enc: MTLRenderCommandEncoder,
+                                  psoSet: DirectMetalShared.PipelineSet,
+                                  currentPipeline initialPipeline: MTLRenderPipelineState?) {
         var currentPipeline = initialPipeline
         for op in ops {
             switch op {
             case .solidRect(var vp, var fp):
-                if currentPipeline !== shared.psoSolidRectBlend {
-                    enc.setRenderPipelineState(shared.psoSolidRectBlend)
-                    currentPipeline = shared.psoSolidRectBlend
+                if currentPipeline !== psoSet.solidRectBlend {
+                    enc.setRenderPipelineState(psoSet.solidRectBlend)
+                    currentPipeline = psoSet.solidRectBlend
                 }
                 enc.setVertexBytes(&vp, length: MemoryLayout<MetalQuadVertexParams>.stride, index: 0)
                 enc.setFragmentBytes(&fp, length: MemoryLayout<MetalSolidRectParams>.stride, index: 0)
                 enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
 
             case .gradient(var vp, var fp, let blend):
-                let pso = blend ? shared.psoGradientBlend : shared.psoGradientOpaque
+                let pso = blend ? psoSet.gradientBlend : psoSet.gradientOpaque
                 if currentPipeline !== pso {
                     enc.setRenderPipelineState(pso)
                     currentPipeline = pso
@@ -3988,8 +4321,17 @@ private extension SceneRenderer {
                 enc.setFragmentBytes(&fp, length: MemoryLayout<MetalGradientParams>.stride, index: 0)
                 enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
 
+            case .texturedOpaque(var vp, let tex):
+                if currentPipeline !== psoSet.texturedOpaque {
+                    enc.setRenderPipelineState(psoSet.texturedOpaque)
+                    currentPipeline = psoSet.texturedOpaque
+                }
+                enc.setVertexBytes(&vp, length: MemoryLayout<MetalQuadVertexParams>.stride, index: 0)
+                enc.setFragmentTexture(tex, index: 0)
+                enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+
             case .texturedSimple(var vp, var fp, let tex, let blend):
-                let pso = blend ? shared.psoTexturedSimpleBlend : shared.psoTexturedSimpleOpaque
+                let pso = blend ? psoSet.texturedSimpleBlend : psoSet.texturedSimpleOpaque
                 if currentPipeline !== pso {
                     enc.setRenderPipelineState(pso)
                     currentPipeline = pso
@@ -4000,9 +4342,9 @@ private extension SceneRenderer {
                 enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
 
             case .texturedStyled(var vp, var fp, let tex, let borderTex, let maskTex):
-                if currentPipeline !== shared.psoTexturedStyledBlend {
-                    enc.setRenderPipelineState(shared.psoTexturedStyledBlend)
-                    currentPipeline = shared.psoTexturedStyledBlend
+                if currentPipeline !== psoSet.texturedStyledBlend {
+                    enc.setRenderPipelineState(psoSet.texturedStyledBlend)
+                    currentPipeline = psoSet.texturedStyledBlend
                 }
                 enc.setVertexBytes(&vp, length: MemoryLayout<MetalQuadVertexParams>.stride, index: 0)
                 enc.setFragmentBytes(&fp, length: MemoryLayout<MetalTexturedStyledParams>.stride, index: 0)
@@ -4063,13 +4405,7 @@ private extension SceneRenderer {
                     imgSize: CGSize(width: imgW, height: imgH),
                     mirrored: false
                 )
-                let fp = MetalTexturedSimpleParams(
-                    tintPremul: SIMD4<Float>(1, 1, 1, 1),
-                    clipMin: SIMD2<Float>(-1e9, -1e9),
-                    clipMax: SIMD2<Float>(1e9, 1e9),
-                    flags: 0
-                )
-                plan.ops.append(.texturedSimple(vp, fp, tex, false))
+                plan.ops.append(.texturedOpaque(vp, tex))
             } else {
                 plan.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
             }
@@ -4107,6 +4443,16 @@ private extension SceneRenderer {
                 into: &plan.ops,
                 ctx: &ctx
             ) else { return nil }
+        }
+
+        // When Layer 0 covers the entire canvas opaquely with zero rotation,
+        // skip the redundant tile clear so Apple Silicon TBDR uses loadAction = .dontCare.
+        if plan.clearColor != nil,
+           case .texturedOpaque(let vp, _) = plan.ops.first,
+           vp.quadOrigin.x == 0, vp.quadOrigin.y == 0,
+           vp.quadSize.x == Float(canvas.width), vp.quadSize.y == Float(canvas.height),
+           vp.rotCosSin.x == 1, vp.rotCosSin.y == 0 {
+            plan.clearColor = nil
         }
 
         return plan
@@ -4340,6 +4686,7 @@ private extension SceneRenderer {
             translationOffset: .zero,
             shadowContentID: shadowContentID,
             shadowSourceCI: nil,
+            isOpaqueSource: isOpaqueForShadow,
             into: &ops,
             ctx: &ctx
         )
@@ -4982,6 +5329,7 @@ private extension SceneRenderer {
             if let cached = nestedMetalCache[key] {
                 tex = cached
             } else {
+                let prePassStart = ctx.prePasses.count
                 guard let childPlan = buildScenePlan(
                     nested,
                     background: nested.background,
@@ -5001,12 +5349,28 @@ private extension SceneRenderer {
                 desc.usage = [.renderTarget, .shaderRead]
                 desc.storageMode = .private
                 guard let created = ctx.shared.device.makeTexture(descriptor: desc) else { return false }
-                ctx.prePasses.append(MetalPrePass(target: created, plan: childPlan))
-                if titleFonts.registryGeneration() == fontGeneration {
+                if titleFonts.registryGeneration() == fontGeneration,
+                   let populateCB = ctx.shared.commandQueue.makeCommandBuffer() {
+                    // Populate static cached nested texture immediately on the shared FIFO
+                    // queue so subsequent frames can safely sample it even if this frame's
+                    // deferred render is dropped or executed after another frame.
+                    for idx in prePassStart..<ctx.prePasses.count {
+                        let pre = ctx.prePasses[idx]
+                        Self.encodePass(pre.plan, into: pre.target, extraTargets: [],
+                                        psoSet: ctx.shared.singleTargetPipelines,
+                                        commandBuffer: populateCB, shared: ctx.shared)
+                    }
+                    ctx.prePasses.removeSubrange(prePassStart..<ctx.prePasses.count)
+                    Self.encodePass(childPlan, into: created, extraTargets: [],
+                                    psoSet: ctx.shared.singleTargetPipelines,
+                                    commandBuffer: populateCB, shared: ctx.shared)
+                    populateCB.commit()
                     if nestedMetalCache.count >= generatedCacheLimit {
                         nestedMetalCache.removeAll(keepingCapacity: true)
                     }
                     nestedMetalCache[key] = created
+                } else {
+                    ctx.prePasses.append(MetalPrePass(target: created, plan: childPlan))
                 }
                 tex = created
             }
@@ -5076,6 +5440,7 @@ private extension SceneRenderer {
                                  translationOffset: CGVector,
                                  shadowContentID: String?,
                                  shadowSourceCI: (() -> CIImage?)?,
+                                 isOpaqueSource: Bool = false,
                                  into ops: inout [MetalDrawOp],
                                  ctx: inout PlanBuildContext) -> Bool {
         let style = layer.style
@@ -5166,6 +5531,15 @@ private extension SceneRenderer {
                 mirrored: mirrored
             )
             let a = Float(totalOpacity)
+            if isOpaqueSource,
+               isExactCanvasMatch,
+               a >= 0.9999,
+               !useMip1,
+               tex.width == Int(canvas.width),
+               tex.height == Int(canvas.height) {
+                ops.append(.texturedOpaque(vp, tex))
+                return true
+            }
             let fp = MetalTexturedSimpleParams(
                 tintPremul: SIMD4<Float>(a, a, a, a),
                 clipMin: SIMD2<Float>(-1e9, -1e9),

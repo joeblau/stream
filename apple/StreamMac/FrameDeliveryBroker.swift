@@ -5,20 +5,36 @@ import CoreVideo
 import StreamCore
 import os.lock
 
-/// Lightweight one-shot completion fence for asynchronously submitted GPU
-/// renders. Waiting blocks until the GPU has finished writing the output
-/// pixel buffer, then clears the retained closure so subsequent accesses
-/// return immediately without touching Metal.
+/// Lightweight one-shot completion fence for asynchronously submitted or
+/// deferred single-pass MRT GPU renders. Waiting blocks until the GPU has
+/// finished writing the output pixel buffer, then clears all retained closures
+/// so subsequent accesses return immediately without touching Metal.
 final class FrameGPUFence: @unchecked Sendable {
-    let gpuCommandQueue: AnyObject?
-    private let lock: UnsafeMutablePointer<os_unfair_lock_s>
-    private var waiter: (@Sendable () -> Void)?
+    private enum State {
+        case pending
+        case inProgress
+        case completed
+    }
 
-    init(gpuCommandQueue: AnyObject? = nil, _ wait: @escaping @Sendable () -> Void) {
+    let gpuCommandQueue: AnyObject?
+    private let deferredMaxTargets: Int
+    private let lock: UnsafeMutablePointer<os_unfair_lock_s>
+    private var state: State = .pending
+    private var waiter: (@Sendable () -> Void)?
+    private var deferredCopy: (@Sendable (_ outputs: [CVPixelBuffer], _ duringWait: () -> Void) -> Bool)?
+    private var waitSem: DispatchSemaphore?
+    private var waitingThreads: Int = 0
+
+    init(gpuCommandQueue: AnyObject? = nil,
+         deferredMaxTargets: Int = 0,
+         deferredCopy: (@Sendable (_ outputs: [CVPixelBuffer], _ duringWait: () -> Void) -> Bool)? = nil,
+         _ wait: @escaping @Sendable () -> Void) {
         self.gpuCommandQueue = gpuCommandQueue
+        self.deferredMaxTargets = deferredMaxTargets
         self.lock = .allocate(capacity: 1)
         self.lock.initialize(to: os_unfair_lock_s())
         self.waiter = wait
+        self.deferredCopy = deferredCopy
     }
 
     deinit {
@@ -26,25 +42,136 @@ final class FrameGPUFence: @unchecked Sendable {
         lock.deallocate()
     }
 
+    /// `true` when this fence represents a deferred render that has not been
+    /// submitted to Metal until either `tryExecuteCopy` or `wait()` runs.
+    var isDeferred: Bool {
+        deferredMaxTargets > 0
+    }
+
+    var isCompleted: Bool {
+        os_unfair_lock_lock(lock)
+        let done = state == .completed
+        os_unfair_lock_unlock(lock)
+        return done
+    }
+
     func markCompleted() {
         os_unfair_lock_lock(lock)
-        let old = waiter
+        // Never silently drop an unexecuted deferred render.
+        guard deferredCopy == nil || state != .pending else {
+            os_unfair_lock_unlock(lock)
+            return
+        }
+        state = .completed
+        let oldWaiter = waiter
+        let oldDeferred = deferredCopy
         waiter = nil
+        deferredCopy = nil
+        let sem = waitSem
+        let wakeCount = waitingThreads
+        waitingThreads = 0
         os_unfair_lock_unlock(lock)
-        _ = old
+        if let sem, wakeCount > 0 {
+            for _ in 0..<wakeCount { sem.signal() }
+        }
+        _ = oldWaiter
+        _ = oldDeferred
+    }
+
+    /// Attempts to execute a deferred single-pass MRT render directly into the
+    /// source output buffer AND `outputs[0..<K]` in one GPU command buffer.
+    /// Returns `true` iff the deferred MRT render ran and completed (and ran
+    /// `duringWait` between `commit()` and `waitUntilCompleted()`).
+    func tryExecuteCopy(into outputs: [CVPixelBuffer], duringWait: () -> Void) -> Bool {
+        guard !outputs.isEmpty else { return false }
+        os_unfair_lock_lock(lock)
+        guard state == .pending,
+              outputs.count <= deferredMaxTargets,
+              let copyFn = deferredCopy else {
+            os_unfair_lock_unlock(lock)
+            return false
+        }
+        state = .inProgress
+        os_unfair_lock_unlock(lock)
+
+        let succeeded = copyFn(outputs, duringWait)
+
+        os_unfair_lock_lock(lock)
+        var oldWaiter: (@Sendable () -> Void)?
+        var oldDeferred: (@Sendable (_ outputs: [CVPixelBuffer], _ duringWait: () -> Void) -> Bool)?
+        if succeeded {
+            state = .completed
+            oldWaiter = waiter
+            oldDeferred = deferredCopy
+            waiter = nil
+            deferredCopy = nil
+        } else {
+            state = .pending
+        }
+        let sem = waitSem
+        let wakeCount = waitingThreads
+        waitingThreads = 0
+        os_unfair_lock_unlock(lock)
+        if let sem, wakeCount > 0 {
+            for _ in 0..<wakeCount { sem.signal() }
+        }
+        _ = oldWaiter
+        _ = oldDeferred
+        return succeeded
+    }
+
+    func tryExecuteCopy(into output: CVPixelBuffer, duringWait: () -> Void) -> Bool {
+        tryExecuteCopy(into: [output], duringWait: duringWait)
     }
 
     func wait() {
-        os_unfair_lock_lock(lock)
-        let pending = waiter
-        os_unfair_lock_unlock(lock)
-        guard let pending else { return }
-        pending()
-        os_unfair_lock_lock(lock)
-        let old = waiter
-        waiter = nil
-        os_unfair_lock_unlock(lock)
-        _ = old
+        while true {
+            os_unfair_lock_lock(lock)
+            switch state {
+            case .completed:
+                os_unfair_lock_unlock(lock)
+                return
+            case .inProgress:
+                let sem: DispatchSemaphore
+                if let existing = waitSem {
+                    sem = existing
+                } else {
+                    sem = DispatchSemaphore(value: 0)
+                    waitSem = sem
+                }
+                waitingThreads += 1
+                os_unfair_lock_unlock(lock)
+                sem.wait()
+                continue
+            case .pending:
+                guard let pending = waiter else {
+                    state = .completed
+                    os_unfair_lock_unlock(lock)
+                    return
+                }
+                state = .inProgress
+                os_unfair_lock_unlock(lock)
+
+                pending()
+
+                os_unfair_lock_lock(lock)
+                state = .completed
+                let oldWaiter = waiter
+                let oldDeferred = deferredCopy
+                waiter = nil
+                deferredCopy = nil
+                let sem = waitSem
+                let wakeCount = waitingThreads
+                waitingThreads = 0
+                os_unfair_lock_unlock(lock)
+                if let sem, wakeCount > 0 {
+                    for _ in 0..<wakeCount { sem.signal() }
+                }
+                _ = oldWaiter
+                _ = oldDeferred
+                return
+            }
+        }
     }
 }
 
@@ -307,7 +434,7 @@ final class FrameDeliveryBroker: @unchecked Sendable {
         }
     }
     private let lock = NSLock()
-    private let worker = DispatchQueue(label: "com.joeblau.Stream.frame-transfer", qos: .userInitiated)
+    private let worker = DispatchQueue(label: "com.joeblau.Stream.frame-transfer", qos: .userInteractive)
     private let converter = FrameDeliveryConverter()
     private var ring: [Publication] = []
     private var publicationEpoch = UUID()
@@ -778,7 +905,7 @@ private final class FrameMailbox: @unchecked Sendable {
     }
     init(capacity: Int, token: UUID, sink: @escaping FrameDeliverySink) {
         self.capacity = max(1, min(2, capacity)); self.sink = sink
-        queue = DispatchQueue(label: "com.joeblau.StreamMac.engine.sink.\(token.uuidString)", qos: .userInitiated)
+        queue = DispatchQueue(label: "com.joeblau.StreamMac.engine.sink.\(token.uuidString)", qos: .userInteractive)
     }
     func post(_ frame: CompositedFrame) {
         os_unfair_lock_lock(&lock)
