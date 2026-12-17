@@ -2546,11 +2546,17 @@ private extension SceneRenderer {
     }
 
     private static let shaderReadTextureAttrs = SendableCFDictionary(
-        value: [kCVMetalTextureUsage as String: MTLTextureUsage.shaderRead.rawValue] as CFDictionary
+        value: NSDictionary(
+            object: NSNumber(value: MTLTextureUsage.shaderRead.rawValue),
+            forKey: kCVMetalTextureUsage as NSString
+        ) as CFDictionary
     )
 
     private static let renderTargetTextureAttrs = SendableCFDictionary(
-        value: [kCVMetalTextureUsage as String: (MTLTextureUsage.renderTarget.rawValue | MTLTextureUsage.shaderRead.rawValue)] as CFDictionary
+        value: NSDictionary(
+            object: NSNumber(value: MTLTextureUsage.renderTarget.rawValue | MTLTextureUsage.shaderRead.rawValue),
+            forKey: kCVMetalTextureUsage as NSString
+        ) as CFDictionary
     )
 
     final class SendablePixelBuffer: @unchecked Sendable {
@@ -2578,11 +2584,13 @@ private extension SceneRenderer {
             let gradientOpaque: MTLRenderPipelineState
             let gradientBlend: MTLRenderPipelineState
             let texturedOpaque: MTLRenderPipelineState
-            let texturedSimpleOpaque: MTLRenderPipelineState
-            let texturedSimpleBlend: MTLRenderPipelineState
+            let texturedUnclippedOpaque: MTLRenderPipelineState
+            let texturedUnclippedBlend: MTLRenderPipelineState
+            let texturedClippedOpaque: MTLRenderPipelineState
+            let texturedClippedBlend: MTLRenderPipelineState
             let texturedStyledBlend: MTLRenderPipelineState
             let transitionOpaque: MTLRenderPipelineState
-            let tileFanout: MTLRenderPipelineState?
+            let tileResolve: MTLRenderPipelineState?
         }
 
         let device: MTLDevice
@@ -2590,20 +2598,30 @@ private extension SceneRenderer {
         let linearClampZero: MTLSamplerState
         let dummyTransparent: MTLTexture
         let dummyWhite: MTLTexture
+        let sharedEvent: MTLSharedEvent?
+        let reusableRPD = MTLRenderPassDescriptor()
+        let useFP32Tile: Bool
+        let useFP32Intermediate: Bool
         let supportsMRTFanout: Bool
         let singleTargetPipelines: PipelineSet
+        let fp32DirectPipelines: PipelineSet?
 
         private let vertQuad: MTLFunction
         private let vertFullscreenTri: MTLFunction
         private let fragSolidRect: MTLFunction
         private let fragGradient: MTLFunction
         private let fragTexturedOpaque: MTLFunction
-        private let fragTexturedSimple: MTLFunction
+        private let fragTexturedUnclipped: MTLFunction
+        private let fragTexturedClipped: MTLFunction
         private let fragTexturedStyled: MTLFunction
         private let fragTransition: MTLFunction
-        private let fragTileFanout: [MTLFunction?]
+        private let fragTileResolve: [MTLFunction?]
         private let psoLock: UnsafeMutablePointer<os_unfair_lock_s>
+        private let tileLock: UnsafeMutablePointer<os_unfair_lock_s>
+        private let submitLock: UnsafeMutablePointer<os_unfair_lock_s>
         private var mrtPipelines: [PipelineSet?]
+        private var memorylessTiles: [UInt64: MTLTexture] = [:]
+        private var sharedEventValue: UInt64 = 0
 
         private static let shaderSource: String = """
         #include <metal_stdlib>
@@ -2654,12 +2672,12 @@ private extension SceneRenderer {
             float _pad0;
         };
 
-        fragment half4 frag_solid_rect(QuadOut in [[stage_in]],
-                                       constant SolidRectParams &fp [[buffer(0)]]) {
+        fragment float4 frag_solid_rect(QuadOut in [[stage_in]],
+                                        constant SolidRectParams &fp [[buffer(0)]]) {
             float covX = clamp(min(in.localPos.x + 0.5f, fp.rectSize.x + 0.5f - in.localPos.x), 0.0f, 1.0f);
             float covY = clamp(min(in.localPos.y + 0.5f, fp.rectSize.y + 0.5f - in.localPos.y), 0.0f, 1.0f);
             float cov = covX * covY * fp.opacity;
-            return half4(fp.premulColor * cov);
+            return fp.premulColor * cov;
         }
 
         struct GradientParams {
@@ -2670,15 +2688,15 @@ private extension SceneRenderer {
             float _pad1;
         };
 
-        fragment half4 frag_gradient(QuadOut in [[stage_in]],
-                                     constant GradientParams &fp [[buffer(0)]]) {
+        fragment float4 frag_gradient(QuadOut in [[stage_in]],
+                                      constant GradientParams &fp [[buffer(0)]]) {
             float covX = clamp(min(in.localPos.x + 0.5f, fp.rectSize.x + 0.5f - in.localPos.x), 0.0f, 1.0f);
             float covY = clamp(min(in.localPos.y + 0.5f, fp.rectSize.y + 0.5f - in.localPos.y), 0.0f, 1.0f);
             float t = clamp((fp.rectSize.y - in.localPos.y) / fp.rectSize.y, 0.0f, 1.0f);
-            return half4(mix(fp.topPremul, fp.bottomPremul, t) * (covX * covY));
+            return mix(fp.topPremul, fp.bottomPremul, t) * (covX * covY);
         }
 
-        static inline half4 sample_mip1(texture2d<half> tex, sampler s, float2 uv) {
+        static inline float4 sample_mip1(texture2d<float> tex, sampler s, float2 uv) {
             float2 texSize = float2(float(tex.get_width()), float(tex.get_height()));
             float2 p1 = uv * (texSize * 0.5f);
             float2 f = p1 - 0.5f;
@@ -2687,13 +2705,13 @@ private extension SceneRenderer {
             float2 invSize = 1.0f / texSize;
             float2 u0 = (2.0f * base + 1.0f) * invSize;
             float2 u1 = (2.0f * (base + 1.0f) + 1.0f) * invSize;
-            half4 c00 = tex.sample(s, float2(u0.x, u0.y));
-            half4 c10 = tex.sample(s, float2(u1.x, u0.y));
-            half4 c01 = tex.sample(s, float2(u0.x, u1.y));
-            half4 c11 = tex.sample(s, float2(u1.x, u1.y));
-            half4 c0 = mix(c00, c10, half(w.x));
-            half4 c1 = mix(c01, c11, half(w.x));
-            return mix(c0, c1, half(w.y));
+            float4 c00 = tex.sample(s, float2(u0.x, u0.y));
+            float4 c10 = tex.sample(s, float2(u1.x, u0.y));
+            float4 c01 = tex.sample(s, float2(u0.x, u1.y));
+            float4 c11 = tex.sample(s, float2(u1.x, u1.y));
+            float4 c0 = mix(c00, c10, w.x);
+            float4 c1 = mix(c01, c11, w.x);
+            return mix(c0, c1, w.y);
         }
 
         struct FanoutVertOut {
@@ -2707,33 +2725,43 @@ private extension SceneRenderer {
             return out;
         }
 
-        fragment half4 frag_textured_opaque(QuadOut in [[stage_in]],
-                                            texture2d<half> tex [[texture(0)]],
-                                            sampler s [[sampler(0)]]) {
-            return tex.sample(s, in.uv);
+        fragment float4 frag_textured_opaque(QuadOut in [[stage_in]],
+                                             texture2d<float> tex [[texture(0)]],
+                                             sampler s [[sampler(0)]]) {
+            float4 c = tex.sample(s, in.uv);
+            return float4(c.rgb, 1.0f);
         }
 
-        struct Fanout1Out {
+        struct Resolve1Out {
             float4 c1 [[color(1)]];
         };
-        struct Fanout2Out {
+        struct Resolve2Out {
             float4 c1 [[color(1)]];
             float4 c2 [[color(2)]];
         };
-        struct Fanout3Out {
+        struct Resolve3Out {
             float4 c1 [[color(1)]];
             float4 c2 [[color(2)]];
             float4 c3 [[color(3)]];
         };
+        struct Resolve4Out {
+            float4 c1 [[color(1)]];
+            float4 c2 [[color(2)]];
+            float4 c3 [[color(3)]];
+            float4 c4 [[color(4)]];
+        };
 
-        fragment Fanout1Out frag_tile_fanout1(float4 src [[color(0)]]) {
+        fragment Resolve1Out frag_tile_resolve1(float4 src [[color(0)]]) {
             return { src };
         }
-        fragment Fanout2Out frag_tile_fanout2(float4 src [[color(0)]]) {
+        fragment Resolve2Out frag_tile_resolve2(float4 src [[color(0)]]) {
             return { src, src };
         }
-        fragment Fanout3Out frag_tile_fanout3(float4 src [[color(0)]]) {
+        fragment Resolve3Out frag_tile_resolve3(float4 src [[color(0)]]) {
             return { src, src, src };
+        }
+        fragment Resolve4Out frag_tile_resolve4(float4 src [[color(0)]]) {
+            return { src, src, src, src };
         }
 
         struct TexturedSimpleParams {
@@ -2746,27 +2774,38 @@ private extension SceneRenderer {
             uint _pad2;
         };
 
-        fragment half4 frag_textured_simple(QuadOut in [[stage_in]],
-                                            constant TexturedSimpleParams &fp [[buffer(0)]],
-                                            texture2d<half> tex [[texture(0)]],
-                                            sampler s [[sampler(0)]]) {
+        fragment float4 frag_textured_unclipped(QuadOut in [[stage_in]],
+                                                constant TexturedSimpleParams &fp [[buffer(0)]],
+                                                texture2d<float> tex [[texture(0)]],
+                                                sampler s [[sampler(0)]]) {
+            float4 c = ((fp.flags & 2u) != 0u) ? sample_mip1(tex, s, in.uv) : tex.sample(s, in.uv);
+            if ((fp.flags & 1u) != 0u) {
+                return fp.tintPremul * c.a;
+            }
+            return c * fp.tintPremul;
+        }
+
+        fragment float4 frag_textured_clipped(QuadOut in [[stage_in]],
+                                              constant TexturedSimpleParams &fp [[buffer(0)]],
+                                              texture2d<float> tex [[texture(0)]],
+                                              sampler s [[sampler(0)]]) {
             if ((fp.flags & 4u) != 0u) {
                 float covX = clamp(min(in.canvasPos.x - fp.clipMin.x + 0.5f, fp.clipMax.x - in.canvasPos.x + 0.5f), 0.0f, 1.0f);
                 float covY = clamp(min(in.canvasPos.y - fp.clipMin.y + 0.5f, fp.clipMax.y - in.canvasPos.y + 0.5f), 0.0f, 1.0f);
-                half cov = half(covX * covY);
-                if (cov <= 0.0h) discard_fragment();
-                half4 c = tex.sample(s, in.uv);
-                return c * (half4(fp.tintPremul) * cov);
+                float cov = covX * covY;
+                if (cov <= 0.0f) discard_fragment();
+                float4 c = tex.sample(s, in.uv);
+                return c * (fp.tintPremul * cov);
             }
             if (in.canvasPos.x < fp.clipMin.x || in.canvasPos.x > fp.clipMax.x ||
                 in.canvasPos.y < fp.clipMin.y || in.canvasPos.y > fp.clipMax.y) {
                 discard_fragment();
             }
-            half4 c = ((fp.flags & 2u) != 0u) ? sample_mip1(tex, s, in.uv) : tex.sample(s, in.uv);
+            float4 c = ((fp.flags & 2u) != 0u) ? sample_mip1(tex, s, in.uv) : tex.sample(s, in.uv);
             if ((fp.flags & 1u) != 0u) {
-                return half4(fp.tintPremul) * c.a;
+                return fp.tintPremul * c.a;
             }
-            return c * half4(fp.tintPremul);
+            return c * fp.tintPremul;
         }
 
         struct TexturedStyledParams {
@@ -2784,23 +2823,23 @@ private extension SceneRenderer {
             uint _pad2;
         };
 
-        fragment half4 frag_textured_styled(QuadOut in [[stage_in]],
-                                            constant TexturedStyledParams &fp [[buffer(0)]],
-                                            texture2d<half> tex [[texture(0)]],
-                                            texture2d<half> borderTex [[texture(1)]],
-                                            texture2d<half> maskTex [[texture(2)]],
-                                            sampler s [[sampler(0)]]) {
-            half4 src;
+        fragment float4 frag_textured_styled(QuadOut in [[stage_in]],
+                                             constant TexturedStyledParams &fp [[buffer(0)]],
+                                             texture2d<float> tex [[texture(0)]],
+                                             texture2d<float> borderTex [[texture(1)]],
+                                             texture2d<float> maskTex [[texture(2)]],
+                                             sampler s [[sampler(0)]]) {
+            float4 src;
             if ((fp.flags & 8u) != 0u) {
                 float covX = clamp(min(in.localPos.x + 0.5f, fp.rectSize.x + 0.5f - in.localPos.x), 0.0f, 1.0f);
                 float covY = clamp(min(in.localPos.y + 0.5f, fp.rectSize.y + 0.5f - in.localPos.y), 0.0f, 1.0f);
-                src = half4(fp.solidPremulColor * (covX * covY));
+                src = fp.solidPremulColor * (covX * covY);
             } else {
                 src = ((fp.flags & 32u) != 0u) ? sample_mip1(tex, s, in.uv) : tex.sample(s, in.uv);
                 if ((fp.flags & 1u) != 0u) {
                     float clipCovX = clamp(min(in.localPos.x + 0.5f, fp.rectSize.x + 0.5f - in.localPos.x), 0.0f, 1.0f);
                     float clipCovY = clamp(min(in.localPos.y + 0.5f, fp.rectSize.y + 0.5f - in.localPos.y), 0.0f, 1.0f);
-                    src *= half(clipCovX * clipCovY);
+                    src *= (clipCovX * clipCovY);
                 }
             }
 
@@ -2811,26 +2850,26 @@ private extension SceneRenderer {
                 float2 p = abs(in.localPos - center) - (halfSize - r);
                 float sd = length(max(p, float2(0.0f))) + min(max(p.x, p.y), 0.0f) - r;
                 float cornerAlpha = clamp(0.5f - sd, 0.0f, 1.0f);
-                src *= half(cornerAlpha);
+                src *= cornerAlpha;
             }
 
             if ((fp.flags & 2u) != 0u) {
                 float2 maskUV = float2(in.localPos.x / fp.maskSize.x, 1.0f - in.localPos.y / fp.maskSize.y);
-                half maskA = maskTex.sample(s, maskUV).a;
+                float maskA = maskTex.sample(s, maskUV).a;
                 src *= maskA;
             } else if ((fp.flags & 16u) != 0u) {
                 float mCovX = clamp(min(in.localPos.x + 0.5f, fp.maskSize.x + 0.5f - in.localPos.x), 0.0f, 1.0f);
                 float mCovY = clamp(min(in.localPos.y + 0.5f, fp.maskSize.y + 0.5f - in.localPos.y), 0.0f, 1.0f);
-                src *= half(mCovX * mCovY);
+                src *= (mCovX * mCovY);
             }
 
             if ((fp.flags & 4u) != 0u) {
                 float2 borderUV = float2(in.localPos.x / fp.borderSize.x, 1.0f - in.localPos.y / fp.borderSize.y);
-                half4 b = borderTex.sample(s, borderUV);
-                src = b + src * (1.0h - b.a);
+                float4 b = borderTex.sample(s, borderUV);
+                src = b + src * (1.0f - b.a);
             }
 
-            src *= half(fp.opacity);
+            src *= fp.opacity;
             return src;
         }
 
@@ -2846,40 +2885,40 @@ private extension SceneRenderer {
             uint _pad1;
         };
 
-        fragment half4 frag_transition(QuadOut in [[stage_in]],
-                                       constant TransitionParams &fp [[buffer(0)]],
-                                       texture2d<half> fromTex [[texture(0)]],
-                                       texture2d<half> toTex [[texture(1)]],
-                                       sampler s [[sampler(0)]]) {
+        fragment float4 frag_transition(QuadOut in [[stage_in]],
+                                        constant TransitionParams &fp [[buffer(0)]],
+                                        texture2d<float> fromTex [[texture(0)]],
+                                        texture2d<float> toTex [[texture(1)]],
+                                        sampler s [[sampler(0)]]) {
             if (fp.mode == 0u) {
-                float4 a = float4(fromTex.sample(s, in.uv));
-                float4 b = float4(toTex.sample(s, in.uv));
-                return half4(mix(a, b, fp.progress));
+                float4 a = fromTex.sample(s, in.uv);
+                float4 b = toTex.sample(s, in.uv);
+                return mix(a, b, fp.progress);
             } else if (fp.mode == 1u) {
                 float4 dip = fp.dipPremulColor;
                 if (fp.progress < 0.5f) {
-                    float4 a = float4(fromTex.sample(s, in.uv));
-                    return half4(mix(a, dip, fp.progress * 2.0f));
+                    float4 a = fromTex.sample(s, in.uv);
+                    return mix(a, dip, fp.progress * 2.0f);
                 } else {
-                    float4 b = float4(toTex.sample(s, in.uv));
-                    return half4(mix(dip, b, (fp.progress - 0.5f) * 2.0f));
+                    float4 b = toTex.sample(s, in.uv);
+                    return mix(dip, b, (fp.progress - 0.5f) * 2.0f);
                 }
             } else if (fp.mode == 2u) {
-                half4 a = fromTex.sample(s, in.uv);
+                float4 a = fromTex.sample(s, in.uv);
                 if (fp.progress <= 0.0f) return a;
                 float covX = clamp(min(in.canvasPos.x - fp.wipeMin.x + 0.5f, fp.wipeMax.x - in.canvasPos.x + 0.5f), 0.0f, 1.0f);
                 float covY = clamp(min(in.canvasPos.y - fp.wipeMin.y + 0.5f, fp.wipeMax.y - in.canvasPos.y + 0.5f), 0.0f, 1.0f);
-                half cov = half(covX * covY);
-                if (cov <= 0.0h) return a;
-                half4 b = toTex.sample(s, in.uv) * cov;
-                return b + a * (1.0h - b.a);
+                float cov = covX * covY;
+                if (cov <= 0.0f) return a;
+                float4 b = toTex.sample(s, in.uv) * cov;
+                return b + a * (1.0f - b.a);
             } else {
-                half4 a = fromTex.sample(s, in.uv);
+                float4 a = fromTex.sample(s, in.uv);
                 if (fp.progress >= 1.0f) return toTex.sample(s, in.uv);
                 float2 toPos = in.canvasPos - fp.slideOffset;
                 float2 toUV = float2(toPos.x / fp.canvasSize.x, 1.0f - toPos.y / fp.canvasSize.y);
-                half4 b = toTex.sample(s, toUV);
-                return b + a * (1.0h - b.a);
+                float4 b = toTex.sample(s, toUV);
+                return b + a * (1.0f - b.a);
             }
         }
         """
@@ -2893,14 +2932,16 @@ private extension SceneRenderer {
                   let fSolid = library.makeFunction(name: "frag_solid_rect"),
                   let fGrad = library.makeFunction(name: "frag_gradient"),
                   let fOpaque = library.makeFunction(name: "frag_textured_opaque"),
-                  let fSimple = library.makeFunction(name: "frag_textured_simple"),
+                  let fUnclipped = library.makeFunction(name: "frag_textured_unclipped"),
+                  let fClipped = library.makeFunction(name: "frag_textured_clipped"),
                   let fStyled = library.makeFunction(name: "frag_textured_styled"),
                   let fTrans = library.makeFunction(name: "frag_transition")
             else { return nil }
 
-            let fFanout1 = library.makeFunction(name: "frag_tile_fanout1")
-            let fFanout2 = library.makeFunction(name: "frag_tile_fanout2")
-            let fFanout3 = library.makeFunction(name: "frag_tile_fanout3")
+            let fResolve1 = library.makeFunction(name: "frag_tile_resolve1")
+            let fResolve2 = library.makeFunction(name: "frag_tile_resolve2")
+            let fResolve3 = library.makeFunction(name: "frag_tile_resolve3")
+            let fResolve4 = library.makeFunction(name: "frag_tile_resolve4")
 
             let samplerDesc = MTLSamplerDescriptor()
             samplerDesc.minFilter = .linear
@@ -2929,46 +2970,151 @@ private extension SceneRenderer {
                   let dummyWhite = makeDummy(rgba: [255, 255, 255, 255])
             else { return nil }
 
-            let fanoutFunctions: [MTLFunction?] = [nil, fFanout1, fFanout2, fFanout3]
-            guard let singleSet = Self.buildPipelineSet(
+            let resolveFunctions: [MTLFunction?] = [nil, fResolve1, fResolve2, fResolve3, fResolve4]
+            let appleTileCapable = device.supportsFamily(.apple4)
+                && fResolve1 != nil && fResolve2 != nil && fResolve3 != nil && fResolve4 != nil
+
+            let resolvedFP32Tile: Bool
+            let singleSet: PipelineSet
+            if appleTileCapable,
+               let fp32Single = Self.buildPipelineSet(
+                   device: device,
+                   targetCount: 1,
+                   useFP32Tile: true,
+                   directFP32Target: false,
+                   vertQuad: vert,
+                   vertFullscreenTri: vertTri,
+                   fragSolidRect: fSolid,
+                   fragGradient: fGrad,
+                   fragTexturedOpaque: fOpaque,
+                   fragTexturedUnclipped: fUnclipped,
+                   fragTexturedClipped: fClipped,
+                   fragTexturedStyled: fStyled,
+                   fragTransition: fTrans,
+                   fragTileResolve: resolveFunctions
+               ) {
+                resolvedFP32Tile = true
+                singleSet = fp32Single
+            } else if let bgraSingle = Self.buildPipelineSet(
                 device: device,
                 targetCount: 1,
+                useFP32Tile: false,
+                directFP32Target: false,
                 vertQuad: vert,
                 vertFullscreenTri: vertTri,
                 fragSolidRect: fSolid,
                 fragGradient: fGrad,
                 fragTexturedOpaque: fOpaque,
-                fragTexturedSimple: fSimple,
+                fragTexturedUnclipped: fUnclipped,
+                fragTexturedClipped: fClipped,
                 fragTexturedStyled: fStyled,
                 fragTransition: fTrans,
-                fragTileFanout: fanoutFunctions
-            ) else { return nil }
+                fragTileResolve: resolveFunctions
+            ) {
+                resolvedFP32Tile = false
+                singleSet = bgraSingle
+            } else {
+                return nil
+            }
+
+            let fp32Direct: PipelineSet?
+            if resolvedFP32Tile && device.supports32BitFloatFiltering {
+                fp32Direct = Self.buildPipelineSet(
+                    device: device,
+                    targetCount: 1,
+                    useFP32Tile: false,
+                    directFP32Target: true,
+                    vertQuad: vert,
+                    vertFullscreenTri: vertTri,
+                    fragSolidRect: fSolid,
+                    fragGradient: fGrad,
+                    fragTexturedOpaque: fOpaque,
+                    fragTexturedUnclipped: fUnclipped,
+                    fragTexturedClipped: fClipped,
+                    fragTexturedStyled: fStyled,
+                    fragTransition: fTrans,
+                    fragTileResolve: resolveFunctions
+                )
+            } else {
+                fp32Direct = nil
+            }
 
             self.device = device
             self.commandQueue = queue
             self.linearClampZero = sampler
             self.dummyTransparent = dummyTransparent
             self.dummyWhite = dummyWhite
-            self.supportsMRTFanout = device.supportsFamily(.apple4)
-                && fFanout1 != nil && fFanout2 != nil && fFanout3 != nil
+            self.sharedEvent = device.makeSharedEvent()
+            self.useFP32Tile = resolvedFP32Tile
+            self.useFP32Intermediate = fp32Direct != nil
+            self.supportsMRTFanout = appleTileCapable
             self.singleTargetPipelines = singleSet
+            self.fp32DirectPipelines = fp32Direct
             self.vertQuad = vert
             self.vertFullscreenTri = vertTri
             self.fragSolidRect = fSolid
             self.fragGradient = fGrad
             self.fragTexturedOpaque = fOpaque
-            self.fragTexturedSimple = fSimple
+            self.fragTexturedUnclipped = fUnclipped
+            self.fragTexturedClipped = fClipped
             self.fragTexturedStyled = fStyled
             self.fragTransition = fTrans
-            self.fragTileFanout = fanoutFunctions
+            self.fragTileResolve = resolveFunctions
             self.psoLock = .allocate(capacity: 1)
             self.psoLock.initialize(to: os_unfair_lock_s())
+            self.tileLock = .allocate(capacity: 1)
+            self.tileLock.initialize(to: os_unfair_lock_s())
+            self.submitLock = .allocate(capacity: 1)
+            self.submitLock.initialize(to: os_unfair_lock_s())
             self.mrtPipelines = [singleSet, nil, nil, nil]
         }
 
         deinit {
             psoLock.deinitialize(count: 1)
             psoLock.deallocate()
+            tileLock.deinitialize(count: 1)
+            tileLock.deallocate()
+            submitLock.deinitialize(count: 1)
+            submitLock.deallocate()
+        }
+
+        @inline(__always) func lockSubmit() { os_unfair_lock_lock(submitLock) }
+        @inline(__always) func unlockSubmit() { os_unfair_lock_unlock(submitLock) }
+
+        /// Must be called ONLY while holding `submitLock`.
+        @inline(__always) func nextSharedEventValueLocked() -> UInt64 {
+            sharedEventValue &+= 1
+            if sharedEventValue == 0 { sharedEventValue = 1 }
+            return sharedEventValue
+        }
+
+        func memorylessFP32Tile(width: Int, height: Int) -> MTLTexture? {
+            guard useFP32Tile, width > 0, height > 0 else { return nil }
+            let key = (UInt64(UInt32(width)) << 32) | UInt64(UInt32(height))
+            os_unfair_lock_lock(tileLock)
+            if let cached = memorylessTiles[key] {
+                os_unfair_lock_unlock(tileLock)
+                return cached
+            }
+            os_unfair_lock_unlock(tileLock)
+
+            let desc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .rgba32Float, width: width, height: height, mipmapped: false)
+            desc.usage = .renderTarget
+            desc.storageMode = .memoryless
+            guard let created = device.makeTexture(descriptor: desc) else { return nil }
+
+            os_unfair_lock_lock(tileLock)
+            if let existing = memorylessTiles[key] {
+                os_unfair_lock_unlock(tileLock)
+                return existing
+            }
+            if memorylessTiles.count >= 16 {
+                memorylessTiles.removeAll(keepingCapacity: true)
+            }
+            memorylessTiles[key] = created
+            os_unfair_lock_unlock(tileLock)
+            return created
         }
 
         func pipelineSet(for targetCount: Int) -> PipelineSet? {
@@ -2985,15 +3131,18 @@ private extension SceneRenderer {
             guard let built = Self.buildPipelineSet(
                 device: device,
                 targetCount: targetCount,
+                useFP32Tile: useFP32Tile,
+                directFP32Target: false,
                 vertQuad: vertQuad,
                 vertFullscreenTri: vertFullscreenTri,
                 fragSolidRect: fragSolidRect,
                 fragGradient: fragGradient,
                 fragTexturedOpaque: fragTexturedOpaque,
-                fragTexturedSimple: fragTexturedSimple,
+                fragTexturedUnclipped: fragTexturedUnclipped,
+                fragTexturedClipped: fragTexturedClipped,
                 fragTexturedStyled: fragTexturedStyled,
                 fragTransition: fragTransition,
-                fragTileFanout: fragTileFanout
+                fragTileResolve: fragTileResolve
             ) else { return nil }
 
             os_unfair_lock_lock(psoLock)
@@ -3009,22 +3158,29 @@ private extension SceneRenderer {
         private static func buildPipelineSet(
             device: MTLDevice,
             targetCount: Int,
+            useFP32Tile: Bool,
+            directFP32Target: Bool,
             vertQuad: MTLFunction,
             vertFullscreenTri: MTLFunction,
             fragSolidRect: MTLFunction,
             fragGradient: MTLFunction,
             fragTexturedOpaque: MTLFunction,
-            fragTexturedSimple: MTLFunction,
+            fragTexturedUnclipped: MTLFunction,
+            fragTexturedClipped: MTLFunction,
             fragTexturedStyled: MTLFunction,
             fragTransition: MTLFunction,
-            fragTileFanout: [MTLFunction?]
+            fragTileResolve: [MTLFunction?]
         ) -> PipelineSet? {
+            let workFormat: MTLPixelFormat = (useFP32Tile || directFP32Target) ? .rgba32Float : .bgra8Unorm
+            let bgraAttachmentStart = useFP32Tile ? 1 : 1
+            let bgraAttachmentCount = useFP32Tile ? targetCount : (targetCount - 1)
+
             func makeLayerPSO(frag: MTLFunction, blend: Bool) -> MTLRenderPipelineState? {
                 let desc = MTLRenderPipelineDescriptor()
                 desc.vertexFunction = vertQuad
                 desc.fragmentFunction = frag
                 let att0 = desc.colorAttachments[0]!
-                att0.pixelFormat = .bgra8Unorm
+                att0.pixelFormat = workFormat
                 att0.writeMask = .all
                 att0.isBlendingEnabled = blend
                 if blend {
@@ -3035,9 +3191,9 @@ private extension SceneRenderer {
                     att0.sourceAlphaBlendFactor = .one
                     att0.destinationAlphaBlendFactor = .oneMinusSourceAlpha
                 }
-                if targetCount > 1 {
-                    for idx in 1..<targetCount {
-                        let att = desc.colorAttachments[idx]!
+                if !directFP32Target, bgraAttachmentCount > 0 {
+                    for offset in 0..<bgraAttachmentCount {
+                        let att = desc.colorAttachments[bgraAttachmentStart + offset]!
                         att.pixelFormat = .bgra8Unorm
                         att.writeMask = []
                         att.isBlendingEnabled = false
@@ -3046,18 +3202,19 @@ private extension SceneRenderer {
                 return try? device.makeRenderPipelineState(descriptor: desc)
             }
 
-            let fanoutPSO: MTLRenderPipelineState?
-            if targetCount > 1 {
-                let extraTargets = targetCount - 1
-                guard let fanoutFrag = fragTileFanout[extraTargets] else { return nil }
+            let resolvePSO: MTLRenderPipelineState?
+            if !directFP32Target && (useFP32Tile || targetCount > 1) {
+                let resolveOutputs = useFP32Tile ? targetCount : (targetCount - 1)
+                guard resolveOutputs >= 1, resolveOutputs < fragTileResolve.count,
+                      let resolveFrag = fragTileResolve[resolveOutputs] else { return nil }
                 let desc = MTLRenderPipelineDescriptor()
                 desc.vertexFunction = vertFullscreenTri
-                desc.fragmentFunction = fanoutFrag
+                desc.fragmentFunction = resolveFrag
                 let att0 = desc.colorAttachments[0]!
-                att0.pixelFormat = .bgra8Unorm
+                att0.pixelFormat = workFormat
                 att0.writeMask = []
                 att0.isBlendingEnabled = false
-                for idx in 1...extraTargets {
+                for idx in 1...resolveOutputs {
                     let att = desc.colorAttachments[idx]!
                     att.pixelFormat = .bgra8Unorm
                     att.writeMask = .all
@@ -3066,17 +3223,19 @@ private extension SceneRenderer {
                 guard let compiled = try? device.makeRenderPipelineState(descriptor: desc) else {
                     return nil
                 }
-                fanoutPSO = compiled
+                resolvePSO = compiled
             } else {
-                fanoutPSO = nil
+                resolvePSO = nil
             }
 
             guard let solidRectBlend = makeLayerPSO(frag: fragSolidRect, blend: true),
                   let gradientOpaque = makeLayerPSO(frag: fragGradient, blend: false),
                   let gradientBlend = makeLayerPSO(frag: fragGradient, blend: true),
                   let texturedOpaque = makeLayerPSO(frag: fragTexturedOpaque, blend: false),
-                  let texturedSimpleOpaque = makeLayerPSO(frag: fragTexturedSimple, blend: false),
-                  let texturedSimpleBlend = makeLayerPSO(frag: fragTexturedSimple, blend: true),
+                  let texturedUnclippedOpaque = makeLayerPSO(frag: fragTexturedUnclipped, blend: false),
+                  let texturedUnclippedBlend = makeLayerPSO(frag: fragTexturedUnclipped, blend: true),
+                  let texturedClippedOpaque = makeLayerPSO(frag: fragTexturedClipped, blend: false),
+                  let texturedClippedBlend = makeLayerPSO(frag: fragTexturedClipped, blend: true),
                   let texturedStyledBlend = makeLayerPSO(frag: fragTexturedStyled, blend: true),
                   let transitionOpaque = makeLayerPSO(frag: fragTransition, blend: false)
             else { return nil }
@@ -3086,11 +3245,13 @@ private extension SceneRenderer {
                 gradientOpaque: gradientOpaque,
                 gradientBlend: gradientBlend,
                 texturedOpaque: texturedOpaque,
-                texturedSimpleOpaque: texturedSimpleOpaque,
-                texturedSimpleBlend: texturedSimpleBlend,
+                texturedUnclippedOpaque: texturedUnclippedOpaque,
+                texturedUnclippedBlend: texturedUnclippedBlend,
+                texturedClippedOpaque: texturedClippedOpaque,
+                texturedClippedBlend: texturedClippedBlend,
                 texturedStyledBlend: texturedStyledBlend,
                 transitionOpaque: transitionOpaque,
-                tileFanout: fanoutPSO
+                tileResolve: resolvePSO
             )
         }
     }
@@ -3266,6 +3427,7 @@ private extension SceneRenderer {
 
     struct MetalPassPlan: @unchecked Sendable {
         var clearColor: MTLClearColor?
+        var elidedOpaqueBlackClear = false
         var ops: [MetalDrawOp] = []
     }
 
@@ -3930,6 +4092,14 @@ private extension SceneRenderer {
                 opacity: 1.0
             )
             ops.append(.solidRect(vp, fp))
+        } else if plan.elidedOpaqueBlackClear {
+            let vp = shiftVertexParams(makeFullCanvasVertexParams(canvas: canvas), by: delta)
+            let fp = MetalSolidRectParams(
+                premulColor: SIMD4<Float>(0, 0, 0, 1),
+                rectSize: SIMD2<Float>(Float(canvas.width), Float(canvas.height)),
+                opacity: 1.0
+            )
+            ops.append(.solidRect(vp, fp))
         }
         for op in plan.ops {
             switch op {
@@ -4020,8 +4190,9 @@ private extension SceneRenderer {
            transitionTexHeights[slot] == height {
             return (slot, a, b)
         }
+        let texFormat: MTLPixelFormat = shared.useFP32Intermediate ? .rgba32Float : .bgra8Unorm
         let desc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
+            pixelFormat: texFormat, width: width, height: height, mipmapped: false)
         desc.usage = [.renderTarget, .shaderRead]
         desc.storageMode = .private
         guard let a = shared.device.makeTexture(descriptor: desc),
@@ -4174,55 +4345,119 @@ private extension SceneRenderer {
         metricsBox: MetricsBox
     ) -> Bool {
         let totalTargets = 1 + extraTargets.count
-        guard let psoSet = shared.pipelineSet(for: totalTargets),
-              let commandBuffer = shared.commandQueue.makeCommandBufferWithUnretainedReferences()
-                ?? shared.commandQueue.makeCommandBuffer() else {
+        guard let psoSet = shared.pipelineSet(for: totalTargets) else {
             return false
         }
 
+        let primaryTile: MTLTexture?
+        if shared.useFP32Tile {
+            guard let tile = shared.memorylessFP32Tile(width: outTex.width, height: outTex.height) else {
+                return false
+            }
+            primaryTile = tile
+        } else {
+            primaryTile = nil
+        }
+
+        var retainedPreTiles: [MTLTexture] = []
+        if shared.useFP32Tile && !prePasses.isEmpty {
+            retainedPreTiles.reserveCapacity(prePasses.count)
+            for pre in prePasses where pre.target.pixelFormat == .bgra8Unorm {
+                guard let tile = shared.memorylessFP32Tile(width: pre.target.width, height: pre.target.height) else {
+                    return false
+                }
+                retainedPreTiles.append(tile)
+            }
+        }
+
+        let commandBuffer: MTLCommandBuffer
+        let signalValue: UInt64
+
+        shared.lockSubmit()
+        guard let cb = shared.commandQueue.makeCommandBufferWithUnretainedReferences()
+                ?? shared.commandQueue.makeCommandBuffer() else {
+            shared.unlockSubmit()
+            return false
+        }
+        commandBuffer = cb
+        let rpd = shared.reusableRPD
+
+        var preTileIdx = 0
         for pre in prePasses {
-            encodePass(pre.plan, into: pre.target, extraTargets: [],
-                       psoSet: shared.singleTargetPipelines,
-                       commandBuffer: commandBuffer, shared: shared)
+            if pre.target.pixelFormat == .rgba32Float, let fp32Direct = shared.fp32DirectPipelines {
+                encodeDirectFP32Pass(pre.plan, into: pre.target, psoSet: fp32Direct,
+                                     rpd: rpd, commandBuffer: cb, shared: shared)
+            } else {
+                let preTile = shared.useFP32Tile ? retainedPreTiles[preTileIdx] : nil
+                if shared.useFP32Tile { preTileIdx += 1 }
+                encodePass(pre.plan, into: pre.target, extraTargets: [],
+                           memorylessTile: preTile, psoSet: shared.singleTargetPipelines,
+                           rpd: rpd, commandBuffer: cb, shared: shared)
+            }
         }
 
         switch finalPass {
         case .standard(let plan):
             encodePass(plan, into: outTex, extraTargets: extraTargets,
-                       psoSet: psoSet, commandBuffer: commandBuffer, shared: shared)
+                       memorylessTile: primaryTile, psoSet: psoSet,
+                       rpd: rpd, commandBuffer: cb, shared: shared)
         case .transition(let fromPlan, let toPlan, let texA, let texB, let fullVP, let transParams, let overlayOps):
-            encodePass(fromPlan, into: texA, extraTargets: [],
-                       psoSet: shared.singleTargetPipelines,
-                       commandBuffer: commandBuffer, shared: shared)
-            encodePass(toPlan, into: texB, extraTargets: [],
-                       psoSet: shared.singleTargetPipelines,
-                       commandBuffer: commandBuffer, shared: shared)
+            if texA.pixelFormat == .rgba32Float, let fp32Direct = shared.fp32DirectPipelines {
+                encodeDirectFP32Pass(fromPlan, into: texA, psoSet: fp32Direct,
+                                     rpd: rpd, commandBuffer: cb, shared: shared)
+                encodeDirectFP32Pass(toPlan, into: texB, psoSet: fp32Direct,
+                                     rpd: rpd, commandBuffer: cb, shared: shared)
+            } else {
+                encodePass(fromPlan, into: texA, extraTargets: [],
+                           memorylessTile: primaryTile, psoSet: shared.singleTargetPipelines,
+                           rpd: rpd, commandBuffer: cb, shared: shared)
+                encodePass(toPlan, into: texB, extraTargets: [],
+                           memorylessTile: primaryTile, psoSet: shared.singleTargetPipelines,
+                           rpd: rpd, commandBuffer: cb, shared: shared)
+            }
             encodeTransitionPass(
                 texA: texA, texB: texB, fullVP: fullVP, transParams: transParams, overlayOps: overlayOps,
-                into: outTex, extraTargets: extraTargets, psoSet: psoSet,
-                commandBuffer: commandBuffer, shared: shared
+                into: outTex, extraTargets: extraTargets, memorylessTile: primaryTile, psoSet: psoSet,
+                rpd: rpd, commandBuffer: cb, shared: shared
             )
         }
 
-        commandBuffer.commit()
-        duringWait()
-        commandBuffer.waitUntilCompleted()
-
-        if shouldSampleMetrics {
-            let dt = commandBuffer.gpuEndTime - commandBuffer.gpuStartTime
-            metricsBox.record(seconds: dt)
+        if !shouldSampleMetrics, let event = shared.sharedEvent {
+            signalValue = shared.nextSharedEventValueLocked()
+            cb.encodeSignalEvent(event, value: signalValue)
+        } else {
+            signalValue = 0
         }
+        cb.commit()
+        shared.unlockSubmit()
 
-        return commandBuffer.status == .completed
+        return withExtendedLifetime((primaryTile, retainedPreTiles)) {
+            duringWait()
+            if signalValue != 0, let event = shared.sharedEvent {
+                if event.signaledValue < signalValue {
+                    if !event.wait(untilSignaledValue: signalValue, timeoutMS: 2_000) {
+                        commandBuffer.waitUntilCompleted()
+                        return commandBuffer.status == .completed
+                    }
+                }
+                return commandBuffer.status != .error
+            } else {
+                commandBuffer.waitUntilCompleted()
+                if shouldSampleMetrics {
+                    let dt = commandBuffer.gpuEndTime - commandBuffer.gpuStartTime
+                    metricsBox.record(seconds: dt)
+                }
+                return commandBuffer.status == .completed
+            }
+        }
     }
 
-    private static func encodePass(_ plan: MetalPassPlan,
-                                   into target: MTLTexture,
-                                   extraTargets: [MTLTexture],
-                                   psoSet: DirectMetalShared.PipelineSet,
-                                   commandBuffer: MTLCommandBuffer,
-                                   shared: DirectMetalShared) {
-        let rpd = MTLRenderPassDescriptor()
+    private static func encodeDirectFP32Pass(_ plan: MetalPassPlan,
+                                             into target: MTLTexture,
+                                             psoSet: DirectMetalShared.PipelineSet,
+                                             rpd: MTLRenderPassDescriptor,
+                                             commandBuffer: MTLCommandBuffer,
+                                             shared: DirectMetalShared) {
         let att0 = rpd.colorAttachments[0]!
         att0.texture = target
         if let clear = plan.clearColor {
@@ -4233,19 +4468,76 @@ private extension SceneRenderer {
         }
         att0.storeAction = .store
 
-        for i in 0..<extraTargets.count {
-            let att = rpd.colorAttachments[i + 1]!
-            att.texture = extraTargets[i]
-            att.loadAction = .dontCare
-            att.storeAction = .store
+        let maybeEnc = commandBuffer.makeRenderCommandEncoder(descriptor: rpd)
+        att0.texture = nil
+        guard let enc = maybeEnc else { return }
+        enc.setFragmentSamplerState(shared.linearClampZero, index: 0)
+        encodeOps(plan.ops, encoder: enc, psoSet: psoSet, currentPipeline: nil)
+        enc.endEncoding()
+    }
+
+    private static func encodePass(_ plan: MetalPassPlan,
+                                   into target: MTLTexture,
+                                   extraTargets: [MTLTexture],
+                                   memorylessTile: MTLTexture?,
+                                   psoSet: DirectMetalShared.PipelineSet,
+                                   rpd: MTLRenderPassDescriptor,
+                                   commandBuffer: MTLCommandBuffer,
+                                   shared: DirectMetalShared) {
+        let usedAttachments: Int
+        if let tile = memorylessTile {
+            let att0 = rpd.colorAttachments[0]!
+            att0.texture = tile
+            if let clear = plan.clearColor {
+                att0.loadAction = .clear
+                att0.clearColor = clear
+            } else {
+                att0.loadAction = .dontCare
+            }
+            att0.storeAction = .dontCare
+
+            let att1 = rpd.colorAttachments[1]!
+            att1.texture = target
+            att1.loadAction = .dontCare
+            att1.storeAction = .store
+
+            for i in 0..<extraTargets.count {
+                let att = rpd.colorAttachments[i + 2]!
+                att.texture = extraTargets[i]
+                att.loadAction = .dontCare
+                att.storeAction = .store
+            }
+            usedAttachments = 2 + extraTargets.count
+        } else {
+            let att0 = rpd.colorAttachments[0]!
+            att0.texture = target
+            if let clear = plan.clearColor {
+                att0.loadAction = .clear
+                att0.clearColor = clear
+            } else {
+                att0.loadAction = .dontCare
+            }
+            att0.storeAction = .store
+
+            for i in 0..<extraTargets.count {
+                let att = rpd.colorAttachments[i + 1]!
+                att.texture = extraTargets[i]
+                att.loadAction = .dontCare
+                att.storeAction = .store
+            }
+            usedAttachments = 1 + extraTargets.count
         }
 
-        guard let enc = commandBuffer.makeRenderCommandEncoder(descriptor: rpd) else { return }
+        let maybeEnc = commandBuffer.makeRenderCommandEncoder(descriptor: rpd)
+        for idx in 0..<usedAttachments {
+            rpd.colorAttachments[idx]!.texture = nil
+        }
+        guard let enc = maybeEnc else { return }
         enc.setFragmentSamplerState(shared.linearClampZero, index: 0)
         encodeOps(plan.ops, encoder: enc, psoSet: psoSet, currentPipeline: nil)
 
-        if !extraTargets.isEmpty, let fanoutPSO = psoSet.tileFanout {
-            enc.setRenderPipelineState(fanoutPSO)
+        if let resolvePSO = psoSet.tileResolve {
+            enc.setRenderPipelineState(resolvePSO)
             enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         }
         enc.endEncoding()
@@ -4258,23 +4550,50 @@ private extension SceneRenderer {
                                              overlayOps: [MetalDrawOp],
                                              into target: MTLTexture,
                                              extraTargets: [MTLTexture],
+                                             memorylessTile: MTLTexture?,
                                              psoSet: DirectMetalShared.PipelineSet,
+                                             rpd: MTLRenderPassDescriptor,
                                              commandBuffer: MTLCommandBuffer,
                                              shared: DirectMetalShared) {
-        let rpd = MTLRenderPassDescriptor()
-        let att0 = rpd.colorAttachments[0]!
-        att0.texture = target
-        att0.loadAction = .dontCare
-        att0.storeAction = .store
+        let usedAttachments: Int
+        if let tile = memorylessTile {
+            let att0 = rpd.colorAttachments[0]!
+            att0.texture = tile
+            att0.loadAction = .dontCare
+            att0.storeAction = .dontCare
 
-        for i in 0..<extraTargets.count {
-            let att = rpd.colorAttachments[i + 1]!
-            att.texture = extraTargets[i]
-            att.loadAction = .dontCare
-            att.storeAction = .store
+            let att1 = rpd.colorAttachments[1]!
+            att1.texture = target
+            att1.loadAction = .dontCare
+            att1.storeAction = .store
+
+            for i in 0..<extraTargets.count {
+                let att = rpd.colorAttachments[i + 2]!
+                att.texture = extraTargets[i]
+                att.loadAction = .dontCare
+                att.storeAction = .store
+            }
+            usedAttachments = 2 + extraTargets.count
+        } else {
+            let att0 = rpd.colorAttachments[0]!
+            att0.texture = target
+            att0.loadAction = .dontCare
+            att0.storeAction = .store
+
+            for i in 0..<extraTargets.count {
+                let att = rpd.colorAttachments[i + 1]!
+                att.texture = extraTargets[i]
+                att.loadAction = .dontCare
+                att.storeAction = .store
+            }
+            usedAttachments = 1 + extraTargets.count
         }
 
-        guard let enc = commandBuffer.makeRenderCommandEncoder(descriptor: rpd) else { return }
+        let maybeEnc = commandBuffer.makeRenderCommandEncoder(descriptor: rpd)
+        for idx in 0..<usedAttachments {
+            rpd.colorAttachments[idx]!.texture = nil
+        }
+        guard let enc = maybeEnc else { return }
         enc.setFragmentSamplerState(shared.linearClampZero, index: 0)
         enc.setRenderPipelineState(psoSet.transitionOpaque)
         var vp = fullVP
@@ -4288,8 +4607,8 @@ private extension SceneRenderer {
         if !overlayOps.isEmpty {
             encodeOps(overlayOps, encoder: enc, psoSet: psoSet, currentPipeline: psoSet.transitionOpaque)
         }
-        if !extraTargets.isEmpty, let fanoutPSO = psoSet.tileFanout {
-            enc.setRenderPipelineState(fanoutPSO)
+        if let resolvePSO = psoSet.tileResolve {
+            enc.setRenderPipelineState(resolvePSO)
             enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         }
         enc.endEncoding()
@@ -4331,7 +4650,13 @@ private extension SceneRenderer {
                 enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
 
             case .texturedSimple(var vp, var fp, let tex, let blend):
-                let pso = blend ? psoSet.texturedSimpleBlend : psoSet.texturedSimpleOpaque
+                let unclipped = fp.clipMin.x <= -1e8 && fp.clipMax.x >= 1e8 && (fp.flags & 4) == 0
+                let pso: MTLRenderPipelineState
+                if unclipped {
+                    pso = blend ? psoSet.texturedUnclippedBlend : psoSet.texturedUnclippedOpaque
+                } else {
+                    pso = blend ? psoSet.texturedClippedBlend : psoSet.texturedClippedOpaque
+                }
                 if currentPipeline !== pso {
                     enc.setRenderPipelineState(pso)
                     currentPipeline = pso
@@ -4405,7 +4730,13 @@ private extension SceneRenderer {
                     imgSize: CGSize(width: imgW, height: imgH),
                     mirrored: false
                 )
-                plan.ops.append(.texturedOpaque(vp, tex))
+                let fp = MetalTexturedSimpleParams(
+                    tintPremul: SIMD4<Float>(1, 1, 1, 1),
+                    clipMin: SIMD2<Float>(-1e9, -1e9),
+                    clipMax: SIMD2<Float>(1e9, 1e9),
+                    flags: 0
+                )
+                plan.ops.append(.texturedSimple(vp, fp, tex, false))
             } else {
                 plan.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
             }
@@ -4413,6 +4744,13 @@ private extension SceneRenderer {
             plan.clearColor = isTopLevel
                 ? MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
                 : MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        }
+
+        let backgroundIsOpaqueBlack: Bool
+        if let clear = plan.clearColor, plan.ops.isEmpty {
+            backgroundIsOpaqueBlack = clear.red == 0 && clear.green == 0 && clear.blue == 0 && clear.alpha == 1
+        } else {
+            backgroundIsOpaqueBlack = false
         }
 
         for layer in scene.layers where layer.isVisible {
@@ -4453,6 +4791,21 @@ private extension SceneRenderer {
            vp.quadSize.x == Float(canvas.width), vp.quadSize.y == Float(canvas.height),
            vp.rotCosSin.x == 1, vp.rotCosSin.y == 0 {
             plan.clearColor = nil
+            plan.elidedOpaqueBlackClear = backgroundIsOpaqueBlack
+        } else if isTopLevel,
+                  backgroundIsOpaqueBlack,
+                  !plan.ops.isEmpty,
+                  case .texturedSimple(let vp, let fp, let tex, true) = plan.ops[0],
+                  vp.quadOrigin.x == 0, vp.quadOrigin.y == 0,
+                  vp.quadSize.x == Float(canvas.width), vp.quadSize.y == Float(canvas.height),
+                  vp.rotCosSin.x == 1, vp.rotCosSin.y == 0,
+                  fp.flags == 0,
+                  fp.tintPremul.x >= 0.999, fp.tintPremul.y >= 0.999,
+                  fp.tintPremul.z >= 0.999, fp.tintPremul.w >= 0.999,
+                  fp.clipMin.x <= -1e8, fp.clipMax.x >= 1e8 {
+            plan.clearColor = nil
+            plan.elidedOpaqueBlackClear = true
+            plan.ops[0] = .texturedOpaque(vp, tex)
         }
 
         return plan
@@ -4903,7 +5256,7 @@ private extension SceneRenderer {
         let transformWidth = max(1, layer.transform.size.width * canvas.width)
         let transformHeight = max(1, layer.transform.size.height * canvas.height)
         let avatar = text.commentAvatarKey.flatMap { CommentAvatarStore.shared.image($0) }
-        let fontGen = titleFontGeneration ?? titleFonts.registryGeneration()
+        let fontGen = titleFonts.registryGeneration()
 
         let pixelWidth: Int
         let pixelHeight: Int
@@ -5134,7 +5487,7 @@ private extension SceneRenderer {
         guard viewport.width > 0, viewport.height > 0 else { return true }
 
         let scaledFontSize = max(1, CGFloat(text.fontSize) * scale)
-        let fontGen = titleFontGeneration ?? titleFonts.registryGeneration()
+        let fontGen = titleFonts.registryGeneration()
         let tKey = TickerPrepKey(
             fontGeneration: fontGen,
             string: string,
@@ -5354,16 +5707,25 @@ private extension SceneRenderer {
                     // Populate static cached nested texture immediately on the shared FIFO
                     // queue so subsequent frames can safely sample it even if this frame's
                     // deferred render is dropped or executed after another frame.
+                    let popRPD = MTLRenderPassDescriptor()
                     for idx in prePassStart..<ctx.prePasses.count {
                         let pre = ctx.prePasses[idx]
-                        Self.encodePass(pre.plan, into: pre.target, extraTargets: [],
-                                        psoSet: ctx.shared.singleTargetPipelines,
-                                        commandBuffer: populateCB, shared: ctx.shared)
+                        if pre.target.pixelFormat == .rgba32Float,
+                           let fp32Direct = ctx.shared.fp32DirectPipelines {
+                            Self.encodeDirectFP32Pass(pre.plan, into: pre.target, psoSet: fp32Direct,
+                                                      rpd: popRPD, commandBuffer: populateCB, shared: ctx.shared)
+                        } else {
+                            let preTile = ctx.shared.memorylessFP32Tile(width: pre.target.width, height: pre.target.height)
+                            Self.encodePass(pre.plan, into: pre.target, extraTargets: [],
+                                            memorylessTile: preTile, psoSet: ctx.shared.singleTargetPipelines,
+                                            rpd: popRPD, commandBuffer: populateCB, shared: ctx.shared)
+                        }
                     }
                     ctx.prePasses.removeSubrange(prePassStart..<ctx.prePasses.count)
+                    let createdTile = ctx.shared.memorylessFP32Tile(width: created.width, height: created.height)
                     Self.encodePass(childPlan, into: created, extraTargets: [],
-                                    psoSet: ctx.shared.singleTargetPipelines,
-                                    commandBuffer: populateCB, shared: ctx.shared)
+                                    memorylessTile: createdTile, psoSet: ctx.shared.singleTargetPipelines,
+                                    rpd: popRPD, commandBuffer: populateCB, shared: ctx.shared)
                     populateCB.commit()
                     if nestedMetalCache.count >= generatedCacheLimit {
                         nestedMetalCache.removeAll(keepingCapacity: true)
@@ -5389,8 +5751,9 @@ private extension SceneRenderer {
                 visited: path,
                 ctx: &ctx
             ) else { return false }
+            let dynamicFmt: MTLPixelFormat = ctx.shared.useFP32Intermediate ? .rgba32Float : .bgra8Unorm
             let desc = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .bgra8Unorm, width: pixelWidth, height: pixelHeight, mipmapped: false)
+                pixelFormat: dynamicFmt, width: pixelWidth, height: pixelHeight, mipmapped: false)
             desc.usage = [.renderTarget, .shaderRead]
             desc.storageMode = .private
             guard let created = ctx.shared.device.makeTexture(descriptor: desc) else { return false }

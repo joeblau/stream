@@ -26,10 +26,16 @@ private final class MetalPixelBlitter: @unchecked Sendable {
     static let minBlitBytes = 131_072 // 128 KiB: keep tiny test frames on CPU
 
     private static let shaderReadTextureAttrs = SendableCFDictionary(
-        value: [kCVMetalTextureUsage as String: MTLTextureUsage.shaderRead.rawValue] as CFDictionary
+        value: NSDictionary(
+            object: NSNumber(value: MTLTextureUsage.shaderRead.rawValue),
+            forKey: kCVMetalTextureUsage as NSString
+        ) as CFDictionary
     )
     private static let renderTargetTextureAttrs = SendableCFDictionary(
-        value: [kCVMetalTextureUsage as String: (MTLTextureUsage.renderTarget.rawValue | MTLTextureUsage.shaderRead.rawValue)] as CFDictionary
+        value: NSDictionary(
+            object: NSNumber(value: MTLTextureUsage.renderTarget.rawValue | MTLTextureUsage.shaderRead.rawValue),
+            forKey: kCVMetalTextureUsage as NSString
+        ) as CFDictionary
     )
 
     private let device: MTLDevice?

@@ -230,10 +230,24 @@ enum FrameDeliveryTransfer: Sendable {
 
 typealias FrameDeliverySink = @Sendable (CompositedFrame) -> Void
 
+private final class BrokerUnfairLock: @unchecked Sendable {
+    private let raw: UnsafeMutablePointer<os_unfair_lock_s>
+    init() {
+        raw = .allocate(capacity: 1)
+        raw.initialize(to: os_unfair_lock_s())
+    }
+    deinit {
+        raw.deinitialize(count: 1)
+        raw.deallocate()
+    }
+    @inline(__always) func lock() { os_unfair_lock_lock(raw) }
+    @inline(__always) func unlock() { os_unfair_lock_unlock(raw) }
+}
+
 /// Owned by one pending/current admission. Cancellation retains no global
 /// history; a late install observes the same object the owner revoked.
 final class FrameDeliveryCancellation: @unchecked Sendable {
-    private let lock = NSLock()
+    private let lock = BrokerUnfairLock()
     private var cancelled = false
     init() {}
     func cancel() { lock.lock(); cancelled = true; lock.unlock() }
@@ -413,6 +427,9 @@ final class FrameDeliveryBroker: @unchecked Sendable {
             second = nil
         }
     }
+    private final class RegistrationLiveState: @unchecked Sendable {
+        var retired = false
+    }
     private final class Registration: @unchecked Sendable {
         let lease: FrameDeliveryLease
         let bank: RawVideoResourceBank
@@ -422,18 +439,24 @@ final class FrameDeliveryBroker: @unchecked Sendable {
         let shouldTransfer: @Sendable () -> Bool
         let cancellation: FrameDeliveryCancellation
         let mailbox: FrameMailbox
+        let liveState: RegistrationLiveState
         var intents = IntentQueue()
-        var retired = false
+        var retired: Bool {
+            get { liveState.retired }
+            set { liveState.retired = newValue }
+        }
         var statistics = FrameDeliveryStatistics()
         init(lease: FrameDeliveryLease, bank: RawVideoResourceBank, transfer: FrameDeliveryTransfer,
              capacity: Int, authorized: @escaping @Sendable () -> Bool,
-             shouldTransfer: @escaping @Sendable () -> Bool, cancellation: FrameDeliveryCancellation, mailbox: FrameMailbox) {
+             shouldTransfer: @escaping @Sendable () -> Bool, cancellation: FrameDeliveryCancellation,
+             mailbox: FrameMailbox, liveState: RegistrationLiveState) {
             self.lease = lease; self.bank = bank; self.transfer = transfer
             self.capacity = max(1, min(2, capacity)); self.authorized = authorized
-            self.shouldTransfer = shouldTransfer; self.cancellation = cancellation; self.mailbox = mailbox
+            self.shouldTransfer = shouldTransfer; self.cancellation = cancellation
+            self.mailbox = mailbox; self.liveState = liveState
         }
     }
-    private let lock = NSLock()
+    private let lock = BrokerUnfairLock()
     private let worker = DispatchQueue(label: "com.joeblau.Stream.frame-transfer", qos: .userInteractive)
     private let converter = FrameDeliveryConverter()
     private var ring: [Publication] = []
@@ -462,12 +485,14 @@ final class FrameDeliveryBroker: @unchecked Sendable {
         guard bank.reservation.request.domain == domain,
               bank.reservation.request.sessionGeneration == generation else { throw FrameDeliveryFailure.invalidBank }
         let lease = FrameDeliveryLease(token: token, domain: domain, generation: generation, bankID: bank.id)
+        let liveState = RegistrationLiveState()
         let mailbox = FrameMailbox(capacity: capacity, token: token) { [weak self] frame in
-            guard !cancellation.isCancelled, self?.isCurrent(lease) == true, authorized() else { return }
+            guard !cancellation.isCancelled, self?.isLive(liveState) == true, authorized() else { return }
             sink(frame)
         }
         let registration = Registration(lease: lease, bank: bank, transfer: transfer, capacity: capacity,
-            authorized: authorized, shouldTransfer: shouldTransfer, cancellation: cancellation, mailbox: mailbox)
+            authorized: authorized, shouldTransfer: shouldTransfer, cancellation: cancellation,
+            mailbox: mailbox, liveState: liveState)
         lock.lock()
         if cancellation.isCancelled { lock.unlock(); throw FrameDeliveryFailure.cancelled }
         if let existing = registrations[token], existing.lease.domain == domain,
@@ -505,6 +530,18 @@ final class FrameDeliveryBroker: @unchecked Sendable {
     func isCurrent(_ lease: FrameDeliveryLease) -> Bool {
         lock.lock(); defer { lock.unlock() }
         return registrations[lease.token]?.lease == lease
+    }
+
+    @inline(__always)
+    private func isLive(_ liveState: RegistrationLiveState) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return !liveState.retired
+    }
+
+    @inline(__always)
+    private func isLive(_ registration: Registration) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return !registration.retired
     }
 
     @discardableResult
@@ -601,7 +638,7 @@ final class FrameDeliveryBroker: @unchecked Sendable {
 
     private enum NextWork {
         case single(Registration, Intent)
-        case copyBatch(PublicationID, [(Registration, Intent)])
+        case copyBatch(Intent, [Registration])
     }
 
     private func nextWork() -> NextWork? {
@@ -635,7 +672,7 @@ final class FrameDeliveryBroker: @unchecked Sendable {
             let (rowBytes, rowOverflow) = desc.width.multipliedReportingOverflow(by: 4)
             let (frameBytes, sizeOverflow) = rowBytes.multipliedReportingOverflow(by: desc.height)
             if !rowOverflow, !sizeOverflow, frameBytes >= FrameDeliveryConverter.gpuBlitMinBytes {
-                var batch: [(Registration, Intent)] = []
+                var batch: [Registration] = []
                 let count = order.count
                 for offset in 0..<count {
                     let token = order[(cursor + offset) % count]
@@ -646,15 +683,15 @@ final class FrameDeliveryBroker: @unchecked Sendable {
                           other.bank.descriptor.height == desc.height,
                           let head = other.intents.first,
                           head.publication == firstIntent.publication,
-                          let popped = other.intents.popFirst() else { continue }
+                          other.intents.popFirst() != nil else { continue }
                     if batch.isEmpty {
                         batch.reserveCapacity(count)
-                        batch.append((first, firstIntent))
+                        batch.append(first)
                     }
-                    batch.append((other, popped))
+                    batch.append(other)
                 }
                 if !batch.isEmpty {
-                    return .copyBatch(firstIntent.publication, batch)
+                    return .copyBatch(firstIntent, batch)
                 }
             }
         }
@@ -677,15 +714,27 @@ final class FrameDeliveryBroker: @unchecked Sendable {
         }
     }
 
+    @inline(__always)
+    private func isEligibleForTransfer(_ registration: Registration) -> Bool {
+        guard !registration.cancellation.isCancelled, isLive(registration) else {
+            noteDrop(registration, reason: 7); return false
+        }
+        guard registration.authorized() else {
+            noteDrop(registration, reason: 3); return false
+        }
+        guard registration.shouldTransfer() else {
+            noteDrop(registration, reason: 6); return false
+        }
+        return true
+    }
+
     private func drain() {
         while let work = nextWork() {
             switch work {
             case .single(let registration, let intent):
                 // These owned fast eligibility checks have no source payload and
                 // run outside both locks and the closed source-borrowing helper.
-                guard !registration.cancellation.isCancelled, isCurrent(registration.lease) else { noteDrop(registration, reason: 7); continue }
-                guard registration.authorized() else { noteDrop(registration, reason: 3); continue }
-                guard registration.shouldTransfer() else { noteDrop(registration, reason: 6); continue }
+                guard isEligibleForTransfer(registration) else { continue }
                 #if STREAM_NATIVE_VALIDATION
                 lock.lock(); let hook = beforeTransfer; lock.unlock()
                 hook?() // Metadata-only gate: no source borrow or consumer callback.
@@ -695,35 +744,58 @@ final class FrameDeliveryBroker: @unchecked Sendable {
                 }
                 // prepare has returned and its ONLY source reference is gone.
                 // No SDK or consumer closure executes on this transfer worker.
-                if let packet, !registration.cancellation.isCancelled, isCurrent(registration.lease), registration.authorized() {
+                if let packet, !registration.cancellation.isCancelled, isLive(registration), registration.authorized() {
                     registration.mailbox.post(packet)
                 }
-            case .copyBatch(let publication, let items):
-                var eligible: [(Registration, Intent)] = []
-                eligible.reserveCapacity(items.count)
-                for (registration, intent) in items {
-                    guard !registration.cancellation.isCancelled, isCurrent(registration.lease) else { noteDrop(registration, reason: 7); continue }
-                    guard registration.authorized() else { noteDrop(registration, reason: 3); continue }
-                    guard registration.shouldTransfer() else { noteDrop(registration, reason: 6); continue }
-                    eligible.append((registration, intent))
-                }
-                guard !eligible.isEmpty else { continue }
-                if eligible.count == 1 {
-                    let (registration, intent) = eligible[0]
-                    let packet: CompositedFrame? = autoreleasepool {
-                        prepare(registration, intent: intent)
+            case .copyBatch(let intent, let batchRegs):
+                let eligible: [Registration]
+                if batchRegs.count == 2 {
+                    let r0 = batchRegs[0]
+                    let r1 = batchRegs[1]
+                    let ok0 = isEligibleForTransfer(r0)
+                    let ok1 = isEligibleForTransfer(r1)
+                    if ok0 && ok1 {
+                        eligible = batchRegs
+                    } else if ok0 {
+                        let packet: CompositedFrame? = autoreleasepool { prepare(r0, intent: intent) }
+                        if let packet, !r0.cancellation.isCancelled, isLive(r0), r0.authorized() {
+                            r0.mailbox.post(packet)
+                        }
+                        continue
+                    } else if ok1 {
+                        let packet: CompositedFrame? = autoreleasepool { prepare(r1, intent: intent) }
+                        if let packet, !r1.cancellation.isCancelled, isLive(r1), r1.authorized() {
+                            r1.mailbox.post(packet)
+                        }
+                        continue
+                    } else {
+                        continue
                     }
-                    if let packet, !registration.cancellation.isCancelled, isCurrent(registration.lease), registration.authorized() {
-                        registration.mailbox.post(packet)
+                } else {
+                    var filtered: [Registration] = []
+                    filtered.reserveCapacity(batchRegs.count)
+                    for registration in batchRegs where isEligibleForTransfer(registration) {
+                        filtered.append(registration)
                     }
-                    continue
+                    guard !filtered.isEmpty else { continue }
+                    if filtered.count == 1 {
+                        let registration = filtered[0]
+                        let packet: CompositedFrame? = autoreleasepool {
+                            prepare(registration, intent: intent)
+                        }
+                        if let packet, !registration.cancellation.isCancelled, isLive(registration), registration.authorized() {
+                            registration.mailbox.post(packet)
+                        }
+                        continue
+                    }
+                    eligible = filtered
                 }
                 let delivered: [(Registration, CompositedFrame)] = autoreleasepool {
-                    prepareBatch(publication: publication, items: eligible)
+                    prepareBatch(publication: intent.publication, items: eligible)
                 }
                 // prepareBatch has returned and its ONLY source reference is gone.
                 for (registration, packet) in delivered {
-                    if !registration.cancellation.isCancelled, isCurrent(registration.lease), registration.authorized() {
+                    if !registration.cancellation.isCancelled, isLive(registration), registration.authorized() {
                         registration.mailbox.post(packet)
                     }
                 }
@@ -736,35 +808,48 @@ final class FrameDeliveryBroker: @unchecked Sendable {
     /// own private pixel buffer BEFORE the single source borrow begins.
     @inline(never)
     private func prepareBatch(publication: PublicationID,
-                              items: [(Registration, Intent)]) -> [(Registration, CompositedFrame)] {
-        var regs: [Registration] = []
+                              items: [Registration]) -> [(Registration, CompositedFrame)] {
         var outputs: [CVPixelBuffer] = []
-        regs.reserveCapacity(items.count)
         outputs.reserveCapacity(items.count)
-        for (registration, _) in items {
+        var allocatedRegs: [Registration] = []
+        var allAllocated = true
+        for index in 0..<items.count {
+            let registration = items[index]
             do {
                 let output = try registration.bank.allocatePixelBuffer()
-                regs.append(registration)
                 outputs.append(output)
+                if !allAllocated { allocatedRegs.append(registration) }
             } catch RawVideoResourceFailure.capacityOccupied {
+                if allAllocated {
+                    allAllocated = false
+                    allocatedRegs.reserveCapacity(items.count)
+                    for prev in 0..<index { allocatedRegs.append(items[prev]) }
+                }
                 noteDrop(registration, reason: 1)
             } catch {
+                if allAllocated {
+                    allAllocated = false
+                    allocatedRegs.reserveCapacity(items.count)
+                    for prev in 0..<index { allocatedRegs.append(items[prev]) }
+                }
                 noteDrop(registration, reason: 5)
             }
         }
-        guard !regs.isEmpty else { return [] }
+        guard !outputs.isEmpty else { return [] }
+        var regs = allAllocated ? items : allocatedRegs
 
+        var allLive = true
+        var retiredIndices: [Int] = []
         lock.lock()
         var borrowedSource: CompositedFrame?
         for entry in ring where entry.id == publication {
             borrowedSource = entry.frame
             break
         }
-        var retiredIndices: [Int] = []
         if borrowedSource != nil {
             for index in 0..<regs.count {
-                let reg = regs[index]
-                if registrations[reg.lease.token]?.lease != reg.lease {
+                if regs[index].retired {
+                    allLive = false
                     retiredIndices.append(index)
                 }
             }
@@ -776,7 +861,7 @@ final class FrameDeliveryBroker: @unchecked Sendable {
             return []
         }
 
-        if !retiredIndices.isEmpty {
+        if !allLive {
             for idx in retiredIndices { noteDrop(regs[idx], reason: 0) }
             for idx in retiredIndices.reversed() {
                 regs.remove(at: idx)
@@ -821,7 +906,7 @@ final class FrameDeliveryBroker: @unchecked Sendable {
         catch RawVideoResourceFailure.capacityOccupied { noteDrop(registration, reason: 1); return nil }
         catch { noteDrop(registration, reason: 5); return nil }
         lock.lock()
-        let source = registrations[registration.lease.token]?.lease == registration.lease
+        let source = !registration.retired
             ? ring.first(where: { $0.id == intent.publication })?.frame : nil
         lock.unlock()
         guard let source else { noteDrop(registration, reason: 0); return nil }
